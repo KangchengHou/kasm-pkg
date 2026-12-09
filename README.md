@@ -124,7 +124,7 @@ covers each step, the LD matrix format, and examples on a 50-gene dataset.
 
 ## Reproducing UK Biobank height
 
-The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (242 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height in about 1.5 minutes and 4 GB of memory:
+The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (242 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height and its enrichment in 20 structural annotations:
 
 ```python
 import kasm
@@ -136,8 +136,10 @@ read = lambda name: pl.read_parquet(f"{root}/{name}.parquet")
 scores = ["constant", "polyphen", "esm", "alphamissense"]
 variants = read("variant_annots").filter(pl.col("variant_class") == "missense")
 variants = variants.join(read("sumstats"), on="variant", maintain_order="left")
+structure = ("primaryseq", "netsurfp", "g2p", "pioneer")
+annots = [c for c in variants.columns if c.split(".")[0] in structure]
 dataset = kasm.Dataset(
-    variants.select("variant", "gene", "beta", "se", "af", *scores),
+    variants.select("variant", "gene", "beta", "se", "af", *scores, *annots),
     gene_df=read("gene_annots"),
     beta_col="beta",
     se_col="se",
@@ -164,7 +166,36 @@ random_fit = kasm.fit_random_effects(model, exclude_genes=signif)
 fixed_fit = kasm.fit_fixed_effects(model, include_genes=signif, method="burden")
 hsq, hsq_se = kasm.combine_mixed_effects(random_fit=random_fit, fixed_fit=fixed_fit)
 print(f"missense h2 = {hsq:.4f} (SE {hsq_se:.4f})")  # paper: 0.0311 (SE 0.0014)
+
+# Enrichment of missense h2 in 20 structural annotations, relative to their
+# share of heterozygosity: random effects on subthreshold genes, fixed effects
+# on significant genes.
+enrich = kasm.Model(dataset, model.options)
+enrich.compute_suffstats(extra_enrich_cols=annots)
+enrich.compute_jk_suffstats(exclude_genes=signif)
+init = {q: random_fit.gene_coef_dict[q] for q in ["q1", "q2", "q3", "q4", "q5"]}
+for annot in annots:
+    _, rand = kasm.fit_random_effects(
+        enrich, extra_enrich_col=annot, init_gene_coef=init
+    )
+    _, fixed = kasm.fit_fixed_effects(
+        enrich, extra_enrich_col=annot, include_genes=signif
+    )
+    print(
+        f"{annot:42} random {rand.enrichment():5.2f} (SE {rand.enrichment_se():.2f})"
+        f"  fixed {fixed.enrichment():5.2f} (SE {fixed.enrichment_se():.2f})"
+    )
+# paper: netsurfp.buried random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
 ```
+
+Measured on one CPU core:
+
+| Step | Time | Peak memory |
+|---|---|---|
+| Download (242 MB) | 6 s | 0.2 GB |
+| Heritability (missense, random + fixed) | 1 min | 4 GB |
+| Enrichment statistics for 20 annotations | 11 min | 20 GB |
+| Enrichment fits (20 × random + fixed) | 2 min | 20 GB |
 
 pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`; enrichment passes `extra_enrich_cols` to `compute_suffstats` and `extra_enrich_col` to `fit_random_effects`.
 
