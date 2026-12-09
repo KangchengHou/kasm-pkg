@@ -133,7 +133,7 @@ from huggingface_hub import snapshot_download
 
 root = snapshot_download("kasm-pkg/ukb-height", repo_type="dataset")
 read = lambda name: pl.read_parquet(f"{root}/{name}.parquet")
-scores = ["constant", "vep.polyphen", "cadd.EsmScoreMissense", "am.pathogenicity"]
+scores = ["constant", "polyphen", "esm", "alphamissense"]
 variants = read("variant_annots").filter(pl.col("variant_class") == "missense")
 variants = variants.join(read("sumstats"), on="variant", maintain_order="left")
 dataset = kasm.Dataset(
