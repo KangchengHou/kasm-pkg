@@ -122,6 +122,52 @@ To run KASM on your own data:
 The [documentation](https://github.com/KangchengHou/kasm-pkg/blob/main/DOCS.md)
 covers each step, the LD matrix format, and examples on a 50-gene dataset.
 
+## Reproducing UK Biobank height
+
+The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (242 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height in about 1.5 minutes and 4 GB of memory:
+
+```python
+import kasm
+import polars as pl
+from huggingface_hub import snapshot_download
+
+root = snapshot_download("kasm-pkg/ukb-height", repo_type="dataset")
+read = lambda name: pl.read_parquet(f"{root}/{name}.parquet")
+scores = ["constant", "vep.polyphen", "cadd.EsmScoreMissense", "am.pathogenicity"]
+variants = read("variant_annots").filter(pl.col("variant_class") == "missense")
+variants = variants.join(read("sumstats"), on="variant", maintain_order="left")
+dataset = kasm.Dataset(
+    variants.select("variant", "gene", "beta", "se", "af", *scores),
+    gene_df=read("gene_annots"),
+    beta_col="beta",
+    se_col="se",
+    sample_size=variants["n"][0],
+    ldm=f"{root}/exome.ldm",
+)
+model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        maf_col="af",
+        maf_bins={"ultrarare": (0, 1e-5), "rare": (1e-5, 1e-4), "lf": (1e-4, 1)},
+        gene_annot_cols=["q1", "q2", "q3", "q4", "q5"],
+        burden_cols=scores,
+        burden_by_maf=True,
+        overdispersion_cols=["constant"],
+        overdispersion_by_maf=True,
+    ),
+).compute_suffstats()
+
+# Significant genes (burden test, Bonferroni) enter as fixed effects.
+tests = model.compute_gene_pvalue(method="burden_1d")
+signif = tests.filter(pl.col("pvalue") < 0.05 / len(tests))["gene"].to_list()
+random_fit = kasm.fit_random_effects(model, exclude_genes=signif)
+fixed_fit = kasm.fit_fixed_effects(model, include_genes=signif, method="burden")
+hsq, hsq_se = kasm.combine_mixed_effects(random_fit=random_fit, fixed_fit=fixed_fit)
+print(f"missense h2 = {hsq:.4f} (SE {hsq_se:.4f})")  # paper: 0.0311 (SE 0.0014)
+```
+
+pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`; enrichment passes `extra_enrich_cols` to `compute_suffstats` and `extra_enrich_col` to `fit_random_effects`.
+
 ## Development
 
 Contributions are welcome: open an
