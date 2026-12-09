@@ -197,7 +197,7 @@ Measured on one CPU core:
 | Enrichment statistics for 20 annotations | 11 min | 20 GB |
 | Enrichment fits (20 × random + fixed) | 2 min | 20 GB |
 
-pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`; enrichment passes `extra_enrich_cols` to `compute_suffstats` and `extra_enrich_col` to `fit_random_effects`.
+pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`.
 
 ## Development
 
