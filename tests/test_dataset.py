@@ -525,9 +525,9 @@ def test_closing_a_dataset_releases_the_panel(synthetic, synthetic_ldm_path):
     ) as dataset:
         dataset.load_ldm("GENE_A")
         loader = dataset._ldm_loader
-        assert loader._zfile.fp is not None
+        assert not loader._file.closed
     # The archive handle itself is released, not merely forgotten.
-    assert loader._zfile.fp is None
+    assert loader._file.closed
     assert dataset._ldm_loader is None
     # Still usable afterwards; the loader is simply reopened.
     assert dataset.load_ldm("GENE_A").shape == (3, 3)

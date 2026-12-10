@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import mmap
 import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 import polars as pl
@@ -251,6 +252,51 @@ class PanelBlocks:
         )
 
 
+@dataclass(frozen=True)
+class _PanelIndex:
+    """A panel's gene and variant metadata and its member table."""
+
+    gene_names: tuple[str, ...]
+    gene_position: dict[str, int]
+    byte_offsets: np.ndarray
+    variant_bytes: bytes
+    members: dict[str, ZipInfo]
+
+
+@functools.lru_cache(maxsize=1)
+def _panel_index(path: str, version: tuple[int, ...]) -> _PanelIndex:
+    """Read a panel's metadata once; the most recent panel stays cached.
+
+    Every Dataset on one panel opens its own loader, and the metadata is the
+    costly part of opening. ``version`` holds the file's inode, size and
+    change times, so a rewritten panel is read again.
+    """
+    with ZipFile(path) as archive:
+        gene_names = tuple(archive.read("meta/genes.txt").decode().splitlines())
+        if len(set(gene_names)) != len(gene_names):
+            raise ValueError("LDM metadata contains duplicate gene names")
+        byte_offsets = np.frombuffer(
+            archive.read("meta/gene_byte_offsets.i8"), dtype="<i8"
+        )
+        variant_bytes = archive.read("meta/variant_ids.txt")
+        members = {info.filename: info for info in archive.infolist()}
+    if len(byte_offsets) != len(gene_names) + 1:
+        raise ValueError("LDM metadata offset counts do not match its genes")
+    if (
+        byte_offsets[0] != 0
+        or np.any(byte_offsets[1:] < byte_offsets[:-1])
+        or byte_offsets[-1] != len(variant_bytes)
+    ):
+        raise ValueError("LDM metadata contains invalid offsets")
+    return _PanelIndex(
+        gene_names=gene_names,
+        gene_position={gene: position for position, gene in enumerate(gene_names)},
+        byte_offsets=byte_offsets,
+        variant_bytes=variant_bytes,
+        members=members,
+    )
+
+
 class LDMLoader:
     """Load a compact correlation panel and align each gene to a Dataset."""
 
@@ -258,30 +304,18 @@ class LDMLoader:
         self.path = Path(path)
         if self.path.suffix != ".ldm" or not self.path.is_file():
             raise ValueError(f"LD panel must be a .ldm file, got {self.path}")
-        self._zfile = ZipFile(self.path)
-        try:
-            self._gene_names = self._zfile.read("meta/genes.txt").decode().splitlines()
-            if len(set(self._gene_names)) != len(self._gene_names):
-                raise ValueError("LDM metadata contains duplicate gene names")
-            self._gene_position = {
-                gene: position for position, gene in enumerate(self._gene_names)
-            }
-            self._byte_offsets = np.frombuffer(
-                self._zfile.read("meta/gene_byte_offsets.i8"), dtype="<i8"
-            )
-            self._variant_bytes = self._zfile.read("meta/variant_ids.txt")
-            expected_offsets = len(self._gene_names) + 1
-            if len(self._byte_offsets) != expected_offsets:
-                raise ValueError("LDM metadata offset counts do not match its genes")
-            if (
-                self._byte_offsets[0] != 0
-                or np.any(self._byte_offsets[1:] < self._byte_offsets[:-1])
-                or self._byte_offsets[-1] != len(self._variant_bytes)
-            ):
-                raise ValueError("LDM metadata contains invalid offsets")
-        except Exception:
-            self._zfile.close()
-            raise
+        stat = self.path.stat()
+        index = _panel_index(
+            str(self.path.resolve()),
+            (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns),
+        )
+        self._gene_names = index.gene_names
+        self._gene_position = index.gene_position
+        self._byte_offsets = index.byte_offsets
+        self._variant_bytes = index.variant_bytes
+        self._members = index.members
+        # Held for member reads and released by close().
+        self._file = open(self.path, "rb")  # noqa: SIM115
 
     @property
     def genes(self) -> set[str]:
@@ -310,7 +344,7 @@ class LDMLoader:
                 f"duplicate variant IDs requested for {gene!r}; LD would be structurally singular"
             )
         panel_ids = self._ids(gene)
-        matrix, vector = _unpack_chunk(self._zfile.read(f"matrix/{gene}.bin"))
+        matrix, vector = _unpack_chunk(self._read_members([f"matrix/{gene}.bin"])[0])
         if matrix.shape[0] != len(panel_ids):
             raise ValueError(f"LDM metadata and matrix disagree for {gene!r}")
         if not np.isfinite(matrix.data).all() or not np.isfinite(vector).all():
@@ -453,12 +487,9 @@ class LDMLoader:
     def _read_members(self, names) -> list[bytes]:
         """Decompressed, CRC-checked member payloads, read through one mapping."""
         payloads = []
-        with (
-            open(self.path, "rb") as handle,
-            mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as archive,
-        ):
+        with mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) as archive:
             for name in names:
-                info = self._zfile.getinfo(name)
+                info = self._members[name]
                 header = _LOCAL_HEADER.unpack_from(archive, info.header_offset)
                 if header[0] != b"PK\x03\x04":
                     raise BadZipFile(f"bad local file header for {name!r}")
@@ -478,7 +509,7 @@ class LDMLoader:
         return payloads
 
     def close(self) -> None:
-        self._zfile.close()
+        self._file.close()
 
     def __enter__(self):
         return self

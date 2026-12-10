@@ -253,10 +253,12 @@ class Model:
         )
         het = self.dataset._derived.get(key)
         if het is None:
-            starts = np.asarray(
-                [self.dataset.gene_slice(gene).start for gene in self.genes],
+            sizes = np.fromiter(
+                self.dataset.variants_per_gene.values(),
                 dtype=np.intp,
+                count=self.dataset.n_genes,
             )
+            starts = np.cumsum(sizes) - sizes
             het = np.add.reduceat(self.variant_scale() ** 2, starts)
             het.flags.writeable = False
             self.dataset._derived[key] = het

@@ -276,11 +276,10 @@ def _random_gene_annot_components(model, result, exclude_genes):
     codes = annotations.argmax(axis=1)
     names = tuple(model.options.gene_annot_cols or ("constant",))
     block_of_gene = result.gene_blocks[keep]
-    starts = np.asarray(
-        [model.dataset.gene_slice(gene).start for gene in genes], dtype=np.intp
-    )
     gene_het = model._gene_het()[keep]
-    gene_variants = np.diff(np.append(starts, model.dataset.n_variants))[keep]
+    gene_variants = np.fromiter(
+        model.dataset.variants_per_gene.values(), dtype=np.intp, count=len(genes)
+    )[keep]
     het = np.bincount(codes, weights=gene_het, minlength=len(names))
     het_by_block = np.zeros((result.n_jk_blocks, len(names)))
     np.add.at(het_by_block, (block_of_gene, codes), gene_het)
