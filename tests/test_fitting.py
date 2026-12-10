@@ -675,11 +675,12 @@ def test_genes_on_disjoint_columns_get_weights():
     The pooled start then has no variance in some gene's columns; that gene
     says nothing about it, where 0/0 used to stop the search.
     """
-    weights = optimal_1d_weights(
-        np.array([[1.0, 0.0], [0.0, 2.0], [0.5, 0.0]]),
-        np.array([np.diag([1.0, 0.0]), np.diag([0.0, 1.0]), np.diag([2.0, 0.0])]),
-    )
-    np.testing.assert_allclose(weights, [1.0, 1.0])
+    beta = np.array([[1.0, 0.0], [0.0, 2.0], [0.5, 0.0]])
+    cov = np.array([np.diag([1.0, 0.0]), np.diag([0.0, 1.0]), np.diag([2.0, 0.0])])
+    weights = optimal_1d_weights(beta, cov)
+    # Every direction with both weights nonzero attains 1 + 4 + 0.125.
+    assert np.all(weights != 0)
+    np.testing.assert_allclose(total_chisq(beta, cov, weights), 5.125)
     block = np.zeros((3, 3))
     block[:2, :2] = [[1.0, 0.3], [0.3, 1.0]]
     weights = optimal_1d_weights(

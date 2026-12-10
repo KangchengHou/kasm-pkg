@@ -343,10 +343,11 @@ def optimal_1d_weights(
     if n_burden == 1:
         return np.ones(1)
 
-    # A column with no variance and no effect in any gene, such as an empty
-    # MAF bin, does not enter the objective: it gets weight 0 rather than
-    # whatever its start gave it, and the climbs run on the other columns.
-    live = (np.einsum("gii->i", burden_cov) > 0) | (burden_beta != 0).any(axis=0)
+    # A column with no variance in any gene, such as an empty MAF bin, does not
+    # enter the objective: its scores lie along null directions and are
+    # dropped. It gets weight 0 rather than whatever its start gave it, and
+    # the climbs run on the other columns.
+    live = np.einsum("gii->i", burden_cov) > 0
     rng = np.random.default_rng(seed)
     random_starts = [
         rng.standard_normal(n_burden)[live] for _ in range(n_random_starts)
