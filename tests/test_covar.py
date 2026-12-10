@@ -810,7 +810,7 @@ def test_covariance_indicator_validation(values):
             diagonal_indices=(), burden_indices=(), cross_pairs=(), cross_indices=()
         ),
         genes=("g",),
-        dataset=SimpleNamespace(variant_df=lambda gene: frame),
+        dataset=SimpleNamespace(variant_df=lambda gene=None: frame),
     )
     with pytest.raises(ValueError, match="0/1"):
         kasm.covar._group_projection(model, "indicator", "indicator")
@@ -974,15 +974,18 @@ def test_group_projection_matches_dense_kernel_oracle():
         diagonal_indices=(2, 3, 4),
     )
     dataset = SimpleNamespace(
-        variant_df=lambda gene: pl.DataFrame({"is_missense": mask, "is_plof": ~mask}),
+        variant_df=lambda gene=None: pl.DataFrame(
+            {"is_missense": mask, "is_plof": ~mask}
+        ),
+        variants_per_gene={"g": len(mask)},
     )
     model = SimpleNamespace(
         layout=layout,
         dataset=dataset,
         genes=("g",),
         options=SimpleNamespace(kernel_groups=_CLASS_GROUPS),
-        burden_wgts=lambda gene: burden_wgts,
-        diag_kernel_weights=lambda gene: diagonal,
+        burden_wgts=lambda gene=None: burden_wgts,
+        diag_kernel_weights=lambda gene=None: diagonal,
     )
     kernels = [
         np.outer(burden_wgts[:, 0], burden_wgts[:, 0]),
