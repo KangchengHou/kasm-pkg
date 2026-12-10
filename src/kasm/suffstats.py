@@ -1494,17 +1494,29 @@ def compute_jk_suffstats(
     selected_blocks, annot = block_of[keep], gene_annot[keep]
     gene_kernel_mask = gene_group_mask[:, layout.kernel_groups]
     kept_mask = gene_kernel_mask[keep]
-    upper = np.triu_indices(suffstats.n_kernels)
-    blocks = fitting.annotation_block_sums(
-        suffstats.pair_trace_upper[keep]
-        * kept_mask[:, upper[0]]
-        * kept_mask[:, upper[1]],
-        suffstats.trace[keep] * kept_mask,
-        suffstats.quadform[keep] * kept_mask,
-        annot,
-        selected_blocks,
-        n_blocks=n_jk_blocks,
-    )
+    if kept_mask.all():
+        # Every kernel of a kept gene is retained: sum the stored moments in
+        # place, with excluded genes in no block.
+        blocks = fitting.annotation_block_sums(
+            suffstats.pair_trace_upper,
+            suffstats.trace,
+            suffstats.quadform,
+            gene_annot,
+            np.where(keep, block_of, -1),
+            n_blocks=n_jk_blocks,
+        )
+    else:
+        upper = np.triu_indices(suffstats.n_kernels)
+        blocks = fitting.annotation_block_sums(
+            suffstats.pair_trace_upper[keep]
+            * kept_mask[:, upper[0]]
+            * kept_mask[:, upper[1]],
+            suffstats.trace[keep] * kept_mask,
+            suffstats.quadform[keep] * kept_mask,
+            annot,
+            selected_blocks,
+            n_blocks=n_jk_blocks,
+        )
     # Only block-level base triangles are expanded for the numerical solver.
     blocks["pt0"] = unpack_symmetric(blocks["pt0"], suffstats.n_kernels)
     blocks["pt1"] = np.moveaxis(
@@ -1604,16 +1616,28 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                 else gene_kernel_mask
             )
             pair_rows = stored.diagonal if from_grams else _pair_rows(ext)
-            enrich_ext = fitting.annotation_block_sums(
-                pair_rows[keep]
-                * new_gene_kernel_mask[:, :, None]
-                * columns[:, None, :],
-                ext.trace[keep] * new_gene_kernel_mask,
-                ext.quadform[keep] * new_gene_kernel_mask,
-                annot,
-                selected_blocks,
-                base.n_jk_blocks,
-            )
+            if gene_kernel_mask.all():
+                # Nothing is masked: sum the stored moments in place, with
+                # excluded genes in no block.
+                enrich_ext = fitting.annotation_block_sums(
+                    pair_rows,
+                    ext.trace,
+                    ext.quadform,
+                    gene_annot,
+                    np.where(keep, base.gene_blocks, -1),
+                    base.n_jk_blocks,
+                )
+            else:
+                enrich_ext = fitting.annotation_block_sums(
+                    pair_rows[keep]
+                    * new_gene_kernel_mask[:, :, None]
+                    * columns[:, None, :],
+                    ext.trace[keep] * new_gene_kernel_mask,
+                    ext.quadform[keep] * new_gene_kernel_mask,
+                    annot,
+                    selected_blocks,
+                    base.n_jk_blocks,
+                )
             if from_grams:
                 weights = (
                     np.column_stack((np.ones(len(annot)), annot)) * support[:, None]

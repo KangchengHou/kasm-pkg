@@ -279,7 +279,7 @@ def _random_gene_annot_components(model, result, exclude_genes):
     starts = np.asarray(
         [model.dataset.gene_slice(gene).start for gene in genes], dtype=np.intp
     )
-    gene_het = np.add.reduceat(model.variant_scale() ** 2, starts)[keep]
+    gene_het = model._gene_het()[keep]
     gene_variants = np.diff(np.append(starts, model.dataset.n_variants))[keep]
     het = np.bincount(codes, weights=gene_het, minlength=len(names))
     het_by_block = np.zeros((result.n_jk_blocks, len(names)))

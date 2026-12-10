@@ -488,7 +488,9 @@ def annotation_weighted_sums(values, gene_annot, block_of_gene, n_blocks):
         rows = np.flatnonzero(block_of_gene == block)
         if not rows.size:
             continue
-        selected = values[rows]
+        # A block of consecutive genes is read in place rather than copied.
+        contiguous = rows[-1] - rows[0] + 1 == rows.size
+        selected = values[rows[0] : rows[-1] + 1] if contiguous else values[rows]
         plain[block] = selected.sum(axis=0)
         weighted[block] = (
             selected.reshape(len(rows), -1).T @ gene_annot[rows]

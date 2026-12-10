@@ -181,6 +181,9 @@ class Dataset:
         self._ldm_source = None if ldm is None else str(ldm)
         self._ldm_loader: LDMLoader | None = None
         self._blocks = None
+        # Read-only arrays derived from the variant columns, shared by every
+        # Model on this Dataset.
+        self._derived: dict = {}
 
         for col in (beta_col, se_col):
             if variant_df.schema[col] != pl.Float64:

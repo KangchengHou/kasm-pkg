@@ -244,6 +244,24 @@ class Model:
         se = self.dataset.variant_values(self.dataset.se_col, gene)
         return 1.0 / (se * np.sqrt(self.dataset.sample_size))
 
+    def _gene_het(self) -> np.ndarray:
+        """Per-gene sums of squared variant scales, in gene order. Read-only."""
+        key = (
+            "gene_het",
+            self.options.variant_variance_from_maf,
+            self.options.maf_col if self.options.variant_variance_from_maf else None,
+        )
+        het = self.dataset._derived.get(key)
+        if het is None:
+            starts = np.asarray(
+                [self.dataset.gene_slice(gene).start for gene in self.genes],
+                dtype=np.intp,
+            )
+            het = np.add.reduceat(self.variant_scale() ** 2, starts)
+            het.flags.writeable = False
+            self.dataset._derived[key] = het
+        return het
+
     def burden_wgts(self, gene: str | None = None) -> np.ndarray:
         """Burden weights ``U``, shape ``(m, n_burden)``.
 
@@ -403,14 +421,28 @@ def _validate_columns(dataset: Dataset, options: KernelOptions) -> None:
 
 
 def _maf_masks(dataset: Dataset, options: KernelOptions) -> dict[str, np.ndarray]:
-    """Float 0/1 membership mask per MAF bin, over all variants."""
+    """Float 0/1 membership mask per MAF bin, over all variants.
+
+    Read-only, and built once per Dataset for each MAF column and binning.
+    """
     if not options.maf_bins:
         return {}
-    maf = dataset.variant_values(options.maf_col)
-    return {
-        name: ((low <= maf) & (maf < high)).astype(np.float64)
-        for name, (low, high) in options.maf_bins.items()
-    }
+    key = (
+        "maf_masks",
+        options.maf_col,
+        tuple((name, *bounds) for name, bounds in options.maf_bins.items()),
+    )
+    masks = dataset._derived.get(key)
+    if masks is None:
+        maf = dataset.variant_values(options.maf_col)
+        masks = {
+            name: ((low <= maf) & (maf < high)).astype(np.float64)
+            for name, (low, high) in options.maf_bins.items()
+        }
+        for mask in masks.values():
+            mask.flags.writeable = False
+        dataset._derived[key] = masks
+    return dict(masks)
 
 
 def _count_unbinned(dataset, options, masks) -> int:
