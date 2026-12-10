@@ -140,26 +140,26 @@ variants = (
 )
 annots = [
     # Primary sequence
-    "large_volume_changing",
-    "hydrophobicity_disrupting",
-    "charge_reversing",
+    "volume_change",
+    "hydrophobicity_change",
+    "charge_reversal",
     # Secondary motif
-    "most_disordered",
+    "disordered",
     "coil",
-    "alpha_helix",
-    "beta_sheet",
+    "helix",
+    "sheet",
     "transmembrane",
     # Tertiary folding
-    "monomer_buried",
-    "nonbonded_interaction_intrachain",
-    "hydrogen_bond_intrachain",
+    "buried",
+    "intra_nonbonded",
+    "intra_hbond",
     "salt_bridge",
-    "disulfide_bond",
+    "disulfide",
     # Protein complex
-    "nonbonded_interaction_interchain",
-    "hydrogen_bond_interchain",
-    "pdb_supported_interface",
-    "homology_inferred_interface",
+    "inter_nonbonded",
+    "inter_hbond",
+    "interface_pdb",
+    "interface_homology",
     "pioneer_medium",
     "pioneer_high",
     "pioneer_very_high",
@@ -211,9 +211,9 @@ for annot in annots:
     rows.append([annot, rand.enrichment(), rand.enrichment_se()])
     rows[-1] += [fixed.enrichment(), fixed.enrichment_se()]
 columns = ["annotation", "random", "random_se", "fixed", "fixed_se"]
-with pl.Config(tbl_rows=-1, float_precision=2, fmt_str_lengths=40):
+with pl.Config(tbl_rows=-1, float_precision=2):
     print(pl.DataFrame(rows, schema=columns, orient="row"))
-# paper, monomer_buried: random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
+# paper, buried: random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
 ```
 
 Measured on one CPU core:
