@@ -3,6 +3,7 @@
 import numpy as np
 import polars as pl
 import pytest
+from extension_helpers import inject_ld
 from scipy import sparse
 
 import kasm
@@ -30,8 +31,8 @@ def model(monkeypatch):
     )
     dataset = kasm.Dataset(frame, beta_col="beta", se_col="se", sample_size=10000)
     corr = 0.3 ** np.abs(np.subtract.outer(np.arange(size), np.arange(size)))
-    monkeypatch.setattr(
-        dataset, "load_ldm", lambda gene: LDM(sparse.csr_matrix(corr), np.zeros(size))
+    inject_ld(
+        monkeypatch, dataset, lambda gene: LDM(sparse.csr_matrix(corr), np.zeros(size))
     )
     return kasm.Model(
         dataset, kasm.KernelOptions(burden_cols=["base"], independent_col="constant")

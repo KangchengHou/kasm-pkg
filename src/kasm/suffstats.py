@@ -18,9 +18,9 @@ per-gene quantities, so they are computed once, stored, and reused. For kernels
 Symmetric statistics are packed upper triangles, and every array is gene-major
 so one gene's block is contiguous.
 
-The reducer at the bottom of this module takes an ``LDM`` and NumPy arrays.
-``compute_suffstats`` is the orchestration around it that knows about
-``Model``; the arithmetic does not.
+``compute_suffstats`` gathers NumPy arrays from ``Model`` and hands every gene
+to the compiled sweep in ``cpp/sweep.cpp``; the arithmetic never sees
+``Model``.
 """
 
 from __future__ import annotations
@@ -28,15 +28,13 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass, field, replace
+from functools import cached_property
 
 import numpy as np
 
+from kasm import _core
 from kasm._logging import logger
 from kasm.kernels import KernelLayout
-from kasm.ldm import LDM
-
-_LOG_EVERY = 1000
-
 
 # ---------------------------------------------------------------------------
 # Packed symmetric storage
@@ -100,6 +98,119 @@ def _extend_packed(
         :, row_positions[keep], columns[keep]
     ]
     return result
+
+
+def _extended_gram(base, extension, rows=slice(None)):
+    """Per-gene burden grams over an extension's burden columns."""
+    old, new = _burden_positions(base.burden_labels, extension.layout.burden_labels)
+    n_burden = extension.layout.n_burden
+    base_gram = unpack_symmetric(base.burden_cov_upper[rows], len(old))
+    gram = np.empty((len(base_gram), n_burden, n_burden))
+    gram[:, old[:, None], old] = base_gram
+    added = extension.payload.burden_cov[rows]
+    gram[:, new, :] = added
+    gram[:, :, new] = added.transpose(0, 2, 1)
+    return gram
+
+
+def _burden_positions(base_labels, extended_labels):
+    old = np.asarray(
+        [extended_labels.index(label) for label in base_labels], dtype=np.intp
+    )
+    return old, np.setdiff1d(np.arange(len(extended_labels)), old)
+
+
+def _low_rank_factors(layout):
+    """Burden positions and multiplier of each burden or cross kernel."""
+    index = KernelIndex.from_layout(layout)
+    kernels = np.r_[index.burden_indices, index.cross_indices]
+    left = np.r_[np.arange(len(index.burden_indices)), index.cross_left]
+    right = np.r_[np.arange(len(index.burden_indices)), index.cross_right]
+    multiplier = np.r_[
+        np.ones(len(index.burden_indices)), np.full(len(index.cross_indices), 2.0)
+    ]
+    return kernels, left, right, multiplier
+
+
+def _extension_pair_rows(base, extension, rows=slice(None)):
+    """Full per-gene pair rows of an extension's added kernels.
+
+    Kernel ``(p, q)`` with multiplier ``c`` is ``c sym(u_p u_q')``, so a burden
+    or cross pair is ``c1 c2 / 2 (G_p1p2 G_q1q2 + G_p1q2 G_q1p2)`` for the
+    burden gram ``G``; diagonal columns are stored.
+    """
+    if extension.pair_trace is not None:
+        return extension.pair_trace[rows]
+    layout = extension.layout
+    kernels, left, right, multiplier = _low_rank_factors(layout)
+    position = {kernel: i for i, kernel in enumerate(kernels)}
+    added = [position[kernel] for kernel in extension.new_indices]
+    p1, q1, c1 = left[added], right[added], multiplier[added]
+    gram = _extended_gram(base, extension, rows)
+    pair = np.zeros((len(gram), len(added), layout.n_kernels))
+    products = gram[:, p1[:, None], left] * gram[:, q1[:, None], right] + (
+        gram[:, p1[:, None], right] * gram[:, q1[:, None], left]
+    )
+    pair[:, :, kernels] = c1[:, None] * multiplier / 2 * products
+    pair[:, :, list(layout.diagonal_indices)] = extension.diag_pair_trace[rows]
+    return pair
+
+
+def _aggregate_pair_rows(base, extension, kept, weights, blocks, n_blocks):
+    """Block sums of full pair rows from grams and diagonal columns.
+
+    ``weights`` holds one column per channel for the kept genes. Every burden
+    or cross product has a factor ``G_ab`` with ``a`` an added burden column,
+    so each block needs only the weighted cross moments of those added rows
+    with the whole gram, whose symmetry halves the columns. Genes with zero
+    weight in a channel are skipped, which for binary gene annotations visits
+    each gene in two channels rather than all of them.
+    """
+    layout = extension.layout
+    kernels, left, right, multiplier = _low_rank_factors(layout)
+    position = {kernel: i for i, kernel in enumerate(kernels)}
+    added = [position[kernel] for kernel in extension.new_indices]
+    p1, q1, c1 = left[added], right[added], multiplier[added]
+    old, new = _burden_positions(base.burden_labels, layout.burden_labels)
+    rank = np.full(layout.n_burden, -1)
+    rank[new] = np.arange(len(new))
+    if np.any((rank[p1] < 0) & (rank[q1] < 0)):
+        raise ValueError("an added kernel must use an added burden column")
+    n_burden = layout.n_burden
+    added_rows = extension.payload.burden_cov[kept]
+    whole = _extend_packed(base.burden_cov_upper[kept], added_rows, old, new, n_burden)
+    added_rows = added_rows.reshape(len(added_rows), -1)
+    n_channels = weights.shape[1]
+    moments = np.zeros((n_blocks, n_channels, added_rows.shape[1], whole.shape[1]))
+    nonzero = weights != 0
+    for block in range(n_blocks):
+        genes = np.flatnonzero(blocks == block)
+        for channel in range(n_channels):
+            rows = genes[nonzero[genes, channel]]
+            if rows.size:
+                moments[block, channel] = (
+                    added_rows[rows] * weights[rows, channel, None]
+                ).T @ whole[rows]
+
+    def term(a, b, c, d):
+        # sum_g w_g G_ab G_cd with a or c an added column.
+        swap = rank[a] < 0
+        first, second = np.where(swap, c, a), np.where(swap, a, c)
+        firsts, seconds = np.where(swap, d, b), np.where(swap, b, d)
+        return moments[
+            :,
+            :,
+            rank[first] * n_burden + firsts,
+            _packed_positions(second, seconds, n_burden),
+        ]
+
+    shape = (len(added), len(kernels))
+    p1, q1 = np.broadcast_to(p1[:, None], shape), np.broadcast_to(q1[:, None], shape)
+    p2, q2 = np.broadcast_to(left, shape), np.broadcast_to(right, shape)
+    low = c1[:, None] * multiplier / 2 * (term(p1, p2, q1, q2) + term(p1, q2, q1, p2))
+    pair = np.zeros((n_blocks, len(added), layout.n_kernels, n_channels))
+    pair[:, :, kernels] = np.moveaxis(low, 1, -1)
+    return pair
 
 
 # ---------------------------------------------------------------------------
@@ -180,14 +291,20 @@ class ExtSuffStats:
     Per-gene moments have gene-leading axes. JK moments have block-leading
     axes and a final channel axis containing unweighted then annotation sums.
     Only rectangular added-kernel rows are retained, never sibling products.
+
+    Per-gene burden extensions of models without within-gene groups keep only
+    the diagonal-kernel columns of their pair rows, ``diag_pair_trace``: every
+    burden and cross column is a product of burden grams, which the parent
+    and ``payload.burden_cov`` already hold (see ``_extension_pair_rows``).
     """
 
     trace: np.ndarray
     quadform: np.ndarray
-    pair_trace: np.ndarray
+    pair_trace: np.ndarray | None
     layout: KernelLayout
     base_to_extended: np.ndarray
     payload: ExtraEnrichCols | CovarPayload
+    diag_pair_trace: np.ndarray | None = None
 
     @property
     def new_indices(self):
@@ -289,11 +406,31 @@ def _validate_extensions(parent, *, aggregated):
                     raise ValueError(
                         "covar independent kernel must belong to the independent indices"
                     )
+            compact = ext.pair_trace is None
+            if compact != (ext.diag_pair_trace is not None) or (
+                compact and (aggregated or namespace != "burden")
+            ):
+                raise ValueError(
+                    f"extension {name!r} needs pair rows, or only diagonal "
+                    "columns for a per-gene burden extension"
+                )
             expected = {
                 "trace": (n_rows, n_new, *channels),
                 "quadform": (n_rows, n_new, *channels),
-                "pair_trace": (n_rows, n_new, ext.layout.n_kernels, *channels),
             }
+            if compact:
+                expected["diag_pair_trace"] = (
+                    n_rows,
+                    n_new,
+                    len(ext.layout.diagonal_indices),
+                )
+            else:
+                expected["pair_trace"] = (
+                    n_rows,
+                    n_new,
+                    ext.layout.n_kernels,
+                    *channels,
+                )
             for key, shape in expected.items():
                 value = getattr(ext, key)
                 if np.shape(value) != shape or not np.isfinite(value).all():
@@ -417,8 +554,15 @@ def _save_extensions(stored, parent):
         )
         for position, ext in enumerate(extensions.values()):
             prefix = f"{namespace}_extension_{position}_"
-            for key in ("trace", "quadform", "pair_trace", "base_to_extended"):
-                stored[prefix + key] = getattr(ext, key)
+            for key in (
+                "trace",
+                "quadform",
+                "pair_trace",
+                "diag_pair_trace",
+                "base_to_extended",
+            ):
+                if getattr(ext, key) is not None:
+                    stored[prefix + key] = getattr(ext, key)
             stored[prefix + "layout_json"] = np.array(json.dumps(asdict(ext.layout)))
             for key, value in vars(ext.payload).items():
                 if value is not None:
@@ -450,8 +594,10 @@ def _load_extensions(stored, namespace):
         extensions[name] = ExtSuffStats(
             **{
                 key: stored[prefix + key]
-                for key in ("trace", "quadform", "pair_trace", "base_to_extended")
+                for key in ("trace", "quadform", "base_to_extended")
             },
+            pair_trace=stored.get(prefix + "pair_trace"),
+            diag_pair_trace=stored.get(prefix + "diag_pair_trace"),
             layout=_layout_from_dict(json.loads(str(stored[prefix + "layout_json"]))),
             payload=payload,
         )
@@ -574,7 +720,11 @@ class SuffStats:
         burden_beta[:, new_burden] = extension.payload.burden_beta
         return SuffStats(
             pair_trace_upper=_extend_packed(
-                base.pair_trace_upper, extension.pair_trace, old, new, n_kernels
+                base.pair_trace_upper,
+                _extension_pair_rows(base, extension),
+                old,
+                new,
+                n_kernels,
             ),
             trace=trace,
             quadform=quadform,
@@ -740,11 +890,14 @@ class JKSuffStats:
     def live_blocks(self):
         return np.flatnonzero(np.asarray(self.blocks["ng"]) > 0)
 
-    @property
+    @cached_property
     def totals(self):
-        return {key: value.sum(axis=0) for key, value in self.blocks.items()}
+        totals = {key: value.sum(axis=0) for key, value in self.blocks.items()}
+        for value in totals.values():
+            value.setflags(write=False)
+        return totals
 
-    @property
+    @cached_property
     def options(self):
         from kasm.kernels import KernelOptions
 
@@ -798,55 +951,121 @@ class JKSuffStats:
 # ---------------------------------------------------------------------------
 
 
-def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
-    """Compute a shared base and compact annotation extensions in one LD pass."""
-    from kasm.enrichment import _kernel_diagonal_weights_from_arrays
+_SWEEP_VARIANTS = 1 << 18
 
+
+def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStats:
+    """Compute a shared base and compact annotation extensions in one LD pass.
+
+    The compiled sweep visits each gene once and writes the base statistics
+    and every burden extension's added rows. ``n_threads`` splits genes across
+    threads; results do not depend on it.
+    """
     annotations = tuple(dict.fromkeys(extra_enrich_cols or ()))
     extended = {a: model._with_burden_column(a) for a in annotations}
     dataset, layout = model.dataset, model.layout
-    base_arrays = _empty_suffstats_arrays(dataset.n_genes, layout)
+    n_genes = dataset.n_genes
     base_labels = tuple(kernel.label for kernel in layout.kernel_ids)
-    mappings, new_indices, new_burden_indices, enrich_exts = {}, {}, {}, {}
-    old_burden_indices = {}
-    for annotation, value in extended.items():
-        labels = tuple(kernel.label for kernel in value.layout.kernel_ids)
+    base = dict(
+        pair_trace_upper=np.zeros((n_genes, packed_size(layout.n_kernels))),
+        trace=np.zeros((n_genes, layout.n_kernels)),
+        quadform=np.zeros((n_genes, layout.n_kernels)),
+        burden_cov_upper=np.zeros((n_genes, packed_size(layout.n_burden))),
+        burden_beta=np.zeros((n_genes, layout.n_burden)),
+        n_variants=np.asarray(
+            [dataset.variants_per_gene[gene] for gene in dataset.genes], dtype=np.int64
+        ),
+        total_het=np.zeros(n_genes),
+    )
+    targets = [
+        dict(
+            _sweep_kernels(layout, np.arange(layout.n_burden)),
+            rows=np.zeros(0, dtype=np.int32),
+            columns=np.zeros(0, dtype=np.int32),
+            burden=np.arange(layout.n_burden, dtype=np.int32),
+            new_burden=np.zeros(0, dtype=np.int32),
+            annotation=-1,
+            pair=base["pair_trace_upper"],
+            trace=base["trace"],
+            quad=base["quadform"],
+            gram=base["burden_cov_upper"],
+            beta=base["burden_beta"],
+        )
+    ]
+    base_diagonal = [layout.kernel_ids[i] for i in layout.diagonal_indices]
+    extensions, new_columns = {}, []
+    for position, (annotation, value) in enumerate(extended.items()):
+        ext_layout = value.layout
+        if [
+            ext_layout.kernel_ids[i] for i in ext_layout.diagonal_indices
+        ] != base_diagonal:
+            raise ValueError("a burden extension must keep the diagonal kernels")
+        labels = tuple(kernel.label for kernel in ext_layout.kernel_ids)
         mapping = np.asarray(
             [labels.index(label) for label in base_labels], dtype=np.intp
         )
-        new = np.setdiff1d(np.arange(value.layout.n_kernels), mapping)
+        new = np.setdiff1d(np.arange(ext_layout.n_kernels), mapping)
+        index = KernelIndex.from_layout(ext_layout)
+        if not np.isin(new, np.r_[index.burden_indices, index.cross_indices]).all():
+            raise ValueError("a burden extension must add only burden/cross kernels")
         old_burden = np.asarray(
-            [value.layout.burden_labels.index(label) for label in layout.burden_labels],
+            [ext_layout.burden_labels.index(label) for label in layout.burden_labels],
             dtype=np.intp,
         )
-        new_burden = np.setdiff1d(np.arange(value.layout.n_burden), old_burden)
-        mappings[annotation] = mapping
-        new_indices[annotation] = new
-        new_burden_indices[annotation] = new_burden
-        old_burden_indices[annotation] = old_burden
-        enrich_exts[annotation] = {
-            "pair_trace": np.zeros((dataset.n_genes, len(new), value.layout.n_kernels)),
-            "trace": np.zeros((dataset.n_genes, len(new))),
-            "quadform": np.zeros((dataset.n_genes, len(new))),
-            "burden_cov": np.zeros(
-                (dataset.n_genes, len(new_burden), value.layout.n_burden)
-            ),
-            "burden_beta": np.zeros((dataset.n_genes, len(new_burden))),
-            "total_hsq_weights": np.zeros((dataset.n_genes, value.layout.n_kernels)),
-            "annot_hsq_weights": np.zeros((dataset.n_genes, value.layout.n_kernels)),
-            "annot_het": np.zeros(dataset.n_genes),
-        }
-    maf_model = maf_trace = None
-    independent_traces = None
+        new_burden = np.setdiff1d(np.arange(ext_layout.n_burden), old_burden)
+        columns = np.empty(ext_layout.n_burden, dtype=np.int32)
+        columns[old_burden] = np.arange(layout.n_burden)
+        columns[new_burden] = (
+            layout.n_burden + len(new_columns) + np.arange(len(new_burden))
+        )
+        new_columns.extend(
+            (value, ext_layout.burden_indices[i], position) for i in new_burden
+        )
+        compact = model.options.within_gene_group_col is None
+        pair_columns = (
+            np.asarray(ext_layout.diagonal_indices, dtype=np.int32)
+            if compact
+            else np.arange(ext_layout.n_kernels, dtype=np.int32)
+        )
+        arrays = dict(
+            pair_trace=np.zeros((n_genes, len(new), len(pair_columns))),
+            trace=np.zeros((n_genes, len(new))),
+            quadform=np.zeros((n_genes, len(new))),
+            burden_cov=np.zeros((n_genes, len(new_burden), ext_layout.n_burden)),
+            burden_beta=np.zeros((n_genes, len(new_burden))),
+            total_hsq_weights=np.zeros((n_genes, ext_layout.n_kernels)),
+            annot_hsq_weights=np.zeros((n_genes, ext_layout.n_kernels)),
+            annot_het=np.zeros(n_genes),
+        )
+        extensions[annotation] = (mapping, arrays, compact)
+        targets.append(
+            dict(
+                _sweep_kernels(ext_layout, columns),
+                rows=new.astype(np.int32),
+                columns=pair_columns,
+                burden=columns,
+                new_burden=new_burden.astype(np.int32),
+                annotation=position,
+                pair=arrays["pair_trace"],
+                trace=arrays["trace"],
+                quad=arrays["quadform"],
+                gram=arrays["burden_cov"],
+                beta=arrays["burden_beta"],
+                total_weights=arrays["total_hsq_weights"],
+                annot_weights=arrays["annot_hsq_weights"],
+                annot_het=arrays["annot_het"],
+            )
+        )
+    owner = np.r_[
+        np.full(layout.n_burden, -1), [position for *_, position in new_columns]
+    ].astype(np.int32)
+
+    maf_model = maf_trace = independent_traces = None
     if model.options.maf_col is not None and model.options.maf_bins:
         from kasm.model import Model
 
         independent_traces = np.zeros(
-            (
-                dataset.n_genes,
-                len(layout.independent_indices),
-                len(model.options.maf_bins),
-            )
+            (n_genes, len(layout.independent_indices), len(model.options.maf_bins))
         )
         if not model.options.burden_by_maf:
             options = replace(
@@ -857,141 +1076,109 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
                 else model.options.burden_cols,
             )
             maf_model = Model(dataset, options)
-            maf_trace = np.empty((dataset.n_genes, options.layout.n_kernels))
-    base_index = KernelIndex.from_layout(layout)
-    base_scratch = np.zeros((layout.n_kernels, layout.n_kernels))
-    indices = {
-        annotation: KernelIndex.from_layout(value.layout)
-        for annotation, value in extended.items()
-    }
-    beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
-    covar_arrays, covar_groups = {}, {}
-    covar_names = None
+            maf_trace = np.empty((n_genes, options.layout.n_kernels))
     diagonal_positions = [
         layout.diagonal_indices.index(i) for i in layout.independent_indices
     ]
-    maf_index = None if maf_model is None else KernelIndex.from_layout(maf_model.layout)
-    from kasm.covar import _covar_extension_inputs
 
     started = time.monotonic()
     logger.info(
         "event=suffstats_start variants=%d genes=%d kernels=%d",
         dataset.n_variants,
-        dataset.n_genes,
+        n_genes,
         layout.n_kernels,
     )
-    for position, gene in enumerate(dataset.genes):
-        rows = dataset.gene_slice(gene)
-        scale = model.variant_scale(gene)
-        d2 = scale**2
-        base_arrays["total_het"][position] = d2.sum()
-        ld = dataset.load_ldm(gene).scale(scale)
+    blocks = dataset._panel_blocks()
+    scale = model.variant_scale()
+    beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
+    partition = model.burden_partition_codes()
+    gene_offset = np.asarray(
+        [0, *(dataset.gene_slice(gene).stop for gene in dataset.genes)], dtype=np.int64
+    )
+    for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
+        rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
+        # The sweep reads column-major designs: one contiguous row per column.
+        design = np.concatenate(
+            [model.burden_wgts(rows=rows).T]
+            + [
+                value._design([kernel], None, rows).T
+                for value, kernel, _ in new_columns
+            ]
+        )
+        diagonal = model.diag_kernel_weights(rows=rows)
+        r_diag = np.empty(rows.stop - rows.start)
+        data = dict(
+            _sweep_ld(blocks, g0, g1, rows),
+            gene_offset=gene_offset[g0 : g1 + 1] - gene_offset[g0],
+            scale=np.ascontiguousarray(scale[rows]),
+            beta=np.ascontiguousarray(beta_tilde[rows]),
+            design=design,
+            owner=owner,
+            partition=None if partition is None else partition[rows].astype(np.int32),
+            diag=np.ascontiguousarray(diagonal.T),
+            annotation=np.stack([dataset.variant_values(a)[rows] for a in annotations])
+            if annotations
+            else None,
+            total_het=base["total_het"][g0:g1],
+            r_diag=r_diag,
+        )
+        _core.gene_sweep(
+            data,
+            [_target_slice(target, g0, g1) for target in targets],
+            False,
+            n_threads,
+        )
+        starts = gene_offset[g0:g1] - gene_offset[g0]
         if independent_traces is not None:
             membership = np.column_stack(
                 [mask[rows] for mask in model._maf_masks.values()]
             )
-            independent_traces[position] = np.einsum(
-                "v,vi,vm->im",
-                ld.diag(),
-                model.diag_kernel_weights(gene)[:, diagonal_positions],
-                membership,
+            independent_traces[g0:g1] = np.add.reduceat(
+                np.einsum(
+                    "v,vi,vm->vim", r_diag, diagonal[:, diagonal_positions], membership
+                ),
+                starts,
+                axis=0,
             )
-            if maf_model is not None:
-                maf_trace[position] = reduce_gene_trace(
-                    ldm=ld,
-                    burden_wgts=maf_model.burden_wgts(gene),
-                    burden_partition=maf_model.burden_partition_codes(gene),
-                    diag_weights=maf_model.diag_kernel_weights(gene),
-                    index=maf_index,
-                )
-
-        def burden_inputs(gene=gene, d2=d2):
-            for annotation, value in extended.items():
-                burden = value.burden_wgts(gene)
-                diagonal = value.diag_kernel_weights(gene)
-                annotation_values = dataset.variant_values(annotation, gene)
-                total, annotated = _kernel_diagonal_weights_from_arrays(
-                    value.layout, burden, d2, annotation_values, diagonal
-                )
-                yield (
-                    annotation,
-                    {
-                        "burden_wgts": burden,
-                        "diag_weights": diagonal,
-                        "index": indices[annotation],
-                        "new": new_indices[annotation],
-                        "new_burden": new_burden_indices[annotation],
-                        "base_burden_positions": old_burden_indices[annotation],
-                        "attribution": {
-                            "total_hsq_weights": total,
-                            "annot_hsq_weights": annotated,
-                            "annot_het": annotation_values @ d2,
-                        },
-                    },
-                )
-
-        emitted = []
-        for kind, name, stats in compute_gene_suffstats(
-            ldm=ld,
-            beta_tilde=beta_tilde[rows],
-            burden_wgts=model.burden_wgts(gene),
-            burden_partition=model.burden_partition_codes(gene),
-            diag_weights=model.diag_kernel_weights(gene),
-            index=base_index,
-            scratch=base_scratch,
-            burden_extensions=burden_inputs(),
-            covar_extensions=_covar_extension_inputs(model, gene)
-            if model.options.extra_covar_kernel_functions()
-            else (),
-        ):
-            if kind == "base":
-                _store_gene(base_arrays, position, stats, rows.stop - rows.start)
-            elif kind == "burden":
-                for key, array in enrich_exts[name].items():
-                    array[position] = stats[key]
-            else:
-                emitted.append(name)
-                group = stats.pop("kernel_group")
-                if position == 0:
-                    covar_groups[name] = group
-                    covar_arrays[name] = {
-                        key: np.empty(
-                            (dataset.n_genes, *np.shape(value)),
-                            dtype=np.asarray(value).dtype,
-                        )
-                        for key, value in stats.items()
-                    }
-                if name not in covar_arrays or covar_groups[name] != group:
-                    raise ValueError(
-                        "covar extension names or groups changed between genes"
-                    )
-                for key, array in covar_arrays[name].items():
-                    if np.shape(stats[key]) != array.shape[1:]:
-                        raise ValueError(
-                            f"covar extension {name!r} {key} shape changed between genes"
-                        )
-                    array[position] = stats[key]
-        if covar_names is None:
-            covar_names = tuple(emitted)
-        elif tuple(emitted) != covar_names:
-            raise ValueError(
-                "extra_covar_kernel_fun must return the same kernel names in the same order for every gene"
+        if maf_model is not None:
+            maf_layout = maf_model.layout
+            trace_data = dict(
+                data,
+                design=np.ascontiguousarray(maf_model.burden_wgts(rows=rows).T),
+                owner=np.full(maf_layout.n_burden, -1, dtype=np.int32),
+                partition=None
+                if model.options.within_gene_group_col is None
+                else data["partition"],
+                diag=np.ascontiguousarray(maf_model.diag_kernel_weights(rows=rows).T),
+                annotation=None,
+                total_het=None,
+                r_diag=None,
             )
-        if (position + 1) % _LOG_EVERY == 0:
-            logger.info(
-                "event=suffstats_progress genes=%d/%d elapsed_seconds=%.3f",
-                position + 1,
-                dataset.n_genes,
-                time.monotonic() - started,
+            trace_target = dict(
+                _sweep_kernels(maf_layout, np.arange(maf_layout.n_burden)),
+                rows=np.zeros(0, dtype=np.int32),
+                columns=np.zeros(0, dtype=np.int32),
+                burden=np.arange(maf_layout.n_burden, dtype=np.int32),
+                new_burden=np.zeros(0, dtype=np.int32),
+                annotation=-1,
+                trace=maf_trace[g0:g1],
             )
+            _core.gene_sweep(trace_data, [trace_target], True, n_threads)
+        logger.info(
+            "event=suffstats_progress genes=%d/%d elapsed_seconds=%.3f",
+            g1,
+            n_genes,
+            time.monotonic() - started,
+        )
+    covar_arrays, covar_groups = _covar_suffstats(model, beta_tilde)
     logger.info(
         "event=suffstats_complete elapsed_seconds=%.3f variants=%d genes=%d",
         time.monotonic() - started,
         dataset.n_variants,
-        dataset.n_genes,
+        n_genes,
     )
-    base = SuffStats(
-        **base_arrays,
+    stats = SuffStats(
+        **base,
         genes=tuple(dataset.genes),
         kernel_labels=base_labels,
         burden_labels=layout.burden_labels,
@@ -999,12 +1186,14 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
         maf_independent_trace=independent_traces,
     )
     result = {}
-    for annotation, emodel in extended.items():
-        values = enrich_exts[annotation]
+    for annotation, (mapping, values, compact) in extensions.items():
         result[annotation] = ExtSuffStats(
-            **{key: values[key] for key in ("trace", "quadform", "pair_trace")},
-            layout=emodel.layout,
-            base_to_extended=mappings[annotation],
+            trace=values["trace"],
+            quadform=values["quadform"],
+            pair_trace=None if compact else values["pair_trace"],
+            diag_pair_trace=values["pair_trace"] if compact else None,
+            layout=extended[annotation].layout,
+            base_to_extended=mapping,
             payload=ExtraEnrichCols(
                 **{
                     key: values[key]
@@ -1048,28 +1237,133 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
                 n_pairs=values["pair_counts"],
             ),
         )
-    return replace(base, burden_extensions=result, covar_extensions=covar_extensions)
+    return replace(stats, burden_extensions=result, covar_extensions=covar_extensions)
 
 
-def _empty_suffstats_arrays(n_genes, layout):
+def _sweep_kernels(layout, burden_columns):
+    """Each kernel's kind, design columns and multiplier for the sweep."""
+    index = KernelIndex.from_layout(layout)
+    columns = np.asarray(burden_columns, dtype=np.int32)
+    kind = np.full(layout.n_kernels, -1, dtype=np.int32)
+    p = np.zeros(layout.n_kernels, dtype=np.int32)
+    q = np.zeros(layout.n_kernels, dtype=np.int32)
+    c = np.zeros(layout.n_kernels)
+    kind[index.burden_indices] = 0
+    p[index.burden_indices] = q[index.burden_indices] = columns
+    c[index.burden_indices] = 1.0
+    kind[index.cross_indices] = 0
+    p[index.cross_indices] = columns[index.cross_left]
+    q[index.cross_indices] = columns[index.cross_right]
+    c[index.cross_indices] = 2.0
+    heritable = set(layout.independent_indices)
+    for position, kernel in enumerate(index.diag_indices):
+        kind[kernel] = 1 if kernel in heritable else 2
+        p[kernel] = position
+    if (kind < 0).any():
+        raise ValueError("every kernel must be burden, cross or diagonal")
+    return dict(kind=kind, p=p, q=q, c=c)
+
+
+def _gene_chunks(gene_offset, n_variants):
+    """Consecutive gene ranges of about ``n_variants`` variants each."""
+    start = 0
+    n_genes = len(gene_offset) - 1
+    while start < n_genes:
+        stop = int(
+            np.searchsorted(gene_offset, gene_offset[start] + n_variants, side="right")
+        )
+        stop = min(max(stop - 1, start + 1), n_genes)
+        yield start, stop
+        start = stop
+
+
+def _sweep_ld(blocks, g0, g1, rows):
     return dict(
-        pair_trace_upper=np.zeros((n_genes, packed_size(layout.n_kernels))),
-        trace=np.zeros((n_genes, layout.n_kernels)),
-        quadform=np.zeros((n_genes, layout.n_kernels)),
-        burden_cov_upper=np.zeros((n_genes, packed_size(layout.n_burden))),
-        burden_beta=np.zeros((n_genes, layout.n_burden)),
-        n_variants=np.zeros(n_genes, dtype=np.int64),
-        total_het=np.zeros(n_genes),
+        located=blocks.located[rows],
+        row_offset=blocks.row_offset[g0 : g1 + 1],
+        indptr_offset=blocks.indptr_offset[g0 : g1 + 1],
+        nnz_offset=blocks.nnz_offset[g0 : g1 + 1],
+        indptr=blocks.indptr,
+        indices=blocks.indices,
+        data=blocks.data,
+        mean=blocks.mean,
     )
 
 
-def _store_gene(a, pos, stats, n):
-    a["pair_trace_upper"][pos] = pack_symmetric(stats["pair_trace"])
-    a["trace"][pos] = stats["trace"]
-    a["quadform"][pos] = stats["quadform"]
-    a["burden_cov_upper"][pos] = pack_symmetric(stats["burden_cov"])
-    a["burden_beta"][pos] = stats["burden_beta"]
-    a["n_variants"][pos] = n
+def _target_slice(target, g0, g1):
+    outputs = (
+        "pair",
+        "trace",
+        "quad",
+        "gram",
+        "beta",
+        "total_weights",
+        "annot_weights",
+        "annot_het",
+    )
+    return {
+        key: value[g0:g1] if key in outputs and value is not None else value
+        for key, value in target.items()
+    }
+
+
+def _covar_suffstats(model, beta_tilde):
+    """Covar extensions, from each gene's scaled LD."""
+    if not model.options.extra_covar_kernel_functions():
+        return {}, {}
+    from kasm.covar import _compute_covar_ext, _covar_extension_inputs
+
+    dataset, layout = model.dataset, model.layout
+    index = KernelIndex.from_layout(layout)
+    covar_arrays, covar_groups = {}, {}
+    covar_names = None
+    for position, gene in enumerate(dataset.genes):
+        rows = dataset.gene_slice(gene)
+        ld = dataset.load_ldm(gene).scale(model.variant_scale(gene))
+        burden_wgts = model.burden_wgts(gene)
+        diag_weights = model.diag_kernel_weights(gene)
+        propagated = ld @ burden_wgts
+        emitted = []
+        for name, covar_ext in _covar_extension_inputs(model, gene):
+            emitted.append(name)
+            group = covar_ext["kernel_group"]
+            stats = _compute_covar_ext(
+                kernel=covar_ext["kernel"],
+                with_indep=covar_ext["with_indep"],
+                independent_indices=covar_ext["independent_indices"],
+                ldm=ld,
+                beta_tilde=beta_tilde[rows],
+                burden_wgts=burden_wgts,
+                diag_weights=diag_weights,
+                index=index,
+                propagated_burden_wgts=propagated,
+            )
+            if position == 0:
+                covar_groups[name] = group
+                covar_arrays[name] = {
+                    key: np.empty(
+                        (dataset.n_genes, *np.shape(value)),
+                        dtype=np.asarray(value).dtype,
+                    )
+                    for key, value in stats.items()
+                }
+            if name not in covar_arrays or covar_groups[name] != group:
+                raise ValueError(
+                    "covar extension names or groups changed between genes"
+                )
+            for key, array in covar_arrays[name].items():
+                if np.shape(stats[key]) != array.shape[1:]:
+                    raise ValueError(
+                        f"covar extension {name!r} {key} shape changed between genes"
+                    )
+                array[position] = stats[key]
+        if covar_names is None:
+            covar_names = tuple(emitted)
+        elif tuple(emitted) != covar_names:
+            raise ValueError(
+                "extra_covar_kernel_fun must return the same kernel names in the same order for every gene"
+            )
+    return covar_arrays, covar_groups
 
 
 def _normalize_excluded_genes(exclude_genes, genes, kernel_group_names):
@@ -1167,15 +1461,14 @@ def compute_jk_suffstats(
     keep = np.ones(suffstats.n_genes, dtype=bool) if grouped else gene_group_mask[:, 0]
     selected_blocks, annot = block_of[keep], gene_annot[keep]
     gene_kernel_mask = gene_group_mask[:, layout.kernel_groups]
+    kept_mask = gene_kernel_mask[keep]
     upper = np.triu_indices(suffstats.n_kernels)
     blocks = fitting.annotation_block_sums(
-        (
-            suffstats.pair_trace_upper
-            * gene_kernel_mask[:, upper[0]]
-            * gene_kernel_mask[:, upper[1]]
-        )[keep],
-        (suffstats.trace * gene_kernel_mask)[keep],
-        (suffstats.quadform * gene_kernel_mask)[keep],
+        suffstats.pair_trace_upper[keep]
+        * kept_mask[:, upper[0]]
+        * kept_mask[:, upper[1]],
+        suffstats.trace[keep] * kept_mask,
+        suffstats.quadform[keep] * kept_mask,
         annot,
         selected_blocks,
         n_blocks=n_jk_blocks,
@@ -1262,20 +1555,47 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
     result = {"burden_extensions": {}, "covar_extensions": {}}
     for namespace in ("burden", "covar"):
         for name, ext in getattr(suffstats, namespace + "_extensions").items():
-            gene_kernel_mask = gene_group_mask[:, ext.layout.kernel_groups]
+            # Masks and moments of the kept genes only.
+            gene_kernel_mask = gene_group_mask[:, ext.layout.kernel_groups][keep]
             new_gene_kernel_mask = gene_kernel_mask[:, ext.new_indices]
+            columns = (
+                gene_kernel_mask
+                if ext.pair_trace is not None
+                else gene_kernel_mask[:, list(ext.layout.diagonal_indices)]
+            )
+            pair_rows = (
+                ext.pair_trace if ext.pair_trace is not None else ext.diag_pair_trace
+            )
             enrich_ext = fitting.annotation_block_sums(
-                (
-                    ext.pair_trace
-                    * new_gene_kernel_mask[:, :, None]
-                    * gene_kernel_mask[:, None, :]
-                )[keep],
-                (ext.trace * new_gene_kernel_mask)[keep],
-                (ext.quadform * new_gene_kernel_mask)[keep],
+                pair_rows[keep]
+                * new_gene_kernel_mask[:, :, None]
+                * columns[:, None, :],
+                ext.trace[keep] * new_gene_kernel_mask,
+                ext.quadform[keep] * new_gene_kernel_mask,
                 annot,
                 selected_blocks,
                 base.n_jk_blocks,
             )
+            if ext.pair_trace is None:
+                # One kernel group: a gene's mask is the same for every kernel.
+                support = gene_kernel_mask[:, 0]
+                if not np.all(gene_kernel_mask == support[:, None]):
+                    raise ValueError("burden extensions require a single kernel group")
+                weights = (
+                    np.column_stack((np.ones(len(annot)), annot)) * support[:, None]
+                )
+                pair = _aggregate_pair_rows(
+                    suffstats,
+                    ext,
+                    keep,
+                    weights,
+                    selected_blocks,
+                    base.n_jk_blocks,
+                )
+                diagonal = list(ext.layout.diagonal_indices)
+                pair[:, :, diagonal, 0] = enrich_ext["pt0"]
+                pair[:, :, diagonal, 1:] = enrich_ext["pt1"]
+                enrich_ext["pt0"], enrich_ext["pt1"] = pair[..., 0], pair[..., 1:]
             keys = (
                 ("total_hsq_weights", "annot_hsq_weights")
                 if namespace == "burden"
@@ -1283,7 +1603,7 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
             )
             weights = {
                 key: fitting.annotation_weighted_sums(
-                    (getattr(ext.payload, key) * gene_kernel_mask)[keep],
+                    getattr(ext.payload, key)[keep] * gene_kernel_mask,
                     annot,
                     selected_blocks,
                     base.n_jk_blocks,
@@ -1294,7 +1614,7 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
             def counts(values):
                 return np.bincount(
                     selected_blocks,
-                    weights=(values * new_gene_kernel_mask.any(axis=1))[keep],
+                    weights=values[keep] * new_gene_kernel_mask.any(axis=1),
                     minlength=base.n_jk_blocks,
                 )
 
@@ -1390,38 +1710,8 @@ def _assemble_jk_blocks(base, rows, old, n_kernels):
 
 
 # ---------------------------------------------------------------------------
-# The reducer: an LDM and arrays only
+# Covar extensions reuse the diagonal moments of an LDM and arrays
 # ---------------------------------------------------------------------------
-
-
-def _kernel_quadforms(scores, diagonal_quad, index):
-    quadform = np.zeros(index.n_kernels)
-    quadform[index.burden_indices] = np.einsum("pe,pe->p", scores, scores)
-    quadform[index.cross_indices] = 2.0 * np.einsum(
-        "ce,ce->c", scores[index.cross_left], scores[index.cross_right]
-    )
-    quadform[index.diag_indices] = diagonal_quad
-    return quadform
-
-
-def reduce_gene_rhs(
-    *, beta_tilde, burden_wgts, burden_partition=None, diag_weights, index
-):
-    """Common RHS array math for refreshing retained gene statistics."""
-    burden_beta = burden_wgts.T @ beta_tilde
-    scores = (
-        burden_beta[:, None]
-        if burden_partition is None
-        else np.einsum(
-            "vpe,v->pe",
-            _partitioned_burden_wgts_factors(burden_wgts, burden_partition),
-            beta_tilde,
-        )
-    )
-    return dict(
-        quadform=_kernel_quadforms(scores, diag_weights.T @ (beta_tilde**2), index),
-        burden_beta=burden_beta,
-    )
 
 
 def _diagonal_moments(ldm, beta_tilde, weights, propagated, index):
@@ -1441,294 +1731,3 @@ def _diagonal_moments(ldm, beta_tilde, weights, propagated, index):
         propagated[:, index.cross_right, :],
     )
     return weights.T @ ldm.diag(), weights.T @ (beta_tilde**2), pair
-
-
-def compute_gene_suffstats(
-    *,
-    ldm,
-    beta_tilde,
-    burden_wgts,
-    diag_weights,
-    index,
-    burden_partition=None,
-    scratch=None,
-    burden_extensions=(),
-    covar_extensions=(),
-):
-    """Yield the baseline and one extension at a time for a single gene.
-
-    Inputs are arrays and sparse kernels. The baseline LD-propagated burden
-    design is reused by covar extensions and by the baseline columns of each
-    burden extension. No pair matrix crosses two different extensions.
-    """
-    # Shared intermediates belong to this gene call, before either output family.
-    propagated = ldm @ burden_wgts
-    burden_cov = burden_wgts.T @ propagated
-    burden_beta = burden_wgts.T @ beta_tilde
-    n_burden = burden_wgts.shape[1]
-    if burden_partition is None:
-        base_factor_beta = burden_beta[:, None]
-    else:
-        base_factors = _partitioned_burden_wgts_factors(burden_wgts, burden_partition)
-        n_partitions = base_factors.shape[-1]
-        flat = base_factors.reshape(len(burden_wgts), -1)
-        base_projected_factors = (ldm @ flat).reshape(base_factors.shape)
-        base_factor_cov = (
-            flat.T @ base_projected_factors.reshape(len(burden_wgts), -1)
-        ).reshape(n_burden, n_partitions, n_burden, n_partitions)
-        base_factor_beta = np.einsum("vpe,v->pe", base_factors, beta_tilde)
-    quadform = _kernel_quadforms(
-        base_factor_beta, np.zeros(len(index.diag_indices)), index
-    )
-    n_kernels = index.n_kernels
-    pair_trace = np.zeros((n_kernels, n_kernels)) if scratch is None else scratch
-    pair_trace.fill(0.0)
-    trace = np.zeros(n_kernels)
-    burden_index = index.burden_indices
-    cross_index = index.cross_indices
-    left, right = index.cross_left, index.cross_right
-
-    # -- burden and cross kernels, all from G = U' R_s U ---------------------
-    # K_p = u_p u_p' is rank one, so tr(K_p R_s) = G_pp,
-    # tr(K_p R_s K_q R_s) = G_pq^2, and b' K_p b = (u_p' b)^2.
-    if burden_partition is None:
-        if burden_index.size:
-            pair_trace[np.ix_(burden_index, burden_index)] = burden_cov**2
-            trace[burden_index] = np.diag(burden_cov)
-
-        if cross_index.size:
-            # K_c = u_p u_q' + u_q u_p'.
-            burden_cross_pair_trace = 2.0 * burden_cov[:, left] * burden_cov[:, right]
-            pair_trace[np.ix_(burden_index, cross_index)] = burden_cross_pair_trace
-            pair_trace[np.ix_(cross_index, burden_index)] = burden_cross_pair_trace.T
-            pair_trace[np.ix_(cross_index, cross_index)] = 2.0 * (
-                burden_cov[np.ix_(left, left)] * burden_cov[np.ix_(right, right)]
-                + burden_cov[np.ix_(left, right)] * burden_cov[np.ix_(right, left)]
-            )
-            trace[cross_index] = 2.0 * burden_cov[left, right]
-    elif burden_index.size:
-        # Contract G[burden, group, burden, group] directly. The public logical
-        # kernels are sums over same-group factors; no m-by-m kernel is formed.
-        trace[burden_index] = np.einsum("pepe->p", base_factor_cov)
-        pair_trace[np.ix_(burden_index, burden_index)] = np.einsum(
-            "peqf,peqf->pq", base_factor_cov, base_factor_cov
-        )
-        if cross_index.size:
-            trace[cross_index] = 2.0 * np.trace(
-                base_factor_cov[left, :, right, :], axis1=1, axis2=2
-            )
-            factors_flat = base_factor_cov.transpose(0, 2, 1, 3).reshape(
-                n_burden * n_burden, n_partitions * n_partitions
-            )
-            factor_gram = (factors_flat @ factors_flat.T).reshape(
-                n_burden, n_burden, n_burden, n_burden
-            )
-            positions = np.arange(n_burden)
-            burden_cross_pair_trace = (
-                2.0
-                * factor_gram[
-                    positions[:, None],
-                    left[None, :],
-                    positions[:, None],
-                    right[None, :],
-                ]
-            )
-            pair_trace[np.ix_(burden_index, cross_index)] = burden_cross_pair_trace
-            pair_trace[np.ix_(cross_index, burden_index)] = burden_cross_pair_trace.T
-            pair_trace[np.ix_(cross_index, cross_index)] = 2.0 * (
-                factor_gram[
-                    left[:, None],
-                    left[None, :],
-                    right[:, None],
-                    right[None, :],
-                ]
-                + factor_gram[
-                    left[:, None],
-                    right[None, :],
-                    right[:, None],
-                    left[None, :],
-                ]
-            )
-
-    # -- diagonal kernels: independent and overdispersion --------------------
-    diagonal_index = index.diag_indices
-    if diagonal_index.size:
-        diagonal_trace, diagonal_quadform, diagonal_pair = _diagonal_moments(
-            ldm,
-            beta_tilde,
-            diag_weights,
-            propagated[:, :, None]
-            if burden_partition is None
-            else base_projected_factors,
-            index,
-        )
-        trace[diagonal_index] = diagonal_trace
-        quadform[diagonal_index] = diagonal_quadform
-        diagonal_pair[:, diagonal_index] = ldm.diag_pair_trace(diag_weights)
-        pair_trace[diagonal_index, :] = diagonal_pair
-        pair_trace[:, diagonal_index] = diagonal_pair.T
-
-    yield (
-        "base",
-        None,
-        dict(
-            pair_trace=pair_trace,
-            trace=trace,
-            quadform=quadform,
-            burden_cov=burden_cov,
-            burden_beta=burden_beta,
-        ),
-    )
-    for name, burden_ext in burden_extensions:
-        extension_index = burden_ext["index"]
-        old, new = burden_ext["base_burden_positions"], burden_ext["new_burden"]
-        weights = burden_ext["burden_wgts"]
-        added = weights[:, new]
-        projected_new = ldm @ added
-        n_burden = weights.shape[1]
-        gram = np.empty((n_burden, n_burden))
-        gram[np.ix_(old, old)] = burden_cov
-        gram[np.ix_(old, new)] = burden_wgts.T @ projected_new
-        gram[np.ix_(new, old)] = gram[np.ix_(old, new)].T
-        gram[np.ix_(new, new)] = added.T @ projected_new
-        beta = np.empty(n_burden)
-        beta[old], beta[new] = burden_beta, added.T @ beta_tilde
-        if burden_partition is None:
-            covariance = gram[:, :, None, None]
-            scores = beta[:, None]
-            projected = np.empty((len(weights), n_burden, 1))
-            projected[:, old, 0], projected[:, new, 0] = propagated, projected_new
-        else:
-            factors = _partitioned_burden_wgts_factors(added, burden_partition)
-            n_parts = factors.shape[-1]
-            new_projected = (ldm @ factors.reshape(len(weights), -1)).reshape(
-                factors.shape
-            )
-            old_factors = (
-                base_factors if len(old) else np.empty((len(weights), 0, n_parts))
-            )
-            covariance = np.empty((n_burden, n_burden, n_parts, n_parts))
-            if len(old):
-                covariance[np.ix_(old, old)] = base_factor_cov.transpose(0, 2, 1, 3)
-            cross = np.einsum("vpe,vqf->pqef", old_factors, new_projected)
-            covariance[np.ix_(old, new)] = cross
-            covariance[np.ix_(new, old)] = cross.transpose(1, 0, 3, 2)
-            covariance[np.ix_(new, new)] = np.einsum(
-                "vpe,vqf->pqef", factors, new_projected
-            )
-            scores = np.empty((n_burden, n_parts))
-            if len(old):
-                scores[old] = base_factor_beta
-            scores[new] = np.einsum("vpe,v->pe", factors, beta_tilde)
-            projected = np.empty((len(weights), n_burden, n_parts))
-            if len(old):
-                projected[:, old] = base_projected_factors
-            projected[:, new] = new_projected
-        # Each low-rank kernel is sym(u_p u_q') times one (burden) or two (cross).
-        low_rank = np.r_[extension_index.burden_indices, extension_index.cross_indices]
-        left = np.r_[np.arange(n_burden), extension_index.cross_left]
-        right = np.r_[np.arange(n_burden), extension_index.cross_right]
-        multiplier = np.r_[
-            np.ones(n_burden), np.full(len(extension_index.cross_indices), 2.0)
-        ]
-        rows = burden_ext["new"]
-        pair = np.zeros((len(rows), extension_index.n_kernels))
-        trace, quad = np.empty(len(rows)), np.empty(len(rows))
-        for row, kernel in enumerate(rows):
-            position = np.flatnonzero(low_rank == kernel)
-            if len(position) != 1:
-                raise ValueError(
-                    "a burden extension must add only burden/cross kernels"
-                )
-            p, q, c = left[position[0]], right[position[0]], multiplier[position[0]]
-            pair[row, low_rank] = (
-                c
-                * multiplier
-                / 2
-                * (
-                    np.einsum("kef,kef->k", covariance[p, left], covariance[q, right])
-                    + np.einsum("kef,kef->k", covariance[p, right], covariance[q, left])
-                )
-            )
-            pair[row, extension_index.diag_indices] = c * np.einsum(
-                "vd,ve,ve->d",
-                burden_ext["diag_weights"],
-                projected[:, p],
-                projected[:, q],
-            )
-            trace[row] = c * np.trace(covariance[p, q])
-            quad[row] = c * (scores[p] @ scores[q])
-        yield (
-            "burden",
-            name,
-            dict(
-                pair_trace=pair,
-                trace=trace,
-                quadform=quad,
-                burden_cov=gram[new],
-                burden_beta=beta[new],
-                **burden_ext["attribution"],
-            ),
-        )
-
-    from kasm.covar import _compute_covar_ext
-
-    for name, covar_ext in covar_extensions:
-        yield (
-            "covar",
-            name,
-            {
-                "kernel_group": covar_ext["kernel_group"],
-                **_compute_covar_ext(
-                    kernel=covar_ext["kernel"],
-                    with_indep=covar_ext["with_indep"],
-                    independent_indices=covar_ext["independent_indices"],
-                    ldm=ldm,
-                    beta_tilde=beta_tilde,
-                    burden_wgts=burden_wgts,
-                    diag_weights=diag_weights,
-                    index=index,
-                    propagated_burden_wgts=propagated,
-                ),
-            },
-        )
-
-
-def reduce_gene_trace(
-    *,
-    ldm: LDM,
-    burden_wgts: np.ndarray,
-    burden_partition: np.ndarray | None,
-    diag_weights: np.ndarray,
-    index: KernelIndex,
-) -> np.ndarray:
-    """LD-weighted kernel traces only, without RHS or kernel-pair moments."""
-    factors = (
-        burden_wgts[:, :, None]
-        if burden_partition is None
-        else _partitioned_burden_wgts_factors(burden_wgts, burden_partition)
-    )
-    projected = (ldm @ factors.reshape(len(factors), -1)).reshape(factors.shape)
-    trace = np.zeros(index.n_kernels)
-    trace[index.burden_indices] = np.einsum("vpe,vpe->p", factors, projected)
-    trace[index.cross_indices] = 2.0 * np.einsum(
-        "vce,vce->c", factors[:, index.cross_left], projected[:, index.cross_right]
-    )
-    trace[index.diag_indices] = diag_weights.T @ ldm.diag()
-    return trace
-
-
-def _partitioned_burden_wgts_factors(
-    burden_wgts: np.ndarray, partition: np.ndarray
-) -> np.ndarray:
-    """One masked burden weight per logical column and local partition."""
-    partition = np.asarray(partition)
-    if partition.shape != (burden_wgts.shape[0],):
-        raise ValueError("burden_partition must have one value per variant")
-    if not np.issubdtype(partition.dtype, np.integer):
-        raise TypeError("burden_partition must contain integer codes")
-    codes = partition.astype(np.intp, copy=False)
-    if (codes < 0).any():
-        raise ValueError("burden_partition codes must be nonnegative")
-    membership = codes[:, None] == np.arange(codes.max() + 1)
-    return burden_wgts[:, :, None] * membership[:, None, :]

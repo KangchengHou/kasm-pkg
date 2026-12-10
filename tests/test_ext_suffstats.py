@@ -11,6 +11,7 @@ import kasm
 from kasm.ldm import LDM
 from kasm.suffstats import ExtraEnrichCols, CovarPayload, _select_jk_extension
 from test_covar import _base_dense_kernels
+from extension_helpers import inject_ld
 
 
 def covar_kernels(frame):
@@ -52,9 +53,9 @@ def covar_indep_model(monkeypatch):
         covariance = factor @ factor.T + 4 * np.eye(size)
         scale = np.sqrt(np.diag(covariance))
         correlations[gene] = covariance / np.outer(scale, scale)
-    monkeypatch.setattr(
+    inject_ld(
+        monkeypatch,
         dataset,
-        "load_ldm",
         lambda gene: LDM(sparse.csr_matrix(correlations[gene]), np.zeros(size)),
     )
     model = kasm.Model(

@@ -12,6 +12,7 @@ import pytest
 from conftest import SYNTHETIC_MAF_BINS, MAF_BINS
 
 from kasm import Dataset, KernelOptions, Model, fitting
+from kasm import suffstats as suffstats_module
 from kasm.suffstats import (
     JKSuffStats,
     SuffStats,
@@ -851,26 +852,28 @@ def test_retained_extensions_and_each_block_match_dense_attribution(
 
 def test_jackknife_requires_explicit_gene_preparation(synthetic_dataset, monkeypatch):
     model = Model(synthetic_dataset, small_options())
-    original = synthetic_dataset.load_ldm
+    original = suffstats_module._core.gene_sweep
     calls = []
 
-    def load(gene):
-        calls.append(gene)
-        return original(gene)
+    def sweep(*args):
+        calls.append(args)
+        return original(*args)
 
-    monkeypatch.setattr(synthetic_dataset, "load_ldm", load)
+    monkeypatch.setattr(suffstats_module._core, "gene_sweep", sweep)
     with pytest.raises(ValueError, match="no sufficient statistics"):
         model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
     assert not calls
     model.compute_suffstats(extra_enrich_cols=["buried"])
+    n_sweeps = len(calls)
+    assert n_sweeps
     jk_stats = model.compute_jk_suffstats(
         exclude_genes=[],
         n_jk_blocks=2,
     )
-    assert calls == model.genes
+    assert len(calls) == n_sweeps
     assert isinstance(model.suffstats, SuffStats)
     again = model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
-    assert calls == model.genes
+    assert len(calls) == n_sweeps
     for key in jk_stats.blocks:
         np.testing.assert_array_equal(jk_stats.blocks[key], again.blocks[key])
 
@@ -923,8 +926,10 @@ def test_conversion_unpacks_only_aggregated_base_blocks(synthetic_dataset, monke
     shapes = []
 
     def unpack_blocks(packed, size):
-        shapes.append(packed.shape)
-        assert packed.shape[0] == 3
+        # Per-gene burden grams are small; kernel-pair triangles stay packed.
+        if size == model.n_kernels:
+            shapes.append(packed.shape)
+            assert packed.shape[0] == 3
         return original(packed, size)
 
     monkeypatch.setattr(module, "unpack_symmetric", unpack_blocks)
@@ -933,9 +938,15 @@ def test_conversion_unpacks_only_aggregated_base_blocks(synthetic_dataset, monke
         "pair_trace",
         lambda *_args, **_kwargs: pytest.fail("expanded per-gene base matrices"),
     )
-    monkeypatch.setattr(
-        module, "_extend_packed", lambda *_: pytest.fail("assembled per-gene extension")
-    )
+    original_extend = module._extend_packed
+
+    def extend_grams_only(base, rows, old, new, n):
+        # Burden grams may be extended; kernel-pair triangles may not.
+        if len(old) != model.layout.n_burden:
+            pytest.fail("assembled per-gene extension")
+        return original_extend(base, rows, old, new, n)
+
+    monkeypatch.setattr(module, "_extend_packed", extend_grams_only)
     jk_stats = model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=3)
     assert shapes == [
         (3, packed_size(model.n_kernels)),

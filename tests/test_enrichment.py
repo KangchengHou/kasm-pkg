@@ -435,6 +435,8 @@ def test_unconverged_random_enrichment_replicate_retains_standard_errors(
             result = [{**fit, "converged": False} for fit in result]
         return result
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", force_one_failure)
     fitted.compute_jk_suffstats(exclude_genes=significant, n_jk_blocks=2)
     fit, result = fit_random_effects(
@@ -776,6 +778,8 @@ def test_enrichment_uses_one_augmented_fit_and_initializes_deletes(
         calls.append(kwargs)
         return solver(*args, **kwargs)
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", record_solver)
     fitted.compute_jk_suffstats(exclude_genes=significant, n_jk_blocks=n_blocks)
     fit, info = fit_random_effects(

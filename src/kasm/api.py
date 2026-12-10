@@ -276,16 +276,17 @@ def _random_gene_annot_components(model, result, exclude_genes):
     codes = annotations.argmax(axis=1)
     names = tuple(model.options.gene_annot_cols or ("constant",))
     block_of_gene = result.gene_blocks[keep]
-    het = np.zeros(len(names))
+    starts = np.asarray(
+        [model.dataset.gene_slice(gene).start for gene in genes], dtype=np.intp
+    )
+    gene_het = np.add.reduceat(model.variant_scale() ** 2, starts)[keep]
+    gene_variants = np.diff(np.append(starts, model.dataset.n_variants))[keep]
+    het = np.bincount(codes, weights=gene_het, minlength=len(names))
     het_by_block = np.zeros((result.n_jk_blocks, len(names)))
-    n_variants = np.zeros(len(names), dtype=np.int64)
+    np.add.at(het_by_block, (block_of_gene, codes), gene_het)
+    n_variants = np.bincount(codes, weights=gene_variants, minlength=len(names))
+    n_variants = n_variants.astype(np.int64)
     n_genes = np.bincount(codes, minlength=len(names))
-    for gene, code, block in zip(np.asarray(genes)[keep], codes, block_of_gene):
-        variant_het = model.variant_scale(str(gene)) ** 2
-        value = float(variant_het.sum())
-        het[code] += value
-        het_by_block[block, code] += value
-        n_variants[code] += len(variant_het)
     het_jk = het[None] if result.n_jk_blocks == 1 else het - het_by_block
     return pl.DataFrame(
         {
@@ -326,6 +327,7 @@ def fit_random_effects(
     psd_burden_coef: bool = False,
     max_iter: int = 50,
     tol: float = 1e-6,
+    n_threads: int = 1,
 ) -> (
     RandomFit
     | dict[str, RandomFit]
@@ -336,8 +338,10 @@ def fit_random_effects(
     Selecting ``extra_enrich_col`` returns ``(fit, enrichment)`` from one
     augmented fit. Selecting ``extra_covar_kernel`` returns ``(fit, covar)``
     from one full covar-augmented fit. Otherwise return a RandomFit or the existing
-    model mapping.
+    model mapping. ``n_threads`` runs independent starts and jackknife deletes
+    in parallel; results do not depend on it.
     """
+    n_threads = fitting.check_n_threads(n_threads)
     if type(psd_burden_coef) is not bool:
         raise TypeError("psd_burden_coef must be Boolean")
     if type(fix_gene_coef) is not bool:
@@ -472,10 +476,11 @@ def fit_random_effects(
         fix_gene_coef=fix_gene_coef,
         max_iter=max_iter,
         tol=tol,
+        n_threads=n_threads,
     )
-    extension_result = None
+    extension_result = selected = None
     if extra_enrich_col is not None or extra_covar_kernel is not None:
-        result, extension_result = _fit_extensions(
+        result, extension_result, selected = _fit_extensions(
             base,
             extra_enrich_col=extra_enrich_col,
             extra_covar_kernel=extra_covar_kernel,
@@ -503,12 +508,7 @@ def fit_random_effects(
         report_model = model_or_models
         report_stats = base
         if extension_result is not None:
-            extension = (
-                base.burden_extensions[extra_enrich_col]
-                if extra_enrich_col is not None
-                else _select_covar_extension(base.covar_extensions, extra_covar_kernel)
-            )
-            report_stats = _select_jk_extension(base, extension)
+            report_stats = selected
             if extra_enrich_col is not None:
                 report_model = report_model._with_burden_column(extra_enrich_col)
         result = _assemble_random_reports(
@@ -631,22 +631,24 @@ def _prepare_random_mapping(
 def _fit_extensions(
     base, *, extra_enrich_col=None, extra_covar_kernel=None, **fit_options
 ):
-    """Select one determined system per fit; keep the common solver lifecycle."""
+    """Select one determined system per fit; keep the common solver lifecycle.
+
+    Returns the fit, the extension readout and the selected statistics.
+    """
     if extra_enrich_col is not None:
         if len(base.layout.kernel_group_names) != 1:
             raise ValueError("enrichment requires a single kernel group")
         if extra_enrich_col not in base.burden_extensions:
             raise KeyError(f"unknown burden extension: {extra_enrich_col!r}")
         extension = base.burden_extensions[extra_enrich_col]
-        fit = _fit_random_effects(_select_jk_extension(base, extension), **fit_options)[
-            "model"
-        ]
+        selected = _select_jk_extension(base, extension)
+        fit = _fit_random_effects(selected, **fit_options)["model"]
         attribution = dict(
             vars(extension.payload),
             annotation=extra_enrich_col,
             total_het=base.total_het,
         )
-        return fit, _random_enrich_result(attribution, fit)
+        return fit, _random_enrich_result(attribution, fit), selected
     extension = _select_covar_extension(base.covar_extensions, extra_covar_kernel)
     selected = _select_jk_extension(base, extension)
     if len(extension.new_indices) > 1:
@@ -666,7 +668,7 @@ def _fit_extensions(
                     f"covar extension {extra_covar_kernel!r}: covar independent kernel is exactly redundant with {base.kernel_labels[i]}"
                 )
     fit = _fit_random_effects(selected, **fit_options)["model"]
-    return fit, _covar._project_covar_fit(base, fit, extension)
+    return fit, _covar._project_covar_fit(base, fit, extension), selected
 
 
 def fit_fixed_effects(

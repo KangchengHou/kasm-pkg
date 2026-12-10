@@ -60,7 +60,7 @@ class Model:
 
     # -- sufficient statistics -----------------------------------------------
 
-    def compute_suffstats(self, extra_enrich_cols=None) -> Model:
+    def compute_suffstats(self, extra_enrich_cols=None, *, n_threads: int = 1) -> Model:
         """Retain the base, requested burden extensions, and configured covar extensions.
 
         Parameters
@@ -68,9 +68,15 @@ class Model:
         extra_enrich_cols : list[str] or None
             Finite enrichment columns to reduce in the same LD pass. Select one
             later with ``fit_random_effects(extra_enrich_col=...)``.
+        n_threads : int
+            Threads for the per-gene LD pass. Results do not depend on it.
         """
         requested = tuple(dict.fromkeys(extra_enrich_cols or ()))
-        self.suffstats = compute_suffstats(self, extra_enrich_cols=requested or None)
+        self.suffstats = compute_suffstats(
+            self,
+            extra_enrich_cols=requested or None,
+            n_threads=fitting.check_n_threads(n_threads),
+        )
         self.jk_suffstats = None
         return self
 
@@ -186,7 +192,9 @@ class Model:
 
     # -- per-gene tests ------------------------------------------------------
 
-    def compute_gene_pvalue(self, method: str = "burden_1d") -> pl.DataFrame:
+    def compute_gene_pvalue(
+        self, method: str = "burden_1d", *, n_threads: int = 1
+    ) -> pl.DataFrame:
         """Per-gene burden test with an explicit gene column.
 
         ``method="burden_1d"`` learns one weight vector across the whole gene
@@ -194,8 +202,10 @@ class Model:
         scalar. The weights are retained as ``burden_1d_wgts`` so that fixed
         burden estimation reuses the burden projection rather than relearning
         it from the significant genes alone. ``method="burden_full"`` instead
-        tests every retained burden component jointly.
+        tests every retained burden component jointly. ``n_threads`` runs the
+        weight search's starts in parallel; results do not depend on it.
         """
+        n_threads = fitting.check_n_threads(n_threads)
         if method not in ("burden_1d", "burden_full"):
             raise ValueError(
                 f"unknown method {method!r}; expected 'burden_1d' or 'burden_full'"
@@ -210,7 +220,9 @@ class Model:
             )
             return pl.DataFrame({"gene": suffstats.genes, **statistics})
         burden_labels = self.layout.burden_labels
-        burden_1d_wgts = fitting.optimal_1d_weights(burden_beta, burden_cov)
+        burden_1d_wgts = fitting.optimal_1d_weights(
+            burden_beta, burden_cov, n_threads=n_threads
+        )
         self.burden_1d_wgts = dict(zip(burden_labels, burden_1d_wgts))
         statistics = fitting.burden_1d_statistics(
             burden_beta, burden_cov, burden_1d_wgts, self.dataset.sample_size
@@ -244,41 +256,45 @@ class Model:
         se = self.dataset.variant_values(self.dataset.se_col, gene)
         return 1.0 / (se * np.sqrt(self.dataset.sample_size))
 
-    def burden_wgts(self, gene: str | None = None) -> np.ndarray:
+    def burden_wgts(
+        self, gene: str | None = None, *, rows: slice | None = None
+    ) -> np.ndarray:
         """Burden weights ``U``, shape ``(m, n_burden)``.
 
         Column ``k`` is ``burden_labels[k]``: the annotation column, zeroed
         outside its MAF bin.
         """
-        return self._design(self.layout.burden_indices, gene)
+        return self._design(self.layout.burden_indices, gene, rows)
 
     def burden_partition_codes(self, gene: str | None = None) -> np.ndarray | None:
-        """Integer burden-partition membership, factored independently by gene."""
+        """Integer burden-partition membership, factored independently by gene.
+
+        Codes number each gene's partitions in order of first appearance.
+        """
         column = self.options.within_gene_group_col
         if column is None:
             return None
-        if gene is not None:
-            values = self.dataset.variant_df(gene)[column]
-            levels = values.unique(maintain_order=True)
-            return np.asarray(
-                values.replace_strict(
-                    levels, pl.Series(range(len(levels))), return_dtype=pl.Int64
-                ),
-                dtype=np.intp,
-            )
-        codes = np.empty(self.dataset.n_variants, dtype=np.intp)
-        for name in self.dataset.genes:
-            codes[self.dataset.gene_slice(name)] = self.burden_partition_codes(name)
-        return codes
+        if gene is None:
+            frame = self.dataset.variant_df().select("gene", column)
+        else:
+            frame = self.dataset.variant_df(gene).select("gene", column)
+        first = (
+            frame.with_row_index("row")
+            .select("gene", pl.col("row").min().over("gene", column))
+            .select(pl.col("row").rank("dense").over("gene") - 1)
+        )
+        return first.to_series().to_numpy().astype(np.intp)
 
-    def diag_kernel_weights(self, gene: str | None = None) -> np.ndarray:
+    def diag_kernel_weights(
+        self, gene: str | None = None, *, rows: slice | None = None
+    ) -> np.ndarray:
         """Diagonal kernel weights, shape ``(m, n_diagonal)``.
 
         Column ``k`` is ``layout.diagonal_indices[k]``. The global independent kernel
         is all ones; annotated independent and overdispersion kernels use their
         named variant columns.
         """
-        return self._design(self.layout.diagonal_indices, gene)
+        return self._design(self.layout.diagonal_indices, gene, rows)
 
     def overdispersion_weights(self, gene: str | None = None) -> np.ndarray:
         """Overdispersion kernel weights, shape ``(m, n_overdispersion)``."""
@@ -301,29 +317,32 @@ class Model:
             ]
         )
 
-    def _design(self, kernel_indices, gene: str | None) -> np.ndarray:
+    def _design(self, kernel_indices, gene: str | None, rows: slice | None = None):
         """Stack each kernel's annotation column, masked to its MAF bin.
 
-        Callers that walk every gene should build the whole design once and
-        slice it, rather than asking for one gene at a time: the columns are
-        re-extracted on each call.
+        Rows are one gene's, the given slice, or every variant. Callers that
+        walk every gene should build the design over many genes at once
+        rather than one gene at a time. The result is column-major.
         """
-        if gene is None:
-            rows, m = slice(None), self.dataset.n_variants
-        else:
-            rows = self.dataset.gene_slice(gene)
-            m = rows.stop - rows.start
+        if rows is None:
+            rows = slice(None) if gene is None else self.dataset.gene_slice(gene)
+        m = len(range(*rows.indices(self.dataset.n_variants)))
 
-        columns = []
-        for index in kernel_indices:
+        # Filled column by column into a column-major array: each copy is
+        # contiguous, and the transpose is a free row-major (kernels, m) view.
+        columns = np.empty((len(kernel_indices), m))
+        for position, index in enumerate(kernel_indices):
             kernel_id = self.layout.kernel_ids[index]
-            values = np.asarray(
-                self.dataset.variant_values(kernel_id.col, gene), dtype=float
-            )
-            if kernel_id.maf_label is not None:
-                values = values * self._maf_masks[kernel_id.maf_label][rows]
-            columns.append(values)
-        return np.column_stack(columns) if columns else np.zeros((m, 0))
+            values = self.dataset.variant_values(kernel_id.col)[rows]
+            if kernel_id.maf_label is None:
+                columns[position] = values
+            else:
+                np.multiply(
+                    values,
+                    self._maf_masks[kernel_id.maf_label][rows],
+                    out=columns[position],
+                )
+        return columns.T
 
     def __repr__(self) -> str:
         return (

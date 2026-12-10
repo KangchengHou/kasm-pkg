@@ -320,6 +320,8 @@ def test_grouped_random_covar_rejects_rank_deficient_gram(
         value, rank = original(system, right, **kwargs)
         return value, max(0, rank - 1)
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "_gram_solve", deficient)
     model.compute_jk_suffstats(exclude_genes={"missense": []}, n_jk_blocks=2)
     with pytest.raises(
@@ -403,6 +405,8 @@ def test_grouped_random_system_retains_cross_group_ld_and_exclusion_intersection
         observed["system"] = system.copy()
         raise Captured
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(kasm.fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(kasm.fitting, "_gram_solve", capture)
     stats = model.compute_jk_suffstats(exclude_genes=excluded, n_jk_blocks=2)
     assert stats.n_genes is None
@@ -823,9 +827,9 @@ def test_covar_extension_jk_cache_preserves_rectangular_moments_and_support(
         model.dataset, "load_ldm", lambda *args: pytest.fail("JK conversion loaded LD")
     )
     monkeypatch.setattr(
-        kasm.suffstats,
-        "compute_gene_suffstats",
-        lambda **kwargs: pytest.fail("JK conversion recomputed gene moments"),
+        kasm.suffstats._core,
+        "gene_sweep",
+        lambda *args: pytest.fail("JK conversion recomputed gene moments"),
     )
     jk = model.compute_jk_suffstats(
         exclude_genes=excluded, gene_blocks=blocks, n_jk_blocks=4

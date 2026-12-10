@@ -366,20 +366,25 @@ def test_analytic_gradient_matches_finite_differences():
     from kasm.fitting import _objective_and_gradient
 
     burden_beta, burden_cov, _ = random_burden_inputs()
+    evaluate = _objective_and_gradient(burden_beta, burden_cov)
+
+    def objective(weights):
+        values, gradients = evaluate(weights[None])
+        return values[0], gradients[0]
+
     rng = np.random.default_rng(1)
     for _ in range(5):
         weights = rng.normal(size=burden_beta.shape[1])
-        _, gradient = _objective_and_gradient(weights, burden_beta, burden_cov)
+        _, gradient = objective(weights)
         numeric = np.zeros_like(gradient)
         step = 1e-6
         for position in range(len(weights)):
             forward, backward = weights.copy(), weights.copy()
             forward[position] += step
             backward[position] -= step
-            numeric[position] = (
-                _objective_and_gradient(forward, burden_beta, burden_cov)[0]
-                - _objective_and_gradient(backward, burden_beta, burden_cov)[0]
-            ) / (2 * step)
+            numeric[position] = (objective(forward)[0] - objective(backward)[0]) / (
+                2 * step
+            )
         np.testing.assert_allclose(gradient, numeric, rtol=1e-5, atol=1e-6)
 
 

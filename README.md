@@ -134,3 +134,7 @@ cd kasm-pkg
 uv run --extra dev pre-commit install
 uv run --extra dev pytest
 ```
+
+The numerical core is a C++17 extension built with
+[nanobind](https://github.com/wjakob/nanobind) and scikit-build-core, so a
+source install needs a C++17 compiler; the build fetches CMake if needed.

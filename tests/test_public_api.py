@@ -128,6 +128,8 @@ def test_nonconverged_point_initializes_every_delete_fit(test_dataset, monkeypat
         starts.append(kwargs["init_gene_coef"])
         return original(inputs, **kwargs)
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(kasm.fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(kasm.fitting, "alternating_fit", record)
     model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
     fit = kasm.fit_random_effects(model, exclude_genes=[], n_jk_blocks=2, max_iter=1)
@@ -794,6 +796,8 @@ def test_gene_initialization_alignment_and_point_start_deletes(
         results.append(original(inputs, **kwargs))
         return results[-1]
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(kasm.fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(kasm.fitting, "alternating_fit", record)
     model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
     fitted = kasm.fit_random_effects(
