@@ -28,6 +28,9 @@ from kasm._logging import logger
 # from a rank-deficient gene — and turn it into an enormous z-score. Several
 # real genes have rank-deficient burden covariance, so this is live geometry.
 VARIANCE_RTOL = 1e-10
+# The joint burden test ignores eigen-directions of a gene's burden covariance
+# this far below its largest eigenvalue.
+JOINT_RTOL = 1e-6
 ANNOTATION_BLOCK_KEYS = (
     "pt0",
     "pt1",
@@ -104,14 +107,16 @@ def burden_full_statistics(
     chisq = np.zeros(len(burden_beta))
     dof = np.zeros(len(burden_beta))
     for position, (score, covariance) in enumerate(zip(burden_beta, burden_cov)):
-        inverse, rank = linalg.pinvh(covariance, return_rank=True, rtol=1e-6)
+        inverse, rank = linalg.pinvh(covariance, return_rank=True, rtol=JOINT_RTOL)
         chisq[position] = float(score @ inverse @ score * sample_size)
         dof[position] = float(rank)
     return {"chisq": chisq, "dof": dof, "pvalue": stats.chi2.sf(chisq, dof)}
 
 
-def _in_covariance_range(burden_beta, burden_cov):
-    """Each gene's burden scores without their part along its null directions.
+def _covariance_range(burden_beta, burden_cov):
+    """Each gene's burden scores without their part along its null directions,
+    with its joint chi-square ``b_g' G_g^+ b_g`` and the weights ``G_g^+ b_g``
+    that attain it.
 
     The variance floor treats an eigen-direction of ``G_g`` whose variance is
     below ``VARIANCE_RTOL`` times its scale, ``sum_i v_i^2 G_ii``, as roundoff.
@@ -120,7 +125,8 @@ def _in_covariance_range(burden_beta, burden_cov):
     Left in, it sends ``(w'b_g)^2 / (w'G_g w)`` toward infinity as ``w`` nears the
     direction, held back only by the floor, and the weight search finds that
     pole. Dropping it leaves every gene's term bounded. A gene of full numerical
-    rank keeps its scores exactly.
+    rank keeps its scores exactly. The joint statistic uses the pseudo-inverse
+    of :func:`burden_full_statistics`.
     """
     eigenvalues, eigenvectors = np.linalg.eigh(burden_cov)
     scales = np.einsum("gii,gij->gj", burden_cov, eigenvectors * eigenvectors)
@@ -135,7 +141,12 @@ def _in_covariance_range(burden_beta, burden_cov):
     # A column with no variance in a gene is null there exactly; rounding in the
     # eigenvectors must not leave it a score that no variance can divide.
     projected[np.einsum("gii->gi", burden_cov) == 0] = 0.0
-    return projected
+    magnitude = np.abs(eigenvalues)
+    kept = magnitude > JOINT_RTOL * magnitude.max(axis=1, keepdims=True)
+    inverse = np.divide(1.0, eigenvalues, out=np.zeros_like(eigenvalues), where=kept)
+    components = np.einsum("gij,gi->gj", eigenvectors, projected) * inverse
+    optima = np.einsum("gij,gj->gi", eigenvectors, components)
+    return projected, np.einsum("gi,gi->g", projected, optima), optima
 
 
 def _objective_derivatives(weights, burden_beta, packed):
@@ -277,6 +288,7 @@ def optimal_1d_weights(
     burden_cov: np.ndarray,
     *,
     n_random_starts: int = 16,
+    n_gene_starts: int = 4,
     seed: int = 0,
 ) -> np.ndarray:
     """Burden weights maximizing total per-gene chi-square.
@@ -285,13 +297,16 @@ def optimal_1d_weights(
     is scale- and sign-invariant, so the result is normalized.
 
     Deterministic: the starts are the closed-form pooled solution, the unit
-    vector, and a fixed seeded set of random directions. Each climbs exactly to
-    its local maximum (:func:`_local_maximum`), and the highest wins. A weak
-    signal makes the objective flat, with local maxima within a percent of each
-    other; exact climbs keep each start's maximum, and so the winner,
-    independent of rounding and gene order, which first-order searches on this
-    surface are not. The maximizer can still be weakly identified, for a small
-    gene set or on a flat objective.
+    vector, a fixed seeded set of random directions, and the weights at which
+    each of the genes strongest in the joint burden test reaches its joint
+    chi-square. Each climbs exactly to its local maximum (:func:`_local_maximum`),
+    and the highest wins. A strong gene can hold a narrow maximum that no
+    generic start reaches, hence its own start. A weak signal makes the
+    objective flat, with local maxima within a percent of each other; exact
+    climbs keep each start's maximum, and so the winner, independent of rounding
+    and gene order, which first-order searches on this surface are not. The
+    maximizer can still be weakly identified, for a small gene set or on a flat
+    objective.
 
     Parameters
     ----------
@@ -299,6 +314,8 @@ def optimal_1d_weights(
     burden_cov : ndarray, shape (n_genes, n_burden, n_burden)
     n_random_starts, seed : int
         Extra starting points and the seed that fixes them.
+    n_gene_starts : int
+        How many of the strongest genes start a climb at their own optimum.
 
     Returns
     -------
@@ -335,20 +352,21 @@ def optimal_1d_weights(
         rng.standard_normal(n_burden)[live] for _ in range(n_random_starts)
     ]
     burden_cov = burden_cov[:, live][:, :, live]
-    burden_beta = np.ascontiguousarray(
-        _in_covariance_range(burden_beta[:, live], burden_cov)
-    )
+    burden_beta, joint, optima = _covariance_range(burden_beta[:, live], burden_cov)
+    burden_beta = np.ascontiguousarray(burden_beta)
     weights = np.zeros(n_burden)
     if live.sum() == 1:
         weights[live] = 1.0
         return weights
     packed = _packed_covariances(burden_cov)
+    strongest = np.argsort(-joint, kind="stable")[:n_gene_starts]
     starts = [
         start
         for start in (
             _generalized_eigenvector_start(burden_beta, burden_cov),
             np.ones(burden_beta.shape[1]),
             *random_starts,
+            *optima[strongest[joint[strongest] > 0]],
         )
         if np.isfinite(start).all() and np.any(start)
     ]
@@ -356,11 +374,18 @@ def optimal_1d_weights(
     def derivatives(weights):
         return _objective_derivatives(weights, burden_beta, packed)
 
-    maxima = [
-        (weights, value)
-        for weights, value in (_local_maximum(start, derivatives) for start in starts)
-        if np.isfinite(value) and np.isfinite(weights).all()
-    ]
+    maxima = []
+    for start in starts:
+        # A start on another gene's null direction meets that gene's variance
+        # floor, where the Hessian can reach 1e40; SciPy's trust-exact then
+        # fails outright (an UnboundLocalError in SciPy 1.18). Main's search
+        # likewise dropped a start that gave no finite answer.
+        try:
+            weights_at, value = _local_maximum(start, derivatives)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError, UnboundLocalError):
+            continue
+        if np.isfinite(value) and np.isfinite(weights_at).all():
+            maxima.append((weights_at, value))
     if not maxima:
         raise RuntimeError("optimal_1d_weights failed to converge from any start")
     weights[live] = max(maxima, key=lambda maximum: maximum[1])[0]
@@ -380,7 +405,7 @@ def total_chisq_gradient(burden_beta, burden_cov, weights) -> np.ndarray:
 def _search_inputs(burden_beta, burden_cov):
     """The scores and packed covariances the weight search sees."""
     burden_cov = np.asarray(burden_cov, dtype=float)
-    burden_beta = _in_covariance_range(np.asarray(burden_beta, dtype=float), burden_cov)
+    burden_beta = _covariance_range(np.asarray(burden_beta, dtype=float), burden_cov)[0]
     return np.ascontiguousarray(burden_beta), _packed_covariances(burden_cov)
 
 

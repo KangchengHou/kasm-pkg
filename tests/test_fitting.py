@@ -645,6 +645,30 @@ def test_small_but_real_variance_is_still_usable():
     assert np.isfinite(statistics["pvalue"][1])
 
 
+def test_a_strong_gene_s_narrow_maximum_is_found():
+    """One gene's sharp optimum beats the broad one the generic starts reach.
+
+    Gene 0 is nearly collinear, so its term peaks at 100 within a few
+    milliradians of (0, 1); 200 weak genes make a broad maximum near (1, 0.2)
+    worth about 52, whose basin holds every generic start.
+    """
+    rng = np.random.default_rng(0)
+    burden_beta = np.vstack(
+        [[0.0, np.sqrt(1e-3)], [0.5, 0.1] + 0.05 * rng.normal(size=(200, 2))]
+    )
+    burden_cov = np.array([np.diag([1.0, 1e-5])] + [np.eye(2)] * 200)
+    peak = np.array([0.0, 1.0])
+
+    generic = optimal_1d_weights(burden_beta, burden_cov, n_gene_starts=0)
+    assert total_chisq(burden_beta, burden_cov, generic) < 60, (
+        "guard the premise: the generic starts miss the narrow maximum"
+    )
+    weights = optimal_1d_weights(burden_beta, burden_cov)
+    assert total_chisq(burden_beta, burden_cov, weights) >= total_chisq(
+        burden_beta, burden_cov, peak
+    )
+
+
 def test_genes_on_disjoint_columns_get_weights():
     """Each gene's variants in one burden column, as in a small dataset.
 
@@ -674,7 +698,7 @@ def test_a_score_along_a_null_direction_makes_no_pole():
     scores must not change at all.
     """
     from kasm.fitting import (
-        _in_covariance_range,
+        _covariance_range,
         _local_maximum,
         _objective_derivatives,
         _packed_covariances,
@@ -702,7 +726,7 @@ def test_a_score_along_a_null_direction_makes_no_pole():
     weights = optimal_1d_weights(burden_beta, burden_cov)
     assert total_chisq(burden_beta, burden_cov, weights) <= joint
 
-    projected = _in_covariance_range(burden_beta, burden_cov)
+    projected = _covariance_range(burden_beta, burden_cov)[0]
     others = np.arange(len(burden_beta)) != 2
     np.testing.assert_array_equal(projected[others], burden_beta[others])
     assert abs(projected[2] @ null_direction) < 1e-12 * np.linalg.norm(burden_beta[2])
