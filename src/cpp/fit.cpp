@@ -508,6 +508,18 @@ double moment_objective(const std::vector<ModelInput>& models, const std::vector
 
 }  // namespace
 
+bool gram_solve_step(const std::vector<double>& system, const std::vector<double>& right, int n,
+                     std::vector<double>& solution, int& rank,
+                     std::vector<double>& near_singular) {
+  Workspace w;
+  return gram_solve(system, right, n, solution, rank, w, near_singular);
+}
+
+std::vector<double> simplex_solve_step(std::vector<double> pair, std::vector<double> right,
+                                       const std::vector<std::vector<int>>& groups) {
+  return simplex_solve(std::move(pair), std::move(right), groups);
+}
+
 JobResult run_job(const std::vector<ModelInput>& models, int n_parameters, int block,
                   const double* start, const FitOptions& options) {
   JobResult result;

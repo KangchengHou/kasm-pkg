@@ -545,6 +545,67 @@ def test_a_bad_panel_block_fails_only_datasets_that_use_it(tmp_path):
         bad._panel_blocks()
 
 
+def _raw_chunk(indptr, indices):
+    """A stored block exactly as given, bypassing the writer's sorting."""
+    from kasm.ldm import _CHUNK, _CHUNK_MAGIC
+
+    n, nnz = len(indptr) - 1, len(indices)
+    return b"".join(
+        (
+            _CHUNK.pack(_CHUNK_MAGIC, n, nnz),
+            np.asarray(indptr, "<i4").tobytes(),
+            np.asarray(indices, "<i4").tobytes(),
+            np.full(nnz, 0.5, "<f8").tobytes(),
+            np.zeros(n, "<f8").tobytes(),
+        )
+    )
+
+
+def _two_variant_panel(path, payload, ids=b"1:1000:A:G\n1:2000:C:T"):
+    with ZipFile(path, "w") as archive:
+        archive.writestr("matrix/G.bin", payload)
+        archive.writestr("meta/genes.txt", b"G")
+        archive.writestr(
+            "meta/gene_byte_offsets.i8", np.array([0, len(ids)], "<i8").tobytes()
+        )
+        archive.writestr("meta/variant_ids.txt", ids)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("indptr", "indices", "message"),
+    [
+        ([0, 2, 4], [0, 2, 0, 1], "invalid CSR column index"),
+        ([0, 2, 4], [1, 0, 0, 1], "sorted, distinct, mirrored"),
+        ([0, 2, 4], [0, 0, 0, 1], "sorted, distinct, mirrored"),
+        ([0, 2, 3], [0, 1, 1], "sorted, distinct, mirrored"),
+        ([0, 1, 3], [0, 0, 1], "sorted, distinct, mirrored"),
+    ],
+    ids=["out_of_range", "unsorted", "repeated", "unmirrored", "unmirrored_lower"],
+)
+def test_malformed_panel_blocks_are_rejected(tmp_path, indptr, indices, message):
+    """The sweep reads a block as symmetric CSR with sorted, distinct indices."""
+    path = _two_variant_panel(tmp_path / "panel.ldm", _raw_chunk(indptr, indices))
+    dataset = _dataset_from_rows([("1:1000:A:G", "G"), ("1:2000:C:T", "G")], ldm=path)
+    with pytest.raises(ValueError, match=message):
+        dataset._panel_blocks()
+
+
+def test_crlf_panel_ids_align_like_lf_ones(tmp_path):
+    payload = _pack_chunk(sps.csr_matrix([[1.0, 0.5], [0.5, 1.0]]), [0.0, 0.0])
+    rows = [("1:1000:A:G", "G"), ("1:2000:C:T", "G")]
+    for name, ids in (
+        ("lf", b"1:1000:A:G\n1:2000:C:T"),
+        ("crlf", b"1:1000:A:G\r\n1:2000:C:T\r\n"),
+    ):
+        path = _two_variant_panel(tmp_path / f"{name}.ldm", payload, ids)
+        dataset = _dataset_from_rows(rows, ldm=path)
+        np.testing.assert_array_equal(dataset._panel_blocks().located, [0, 1])
+        np.testing.assert_allclose(
+            dataset.load_ldm("G").toarray(), [[1.0, 0.5], [0.5, 1.0]]
+        )
+
+
 def test_closing_a_dataset_releases_the_panel(synthetic, synthetic_ldm_path):
     with Dataset(
         synthetic.variant_df,

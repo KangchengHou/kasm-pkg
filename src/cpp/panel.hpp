@@ -33,6 +33,7 @@ enum PanelError : std::int32_t {
   kPanelBadOffsets,  // CSR row offsets
   kPanelBadIndex,    // CSR column index
   kPanelNonFinite,
+  kPanelNotSymmetric,  // unsorted, repeated or unmirrored column indices
 };
 
 // Copies each stored block (a 24-byte header the caller has checked, then

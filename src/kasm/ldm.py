@@ -222,6 +222,7 @@ _BLOCK_ERRORS = {
     1: "invalid CSR row offsets in LDM matrix chunk",
     2: "invalid CSR column index in LDM matrix chunk",
     3: "LDM matrix contains non-finite values for {gene!r}",
+    4: "LDM matrix chunk for {gene!r} needs sorted, distinct, mirrored indices",
 }
 
 

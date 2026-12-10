@@ -52,6 +52,15 @@ struct FitOptions {
 JobResult run_job(const std::vector<ModelInput>& models, int n_parameters, int block,
                   const double* start, const FitOptions& options);
 
+// The fits' two solver steps alone, so tests can hold them to the Python
+// solver: kasm.fitting._gram_solve (false when rank deficient) and
+// _constrained_grouped_simplex_solve. Failures throw std::runtime_error.
+bool gram_solve_step(const std::vector<double>& system, const std::vector<double>& right, int n,
+                     std::vector<double>& solution, int& rank,
+                     std::vector<double>& near_singular);
+std::vector<double> simplex_solve_step(std::vector<double> pair, std::vector<double> right,
+                                       const std::vector<std::vector<int>>& groups);
+
 void run_jobs(const std::vector<ModelInput>& models, int n_parameters,
               const std::vector<int>& blocks, const double* starts, std::size_t start_stride,
               const FitOptions& options, std::vector<JobResult>& results);

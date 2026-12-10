@@ -224,6 +224,42 @@ def test_partitioned_burden_matches_dense_logical_kernel_oracle(
         )
 
 
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_chunked_sweep_and_pair_rows_match_one_pass(
+    synthetic_dataset, monkeypatch, partitioned
+):
+    """Genes swept a few at a time, and extension pair rows one gene at a time,
+    give the same statistics as one pass; real panels need the chunks."""
+
+    def statistics():
+        model = (
+            _partitioned_model(synthetic_dataset)
+            if partitioned
+            else Model(synthetic_dataset, small_options())
+        )
+        model.compute_suffstats(extra_enrich_cols=["buried"])
+        stats = model.suffstats
+        extended = stats.with_burden_extension("buried")
+        return [
+            getattr(source, name)
+            for source in (stats, extended)
+            for name in (
+                "pair_trace_upper",
+                "trace",
+                "quadform",
+                "burden_cov_upper",
+                "burden_beta",
+                "total_het",
+            )
+        ]
+
+    whole = statistics()
+    monkeypatch.setattr(suffstats_module, "_SWEEP_VARIANTS", 3)
+    monkeypatch.setattr(suffstats_module, "_PAIR_CHUNK", 1)
+    for chunked, expected in zip(statistics(), whole, strict=True):
+        np.testing.assert_array_equal(chunked, expected)
+
+
 def test_partitioned_extension_matches_dense_oracle_and_roundtrips(
     synthetic_dataset,
     tmp_path,

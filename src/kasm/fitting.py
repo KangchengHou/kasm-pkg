@@ -947,24 +947,42 @@ def _compiled_fits(
     shapes, models = [], []
     kernel_coef_locs = []
     for position, item in enumerate(inputs):
-        n_annotations = item.totals["tr1"].shape[1]
+        n_kernels, n_annotations = item.totals["tr1"].shape
         n_groups = int(np.max(np.asarray(item.kernel_group))) + 1
         shapes.append((n_annotations, n_groups))
         _validate_fit_input(item)
         kernel_coef_locs.append(np.asarray(item.kernel_coef_loc, dtype=np.intp))
+        # The core reads every moment at its full shape, so broadcast here as
+        # the Python solver's arithmetic would.
+        full = {
+            "pt0": (n_kernels, n_kernels),
+            "pt1": (n_kernels, n_kernels, n_annotations),
+            "tr0": (n_kernels,),
+            "tr1": (n_kernels, n_annotations),
+            "qf0": (n_kernels,),
+            "qf1": (n_kernels, n_annotations),
+        }
         model = {
-            key: np.ascontiguousarray(item.totals[key], dtype=np.float64)
+            key: np.ascontiguousarray(
+                np.broadcast_to(item.totals[key], full[key]), dtype=np.float64
+            )
             for key in _COMPILED_KEYS
         }
         for key in _COMPILED_KEYS:
-            moments = None if block_moments is None else block_moments[position][key]
+            moments = (
+                np.zeros((0, *full[key]))
+                if block_moments is None or block_moments[position][key] is None
+                else np.asarray(block_moments[position][key])
+            )
             model["b" + key] = np.ascontiguousarray(
-                np.zeros((0, *model[key].shape)) if moments is None else moments,
-                dtype=np.float64,
+                np.broadcast_to(moments, (len(moments), *full[key])), dtype=np.float64
             )
         model.update(
             kernel_group=np.ascontiguousarray(item.kernel_group, dtype=np.int64),
-            overdispersion=np.ascontiguousarray(item.overdispersion, dtype=np.int64),
+            overdispersion=np.ascontiguousarray(
+                np.arange(n_kernels)[np.asarray(item.overdispersion, dtype=np.intp)],
+                dtype=np.int64,
+            ),
             kernel_coef_loc=np.ascontiguousarray(item.kernel_coef_loc, dtype=np.int64),
             sample_size=float(item.sample_size),
             weight=float(item.weight),

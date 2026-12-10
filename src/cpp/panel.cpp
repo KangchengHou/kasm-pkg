@@ -120,12 +120,14 @@ void match_panel_ids(const char* panel, const std::int64_t* begin, const std::in
   } w;
   for (int g = 0; g < n_genes; ++g) {
     std::int64_t b = begin[g], e = end[g];
-    while (e > b && panel[e - 1] == '\n') --e;
+    while (e > b && (panel[e - 1] == '\n' || panel[e - 1] == '\r')) --e;
     w.lines.clear();
     while (b < e) {
       const void* newline = std::memchr(panel + b, '\n', static_cast<std::size_t>(e - b));
       const std::int64_t at = newline ? static_cast<const char*>(newline) - panel : e;
-      w.lines.emplace_back(panel + b, static_cast<std::size_t>(at - b));
+      // A CRLF line ends like an LF one, as in Python's splitlines.
+      const std::int64_t stop = at > b && panel[at - 1] == '\r' ? at - 1 : at;
+      w.lines.emplace_back(panel + b, static_cast<std::size_t>(stop - b));
       b = at + 1;
     }
     const std::size_t n = w.lines.size();
@@ -192,6 +194,32 @@ void unpack_panel_blocks(const std::vector<const std::uint8_t*>& payloads,
     for (std::int64_t t = 0; t < z && indices_ok; ++t) indices_ok = ix[t] >= 0 && ix[t] < n;
     if (!indices_ok) {
       error[k] = kPanelBadIndex;
+      continue;
+    }
+    // The sweep reads each block as a structurally symmetric matrix with
+    // sorted, distinct column indices, as the writer stores it. Rows are
+    // visited in order, so the mirror of entry (r, c), c > r, is the next
+    // unmatched entry of row c.
+    bool canonical = true;
+    for (std::int64_t r = 0; r < n && canonical; ++r)
+      for (std::int32_t t = ip[r] + 1; t < ip[r + 1] && canonical; ++t) canonical = ix[t - 1] < ix[t];
+    std::vector<std::int32_t> mirror(ip, ip + n);
+    for (std::int64_t r = 0; r < n && canonical; ++r)
+      for (std::int32_t t = ip[r]; t < ip[r + 1] && canonical; ++t) {
+        const std::int32_t c = ix[t];
+        if (c < r) continue;
+        if (c == r) {
+          canonical = mirror[r] == t;
+          ++mirror[r];
+          continue;
+        }
+        const std::int32_t u = mirror[c]++;
+        canonical = u < ip[c + 1] && ix[u] == r;
+      }
+    for (std::int64_t r = 0; r < n && canonical; ++r)
+      canonical = mirror[r] == ip[r + 1] || ix[mirror[r]] > r;
+    if (!canonical) {
+      error[k] = kPanelNotSymmetric;
       continue;
     }
     bool finite = true;

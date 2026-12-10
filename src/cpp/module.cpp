@@ -48,11 +48,22 @@ Array exact(nb::handle value, const char* key) {
   return array;
 }
 
+// The shape the fits read an array in, checked because they index it through
+// raw pointers.
+const double* shaped(const Doubles& array, const char* key, std::vector<std::size_t> shape) {
+  bool ok = array.ndim() == shape.size();
+  for (std::size_t i = 0; ok && i < shape.size(); ++i) ok = array.shape(i) == shape[i];
+  if (!ok) throw std::invalid_argument(std::string("fit array ") + key + " has the wrong shape");
+  return array.data();
+}
+
 // models: list of dicts with totals, blocks and index metadata.
 nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles starts,
                   bool fix_gene_coef, int max_iter, double tol) {
   std::vector<kasm::ModelInput> models;
   std::vector<nb::object> keep_alive;
+  std::vector<int> blocks = to_ints(blocks_in);
+  std::size_t n_start = 0;
   for (nb::handle item : models_in) {
     nb::dict d = nb::borrow<nb::dict>(item);
     kasm::ModelInput m;
@@ -61,40 +72,58 @@ nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles 
       keep_alive.push_back(nb::borrow(d[key]));
       return array;
     };
-    Doubles pt1 = get("pt1"), bpt1 = get("bpt1");
-    m.K = static_cast<int>(pt1.shape(0));
-    m.A = static_cast<int>(pt1.shape(2));
-    m.n_blocks = static_cast<int>(bpt1.shape(0));
-    m.pt0 = get("pt0").data();
-    m.pt1 = pt1.data();
-    m.tr0 = get("tr0").data();
-    m.tr1 = get("tr1").data();
-    m.qf0 = get("qf0").data();
-    m.qf1 = get("qf1").data();
-    m.bpt0 = get("bpt0").data();
-    m.bpt1 = bpt1.data();
-    m.btr0 = get("btr0").data();
-    m.btr1 = get("btr1").data();
-    m.bqf0 = get("bqf0").data();
-    m.bqf1 = get("bqf1").data();
+    Doubles tr1 = get("tr1"), btr0 = get("btr0");
+    if (tr1.ndim() != 2 || btr0.ndim() != 2)
+      throw std::invalid_argument("fit arrays tr1 and btr0 must be matrices");
+    const std::size_t K = tr1.shape(0), A = tr1.shape(1), n_blocks = btr0.shape(0);
+    m.K = static_cast<int>(K);
+    m.A = static_cast<int>(A);
+    m.n_blocks = static_cast<int>(n_blocks);
+    m.pt0 = shaped(get("pt0"), "pt0", {K, K});
+    m.pt1 = shaped(get("pt1"), "pt1", {K, K, A});
+    m.tr0 = shaped(get("tr0"), "tr0", {K});
+    m.tr1 = tr1.data();
+    m.qf0 = shaped(get("qf0"), "qf0", {K});
+    m.qf1 = shaped(get("qf1"), "qf1", {K, A});
+    m.bpt0 = shaped(get("bpt0"), "bpt0", {n_blocks, K, K});
+    m.bpt1 = shaped(get("bpt1"), "bpt1", {n_blocks, K, K, A});
+    m.btr0 = shaped(btr0, "btr0", {n_blocks, K});
+    m.btr1 = shaped(get("btr1"), "btr1", {n_blocks, K, A});
+    m.bqf0 = shaped(get("bqf0"), "bqf0", {n_blocks, K});
+    m.bqf1 = shaped(get("bqf1"), "bqf1", {n_blocks, K, A});
     m.kernel_group = to_ints(nb::cast<Ints>(d["kernel_group"]));
     m.overdispersion = to_ints(nb::cast<Ints>(d["overdispersion"]));
     m.loc = to_ints(nb::cast<Ints>(d["kernel_coef_loc"]));
     m.sample_size = nb::cast<double>(d["sample_size"]);
     m.weight = nb::cast<double>(d["weight"]);
+    if (K == 0 || A == 0 || m.kernel_group.size() != K || m.loc.size() != K)
+      throw std::invalid_argument("kernel groups and locations must cover every kernel");
+    std::vector<char> is_od(K, 0);
+    for (int i : m.overdispersion) {
+      if (i < 0 || static_cast<std::size_t>(i) >= K)
+        throw std::invalid_argument("overdispersion kernel out of range");
+      is_od[i] = 1;
+    }
+    for (std::size_t i = 0; i < K; ++i) {
+      if (m.loc[i] < 0 || m.loc[i] >= n_parameters)
+        throw std::invalid_argument("kernel coefficient location out of range");
+      if (!is_od[i]) {
+        if (m.kernel_group[i] < 0) throw std::invalid_argument("heritable kernel without a group");
+        m.heritable.push_back(static_cast<int>(i));
+      }
+    }
     m.G = *std::max_element(m.kernel_group.begin(), m.kernel_group.end()) + 1;
-    std::vector<char> is_od(m.K, 0);
-    for (int i : m.overdispersion) is_od[i] = 1;
-    for (int i = 0; i < m.K; ++i)
-      if (!is_od[i]) m.heritable.push_back(i);
+    for (int block : blocks)
+      if (block < -1 || block >= m.n_blocks) throw std::invalid_argument("fit block out of range");
+    n_start += A * static_cast<std::size_t>(m.G);
     for (int i : m.overdispersion) m.od_params.push_back(m.loc[i]);
     std::sort(m.od_params.begin(), m.od_params.end());
     m.od_params.erase(std::unique(m.od_params.begin(), m.od_params.end()), m.od_params.end());
     models.push_back(std::move(m));
   }
-  std::vector<int> blocks = to_ints(blocks_in);
   const std::size_t n_jobs = blocks.size();
-  const std::size_t stride = starts.ndim() == 2 ? starts.shape(1) : 0;
+  if (n_jobs > 0) shaped(starts, "starts", {n_jobs, n_start});
+  const std::size_t stride = n_start;
   kasm::FitOptions options{fix_gene_coef, max_iter, tol};
   std::vector<kasm::JobResult> results;
   {
@@ -387,22 +416,75 @@ double burden_derivatives(Doubles beta, Doubles packed, Doubles weights, Writabl
   return value;
 }
 
-// Bind the fitting core to the LAPACK routines SciPy exports.
+// A square system and its right-hand side, as vectors.
+std::size_t square(const Doubles& system, const Doubles& right) {
+  const std::size_t n = right.size();
+  if (system.ndim() != 2 || right.ndim() != 1 || system.shape(0) != n || system.shape(1) != n)
+    throw std::invalid_argument("the system must be square and match its right-hand side");
+  return n;
+}
+
+nb::tuple gram_solve_step(Doubles system, Doubles right) {
+  const std::size_t n = square(system, right);
+  std::vector<double> matrix(system.data(), system.data() + n * n),
+      vector(right.data(), right.data() + n), solution, near_singular;
+  int rank = 0;
+  kasm::gram_solve_step(matrix, vector, static_cast<int>(n), solution, rank, near_singular);
+  return nb::make_tuple(to_array(std::move(solution), {n}), rank, near_singular);
+}
+
+OutDoubles simplex_solve_step(Doubles pair, Doubles right, std::vector<std::vector<int>> groups) {
+  const std::size_t n = square(pair, right);
+  std::vector<char> seen(n, 0);
+  if (groups.empty()) throw std::invalid_argument("at least one group is required");
+  for (const auto& group : groups) {
+    if (group.empty()) throw std::invalid_argument("groups must not be empty");
+    for (int i : group) {
+      if (i < 0 || static_cast<std::size_t>(i) >= n || seen[i])
+        throw std::invalid_argument("groups must be distinct in-range indices");
+      seen[i] = 1;
+    }
+  }
+  return to_array(kasm::simplex_solve_step(std::vector<double>(pair.data(), pair.data() + n * n),
+                                           std::vector<double>(right.data(), right.data() + n),
+                                           groups),
+                  {n});
+}
+
+// Bind the fitting core to the LAPACK routines SciPy exports. A routine whose
+// signature differs from the one called here, as in an ILP64 SciPy, would
+// corrupt memory, so it fails the import instead.
 void bind_lapack() {
   nb::object table = nb::module_::import_("scipy.linalg.cython_lapack").attr("__pyx_capi__");
-  auto bind = [&table](auto& slot, const char* name) {
+  auto bind = [&table](auto& slot, const char* name, const char* signature) {
     nb::object capsule = table[name];
-    void* routine = PyCapsule_GetPointer(capsule.ptr(), PyCapsule_GetName(capsule.ptr()));
+    const char* exported = PyCapsule_GetName(capsule.ptr());
+    if (exported == nullptr) throw nb::python_error();
+    // SciPy declares its double as a Cython typedef, `d`.
+    std::string normalized = exported;
+    const std::string typedef_d = "__pyx_t_5scipy_6linalg_13cython_lapack_d";
+    for (std::size_t at; (at = normalized.find(typedef_d)) != std::string::npos;)
+      normalized.replace(at, typedef_d.size(), "double");
+    if (normalized != signature)
+      throw nb::import_error((std::string("scipy.linalg.cython_lapack.") + name +
+                              " has signature '" + exported + "', expected '" + signature + "'")
+                                 .c_str());
+    void* routine = PyCapsule_GetPointer(capsule.ptr(), exported);
     if (routine == nullptr) throw nb::python_error();
     slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(routine);
   };
   kasm::Lapack& lapack = kasm::lapack;
-  bind(lapack.dpotf2, "dpotf2");
-  bind(lapack.dpotrs, "dpotrs");
-  bind(lapack.dpocon, "dpocon");
-  bind(lapack.dgesv, "dgesv");
-  bind(lapack.dgesdd, "dgesdd");
-  bind(lapack.dgelsd, "dgelsd");
+  bind(lapack.dpotf2, "dpotf2", "void (char *, int *, double *, int *, int *)");
+  bind(lapack.dpotrs, "dpotrs", "void (char *, int *, int *, double *, int *, double *, int *, int *)");
+  bind(lapack.dpocon, "dpocon",
+       "void (char *, int *, double *, int *, double *, double *, double *, int *, int *)");
+  bind(lapack.dgesv, "dgesv", "void (int *, int *, double *, int *, int *, double *, int *, int *)");
+  bind(lapack.dgesdd, "dgesdd",
+       "void (char *, int *, int *, double *, int *, double *, double *, int *, double *, int *, "
+       "double *, int *, int *, int *)");
+  bind(lapack.dgelsd, "dgelsd",
+       "void (int *, int *, int *, double *, int *, double *, int *, double *, double *, int *, "
+       "double *, int *, int *, int *)");
 }
 
 }  // namespace
@@ -413,21 +495,26 @@ NB_MODULE(_core, m) {
   m.def("fit_jobs", &fit_jobs, nb::arg("models"), nb::arg("n_parameters"), nb::arg("blocks"),
         nb::arg("starts"), nb::arg("fix_gene_coef"), nb::arg("max_iter"), nb::arg("tol"),
         "Run alternating random-effect fits for independent starts or delete blocks.");
+  m.def("gram_solve_step", &gram_solve_step, nb::arg("system"), nb::arg("right"),
+        "The fits' Gram solve alone, for tests: (solution, rank, near-singular conditions).");
+  m.def("simplex_solve_step", &simplex_solve_step, nb::arg("pair"), nb::arg("right"),
+        nb::arg("groups"), "The fits' constrained gene-coefficient solve alone, for tests.");
   m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
-        nb::arg("bad"), "Flag IDs that are not canonical; returns how many.");
+        nb::arg("bad").noconvert(), "Flag IDs that are not canonical; returns how many.");
   m.def("find_repeated_id", &find_repeated_id, nb::arg("data"), nb::arg("offset"),
         "The first row whose ID equals an earlier row's, or -1.");
   m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),
-        nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids"),
-        nb::arg("located"),
+        nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids").noconvert(),
+        nb::arg("located").noconvert(),
         "Match requested IDs to panel rows within each gene.");
   m.def("unpack_panel_blocks", &unpack_panel_blocks, nb::arg("payloads"), nb::arg("rows"),
         nb::arg("nnz"), nb::arg("row_at"), nb::arg("indptr_at"), nb::arg("nnz_at"),
-        nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("mean"),
-        nb::arg("error"),
+        nb::arg("indptr").noconvert(), nb::arg("indices").noconvert(),
+        nb::arg("data").noconvert(), nb::arg("mean").noconvert(), nb::arg("error").noconvert(),
         "Copy and validate stored panel blocks into concatenated CSR buffers.");
   m.def("burden_derivatives", &burden_derivatives, nb::arg("beta"), nb::arg("packed"),
-        nb::arg("weights"), nb::arg("gradient"), nb::arg("hessian"), nb::arg("rtol"),
+        nb::arg("weights"), nb::arg("gradient").noconvert(), nb::arg("hessian").noconvert(),
+        nb::arg("rtol"),
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
         "Write per-gene sufficient statistics for every target in one LD pass.");
