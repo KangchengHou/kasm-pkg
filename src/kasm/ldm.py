@@ -58,10 +58,13 @@ class LDM:
         return LDM(sps.eye(m, format="csr"), np.zeros(m), n_covered=0)
 
     def scale(self, d: np.ndarray) -> LDM:
-        coo = self._sparse.tocoo(copy=True)
-        coo.data = coo.data * (d[coo.row] * d[coo.col])
+        sparse = self._sparse
+        rows = np.repeat(np.arange(sparse.shape[0]), np.diff(sparse.indptr))
+        data = sparse.data * (d[rows] * d[sparse.indices])
         return LDM(
-            coo.tocsr(),
+            sps.csr_matrix(
+                (data, sparse.indices.copy(), sparse.indptr.copy()), shape=sparse.shape
+            ),
             d * self._mean,
             self.n_covered,
         )
