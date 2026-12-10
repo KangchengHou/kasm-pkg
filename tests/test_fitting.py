@@ -361,31 +361,45 @@ def random_burden_inputs(n_genes=40, n_burden=3, seed=0, signal=0.3):
 # ---------------------------------------------------------------------------
 
 
-def test_analytic_gradient_matches_finite_differences():
-    """The gradient replaces an autodiff dependency, so it is checked directly."""
-    from kasm.fitting import _objective_and_gradient
+@pytest.mark.parametrize("rtol", [None, 0.3])
+def test_exact_derivatives_match_finite_differences(monkeypatch, rtol):
+    """The refinement's gradient and Hessian, on and off the variance floor.
 
+    A real floor is far too sharp for finite differences, so the floored case
+    raises it until it binds for some genes and not others.
+    """
+    from kasm import fitting
+    from kasm.fitting import _objective_derivatives, _packed_covariances
+
+    if rtol is not None:
+        monkeypatch.setattr(fitting, "VARIANCE_RTOL", rtol)
     burden_beta, burden_cov, _ = random_burden_inputs()
-    evaluate = _objective_and_gradient(burden_beta, burden_cov)
+    diagonals = np.einsum("gii->gi", burden_cov)
+    packed = _packed_covariances(burden_cov)
+    weights = np.random.default_rng(2).normal(size=burden_beta.shape[1])
+    variance = np.einsum("i,gij,j->g", weights, burden_cov, weights)
+    floored = variance < fitting.VARIANCE_RTOL * (diagonals @ (weights * weights))
+    assert floored.any() == (rtol is not None) and not floored.all()
 
-    def objective(weights):
-        values, gradients = evaluate(weights[None])
-        return values[0], gradients[0]
+    def derivatives(w):
+        return _objective_derivatives(w, burden_beta, packed)
 
-    rng = np.random.default_rng(1)
-    for _ in range(5):
-        weights = rng.normal(size=burden_beta.shape[1])
-        _, gradient = objective(weights)
-        numeric = np.zeros_like(gradient)
-        step = 1e-6
-        for position in range(len(weights)):
-            forward, backward = weights.copy(), weights.copy()
-            forward[position] += step
-            backward[position] -= step
-            numeric[position] = (objective(forward)[0] - objective(backward)[0]) / (
-                2 * step
-            )
-        np.testing.assert_allclose(gradient, numeric, rtol=1e-5, atol=1e-6)
+    value, gradient, hessian = derivatives(weights)
+    assert value == pytest.approx(total_chisq(burden_beta, burden_cov, weights))
+    step = 1e-6
+    units = np.eye(len(weights))
+    numeric_gradient = [
+        (derivatives(weights + step * u)[0] - derivatives(weights - step * u)[0])
+        / (2 * step)
+        for u in units
+    ]
+    numeric_hessian = [
+        (derivatives(weights + step * u)[1] - derivatives(weights - step * u)[1])
+        / (2 * step)
+        for u in units
+    ]
+    np.testing.assert_allclose(gradient, numeric_gradient, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(hessian, numeric_hessian, rtol=1e-5, atol=1e-6)
 
 
 def test_objective_is_scale_and_sign_invariant():
@@ -436,7 +450,53 @@ def _across_gradient_norm(burden_beta, burden_cov, weights):
 def test_weights_are_a_stationary_point():
     burden_beta, burden_cov, _ = random_burden_inputs()
     weights = optimal_1d_weights(burden_beta, burden_cov)
-    assert _across_gradient_norm(burden_beta, burden_cov, weights) < 1e-6
+    assert _across_gradient_norm(burden_beta, burden_cov, weights) < 1e-10
+
+
+def test_every_point_in_a_basin_climbs_to_the_same_weights():
+    """The choice cannot hinge on where in a basin a start begins."""
+    from kasm.fitting import (
+        _local_maximum,
+        _objective_derivatives,
+        _packed_covariances,
+    )
+
+    burden_beta, burden_cov, _ = random_burden_inputs(n_genes=200)
+    weights = optimal_1d_weights(burden_beta, burden_cov)
+    packed = _packed_covariances(burden_cov)
+
+    def derivatives(w):
+        return _objective_derivatives(w, burden_beta, packed)
+
+    value = total_chisq(burden_beta, burden_cov, weights)
+    rng = np.random.default_rng(5)
+    for size in (1e-6, 1e-3, 1e-2):
+        start = weights * (1 + size * rng.normal(size=len(weights))) * 7.0
+        climbed, climbed_value = _local_maximum(start, derivatives)
+        np.testing.assert_allclose(
+            normalize_weights(climbed), weights, rtol=1e-10, atol=1e-13
+        )
+        assert climbed_value == pytest.approx(value, rel=1e-14)
+
+
+def test_rounding_does_not_change_the_weights():
+    """Last-digit noise in the inputs must not move the search to another basin.
+
+    Many weak genes give a flat objective with several local maxima, where a
+    first-order search lands in rounding-dependent basins.
+    """
+    burden_beta, burden_cov, _ = random_burden_inputs(
+        n_genes=300, n_burden=3, seed=11, signal=0.0
+    )
+    reference = optimal_1d_weights(burden_beta, burden_cov)
+    rng = np.random.default_rng(3)
+    for _ in range(3):
+        noisy = burden_beta * (1 + 1e-15 * rng.normal(size=burden_beta.shape))
+        np.testing.assert_allclose(
+            optimal_1d_weights(noisy, burden_cov), reference, rtol=1e-9, atol=1e-12
+        )
+    reversed_order = optimal_1d_weights(burden_beta[::-1], burden_cov[::-1])
+    np.testing.assert_allclose(reversed_order, reference, rtol=1e-9, atol=1e-12)
 
 
 def brute_force_optimum(
@@ -521,6 +581,22 @@ def test_genes_without_burden_variance_are_ignored():
     )
     np.testing.assert_allclose(
         optimal_1d_weights(padded_beta, padded_cov), reference, rtol=1e-8
+    )
+
+
+def test_columns_empty_in_every_gene_get_zero_weight():
+    """An empty MAF bin's column is zero in every gene; it cannot be weighted."""
+    burden_beta, burden_cov, _ = random_burden_inputs(n_genes=60, seed=4)
+    reference = optimal_1d_weights(burden_beta, burden_cov)
+
+    padded_beta = np.insert(burden_beta, 1, 0.0, axis=1)
+    padded_cov = np.zeros((len(burden_cov), 4, 4))
+    keep = [0, 2, 3]
+    padded_cov[np.ix_(range(len(burden_cov)), keep, keep)] = burden_cov
+    weights = optimal_1d_weights(padded_beta, padded_cov)
+    assert weights[1] == 0.0
+    np.testing.assert_allclose(
+        normalize_weights(weights[keep]), reference, rtol=1e-9, atol=1e-12
     )
 
 

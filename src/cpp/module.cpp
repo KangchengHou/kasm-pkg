@@ -361,19 +361,20 @@ void unpack_panel_blocks(nb::list payloads_in, Ints rows, Ints nnz, Ints row_at,
                             mean.data(), error.data());
 }
 
-void burden_chisq(Doubles beta, Doubles packed, Doubles weights, Writable values,
-                  Writable gradients, double rtol) {
-  if (beta.ndim() != 2 || packed.ndim() != 2 || weights.ndim() != 2)
-    throw std::invalid_argument("burden chi-square inputs must be matrices");
-  const std::size_t B = beta.shape(1), n_weights = weights.shape(0);
-  if (weights.shape(1) != B || packed.shape(0) != beta.shape(0) ||
-      packed.shape(1) != B * (B + 1) / 2 || values.size() != n_weights ||
-      gradients.size() != n_weights * B)
+double burden_derivatives(Doubles beta, Doubles packed, Doubles weights, Writable gradient,
+                          Writable hessian, double rtol) {
+  if (beta.ndim() != 2 || packed.ndim() != 2 || weights.ndim() != 1)
+    throw std::invalid_argument("burden chi-square inputs have the wrong dimensions");
+  const std::size_t B = beta.shape(1);
+  if (weights.size() != B || packed.shape(0) != beta.shape(0) ||
+      packed.shape(1) != B * (B + 1) / 2 || gradient.size() != B || hessian.size() != B * B)
     throw std::invalid_argument("burden chi-square inputs have inconsistent shapes");
+  double value = 0.0;
   nb::gil_scoped_release release;
-  kasm::burden_chisq(beta.data(), packed.data(), static_cast<int>(beta.shape(0)),
-                     static_cast<int>(B), weights.data(), static_cast<int>(n_weights), rtol,
-                     values.data(), gradients.data());
+  kasm::burden_derivatives(beta.data(), packed.data(), static_cast<int>(beta.shape(0)),
+                           static_cast<int>(B), weights.data(), rtol, &value, gradient.data(),
+                           hessian.data());
+  return value;
 }
 
 // Bind the fitting core to the LAPACK routines SciPy exports.
@@ -415,9 +416,9 @@ NB_MODULE(_core, m) {
         nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("mean"),
         nb::arg("error"),
         "Copy and validate stored panel blocks into concatenated CSR buffers.");
-  m.def("burden_chisq", &burden_chisq, nb::arg("beta"), nb::arg("packed"), nb::arg("weights"),
-        nb::arg("values"), nb::arg("gradients"), nb::arg("rtol"),
-        "Total per-gene burden chi-square of each weight row; writes the gradients.");
+  m.def("burden_derivatives", &burden_derivatives, nb::arg("beta"), nb::arg("packed"),
+        nb::arg("weights"), nb::arg("gradient"), nb::arg("hessian"), nb::arg("rtol"),
+        "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
         "Write per-gene sufficient statistics for every target in one LD pass.");
 }

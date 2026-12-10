@@ -10,9 +10,7 @@ powerful as possible across a significant-gene set.
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from itertools import combinations
 
@@ -112,87 +110,100 @@ def burden_full_statistics(
     return {"chisq": chisq, "dof": dof, "pvalue": stats.chi2.sf(chisq, dof)}
 
 
-def _objective_and_gradient(burden_beta, burden_cov):
-    """Negated total chi-square and its exact gradient, for rows of weights.
+def _objective_derivatives(weights, burden_beta, packed):
+    """Total chi-square with its gradient and exact Hessian.
 
-    ``f(w) = sum_g (w'b_g)^2 / (w'G_g w)``, the total per-gene burden
-    chi-square. Its gradient is written out rather than differentiated
-    numerically or by an autodiff dependency:
+    With ``r_g = t_g / d_g``, ``u_g = G_g w`` and ``v_g = b_g - 2 r_g u_g``, the
+    Hessian of ``sum_g t_g^2 / d_g`` is ``sum_g 2 v_g v_g' / d_g - 2 r_g^2 G_g``.
+    Each ``d_g`` is floored at ``VARIANCE_RTOL`` times :func:`_variance_scale`,
+    which keeps the ratio bounded for near-singular directions; a gene on the
+    floor takes the floor's derivatives, with ``diag(G_g)`` scaled by
+    ``VARIANCE_RTOL`` in place of ``G_g``.
 
-        d/dw = sum_g 2 t_g / d_g * (b_g - t_g / d_g * G_g w)
-
-    for ``t_g = b_g'w`` and ``d_g = w'G_g w``. Each ``d_g`` is floored at
-    ``VARIANCE_RTOL`` times :func:`_variance_scale`, which keeps the ratio
-    bounded for near-singular directions instead of letting it overflow.
-
-    The returned function maps weights of shape ``(m, n_burden)`` to values
-    ``(m,)`` and gradients ``(m, n_burden)``. The compiled core evaluates all
-    rows in one pass over the packed covariances; each row's result does not
-    depend on the other rows.
+    ``packed`` holds each ``G_g``'s upper triangle row by row
+    (:func:`_packed_covariances`).
     """
     from kasm import _core
 
-    n_burden = burden_beta.shape[1]
-    rows, cols = np.triu_indices(n_burden)
-    beta = np.ascontiguousarray(burden_beta, dtype=np.float64)
-    packed = np.ascontiguousarray(burden_cov[:, rows, cols], dtype=np.float64)
-
-    def evaluate(weights):
-        weights = np.ascontiguousarray(weights, dtype=np.float64)
-        values = np.empty(len(weights))
-        gradients = np.empty_like(weights)
-        _core.burden_chisq(beta, packed, weights, values, gradients, VARIANCE_RTOL)
-        return -values, -gradients
-
-    return evaluate
+    weights = np.ascontiguousarray(weights, dtype=np.float64)
+    gradient = np.empty(len(weights))
+    hessian = np.empty((len(weights), len(weights)))
+    value = _core.burden_derivatives(
+        burden_beta, packed, weights, gradient, hessian, VARIANCE_RTOL
+    )
+    return value, gradient, hessian
 
 
-class _LockstepObjective:
-    """Serve concurrent weight searches from shared passes over the genes.
+def _packed_covariances(burden_cov):
+    """Each gene's covariance as its upper triangle, row by row."""
+    rows, cols = np.triu_indices(burden_cov.shape[1])
+    return np.ascontiguousarray(burden_cov[:, rows, cols])
 
-    Each search runs in its own thread and blocks until every live search has
-    asked for a value; the last to ask evaluates them all at once. A value does
-    not depend on which others share its pass, so each search follows the same
-    path it would alone. Call :meth:`finish` when a search ends.
+
+def _local_maximum(start, derivatives):
+    """Climb from a start to its local maximum of the total chi-square.
+
+    Newton's method with the exact Hessian. A trust region (scipy's
+    ``trust-exact``) reaches the maximum's neighborhood in a few dozen steps,
+    and a root solve for a zero gradient (MINPACK's hybrj, through
+    ``scipy.optimize.root``) then pins the maximum down to rounding, below
+    where value-based tests can see progress. Short exact paths keep the basin
+    a start reaches insensitive to rounding, which hundreds of first-order steps
+    on this flat objective do not. The objective is scale-invariant; the penalty
+    ``(|w|^2 - 1)^2`` fixes the scale and keeps the Hessian nonsingular. A
+    stationary point below the trust region's result, a saddle say, is rejected.
+    The objective is divided by its value at the start, because the convergence
+    tests are absolute and the raw objective can be O(1e-4); the climb then
+    depends on nothing but its start.
+
+    ``derivatives`` maps one weight vector to its value, gradient and Hessian.
+    Returns unit-norm weights and their total chi-square.
     """
+    start = start / np.linalg.norm(start)
+    identity = np.eye(len(start))
+    initial = derivatives(start)
+    scale = 1.0 / initial[0] if initial[0] > 0 else 1.0
+    cache = {}
 
-    def __init__(self, evaluate, n_searches):
-        self._evaluate = evaluate
-        self._live = n_searches
-        self._pending = {}
-        self._done = {}
-        self._condition = threading.Condition()
+    def penalize(w, value, gradient, hessian):
+        excess = w @ w - 1.0
+        cache.clear()
+        cache[w.tobytes()] = (
+            -scale * value + excess * excess,
+            -scale * gradient + 4.0 * excess * w,
+            -scale * hessian + 8.0 * np.outer(w, w) + 4.0 * excess * identity,
+            value,
+        )
 
-    def __call__(self, weights, search, scale):
-        with self._condition:
-            self._pending[search] = np.array(weights, dtype=np.float64)
-            if len(self._pending) == self._live:
-                self._flush()
-            else:
-                self._condition.wait_for(lambda: search in self._done)
-            value, gradient = self._done.pop(search)
-        if isinstance(value, Exception):
-            raise value
-        return value * scale, gradient * scale
+    def penalized(w):
+        if w.tobytes() not in cache:
+            penalize(w, *derivatives(w))
+        return cache[w.tobytes()]
 
-    def finish(self):
-        with self._condition:
-            self._live -= 1
-            if self._pending and len(self._pending) == self._live:
-                self._flush()
-
-    def _flush(self):
-        searches = sorted(self._pending)
-        try:
-            values, gradients = self._evaluate(
-                np.stack([self._pending[search] for search in searches])
-            )
-        except Exception as error:
-            values = gradients = [error] * len(searches)
-        for position, search in enumerate(searches):
-            self._done[search] = (values[position], gradients[position])
-        self._pending.clear()
-        self._condition.notify_all()
+    penalize(start, *initial)
+    climbed = optimize.minimize(
+        lambda w: penalized(w)[0],
+        start,
+        jac=lambda w: penalized(w)[1],
+        hess=lambda w: penalized(w)[2],
+        method="trust-exact",
+        options={"gtol": 1e-8, "maxiter": 1000},
+    )
+    weights = climbed.x / np.linalg.norm(climbed.x)
+    value = penalized(weights)[3]
+    root = optimize.root(
+        lambda w: penalized(w)[1:3],
+        weights,
+        jac=True,
+        method="hybr",
+        options={"xtol": 1e-12},
+    )
+    if np.isfinite(root.x).all() and np.any(root.x):
+        refined = root.x / np.linalg.norm(root.x)
+        refined_value = penalized(refined)[3]
+        if refined_value >= value * (1 - 1e-12):
+            return refined, refined_value
+    return weights, value
 
 
 def _generalized_eigenvector_start(burden_beta, burden_cov):
@@ -241,30 +252,24 @@ def optimal_1d_weights(
 ) -> np.ndarray:
     """Burden weights maximizing total per-gene chi-square.
 
-    Maximizes ``sum_g (w'b_g)^2 / (w'G_g w)`` over the significant-gene set. The
-    objective is scale- and sign-invariant, so the result is normalized.
+    Maximizes ``sum_g (w'b_g)^2 / (w'G_g w)`` over the gene set. The objective
+    is scale- and sign-invariant, so the result is normalized.
 
-    Deterministic: the starting points are the closed-form pooled solution, the
-    unit vector, and a fixed seeded set of random directions.
-
-    Two numerical points, both of which cost real accuracy if skipped. The
-    objective is rescaled to O(1) before optimizing, because L-BFGS-B's
-    convergence tests are absolute and the raw objective can be O(1e-4) — the
-    answer would otherwise depend on the units of the input. And the search
-    genuinely needs many starts: on ill-conditioned problems six starts can miss
-    the optimum by several percent, and because this objective is flat near its
-    maximum a small objective gap can mean a nearly orthogonal weight vector.
-    For a small significant-gene set the maximizer is weakly identified whatever
-    the search.
+    Deterministic: the starts are the closed-form pooled solution, the unit
+    vector, and a fixed seeded set of random directions. Each climbs exactly to
+    its local maximum (:func:`_local_maximum`), and the highest wins. A weak
+    signal makes the objective flat, with local maxima within a percent of each
+    other; exact climbs keep each start's maximum, and so the winner,
+    independent of rounding and gene order, which first-order searches on this
+    surface are not. The maximizer can still be weakly identified, for a small
+    gene set or on a flat objective.
 
     Parameters
     ----------
     burden_beta : ndarray, shape (n_genes, n_burden)
     burden_cov : ndarray, shape (n_genes, n_burden, n_burden)
     n_random_starts, seed : int
-        Extra starting points and the seed that fixes them. The starts are
-        searched concurrently, sharing passes over the genes; the result does
-        not depend on this.
+        Extra starting points and the seed that fixes them.
 
     Returns
     -------
@@ -292,69 +297,61 @@ def optimal_1d_weights(
     if n_burden == 1:
         return np.ones(1)
 
+    # A column with no variance and no effect in any gene, such as an empty
+    # MAF bin, does not enter the objective: it gets weight 0 rather than
+    # whatever its start gave it, and the climbs run on the other columns.
+    live = (np.einsum("gii->i", burden_cov) > 0) | (burden_beta != 0).any(axis=0)
     rng = np.random.default_rng(seed)
+    random_starts = [
+        rng.standard_normal(n_burden)[live] for _ in range(n_random_starts)
+    ]
+    burden_beta = np.ascontiguousarray(burden_beta[:, live])
+    burden_cov = burden_cov[:, live][:, :, live]
+    weights = np.zeros(n_burden)
+    if live.sum() == 1:
+        weights[live] = 1.0
+        return weights
+    packed = _packed_covariances(burden_cov)
     starts = [
-        _generalized_eigenvector_start(burden_beta, burden_cov),
-        np.ones(n_burden),
-        *(rng.standard_normal(n_burden) for _ in range(n_random_starts)),
-    ]
-
-    # Put the objective on an O(1) scale so absolute tolerances mean something.
-    evaluate = _objective_and_gradient(burden_beta, burden_cov)
-    reference = abs(evaluate(np.ones((1, n_burden)))[0][0])
-    scale = 1.0 / reference if reference > 0 else 1.0
-
-    usable = [np.isfinite(start).all() and np.any(start) for start in starts]
-    objective = _LockstepObjective(evaluate, sum(usable))
-
-    def search(index):
-        try:
-            result = optimize.minimize(
-                objective,
-                normalize_weights(starts[index]),
-                args=(index, scale),
-                jac=True,
-                method="L-BFGS-B",
-                options={"ftol": 1e-14, "gtol": 1e-12, "maxiter": 1000},
-            )
-        finally:
-            objective.finish()
-        if not np.isfinite(result.fun) or not np.isfinite(result.x).all():
-            return "non-finite result"
-        return result
-
-    indices = [index for index, ok in enumerate(usable) if ok]
-    with ThreadPoolExecutor(max(1, len(indices))) as pool:
-        searched = dict(zip(indices, pool.map(search, indices)))
-    results = [result for result in searched.values() if not isinstance(result, str)]
-    failures = [
-        f"start {index}: {searched.get(index, 'degenerate')}"
-        for index in range(len(starts))
-        if isinstance(searched.get(index, "degenerate"), str)
-    ]
-
-    if not results:
-        raise RuntimeError(
-            "optimal_1d_weights failed to converge from any start "
-            f"({'; '.join(failures)})"
+        start
+        for start in (
+            _generalized_eigenvector_start(burden_beta, burden_cov),
+            np.ones(burden_beta.shape[1]),
+            *random_starts,
         )
+        if np.isfinite(start).all() and np.any(start)
+    ]
 
-    results.sort(key=lambda result: float(result.fun))
-    return normalize_weights(results[0].x)
+    def derivatives(weights):
+        return _objective_derivatives(weights, burden_beta, packed)
+
+    maxima = [
+        (weights, value)
+        for weights, value in (_local_maximum(start, derivatives) for start in starts)
+        if np.isfinite(value) and np.isfinite(weights).all()
+    ]
+    if not maxima:
+        raise RuntimeError("optimal_1d_weights failed to converge from any start")
+    weights[live] = max(maxima, key=lambda maximum: maximum[1])[0]
+    return normalize_weights(weights)
 
 
 def total_chisq(burden_beta, burden_cov, weights) -> float:
     """``sum_g (w'b_g)^2 / (w'G_g w)`` — the objective, for diagnostics."""
-    return -_objective_and_gradient(
-        np.asarray(burden_beta, dtype=float), np.asarray(burden_cov, dtype=float)
-    )(np.asarray(weights, dtype=float)[None])[0][0]
+    return _objective_derivatives(
+        weights,
+        np.ascontiguousarray(burden_beta, dtype=float),
+        _packed_covariances(np.asarray(burden_cov, dtype=float)),
+    )[0]
 
 
 def total_chisq_gradient(burden_beta, burden_cov, weights) -> np.ndarray:
     """Gradient of :func:`total_chisq`, for convergence checks."""
-    return -_objective_and_gradient(
-        np.asarray(burden_beta, dtype=float), np.asarray(burden_cov, dtype=float)
-    )(np.asarray(weights, dtype=float)[None])[1][0]
+    return _objective_derivatives(
+        weights,
+        np.ascontiguousarray(burden_beta, dtype=float),
+        _packed_covariances(np.asarray(burden_cov, dtype=float)),
+    )[1]
 
 
 # ---------------------------------------------------------------------------
