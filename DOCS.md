@@ -480,19 +480,6 @@ from_file = kasm.fit_random_effects(loaded, n_jk_blocks=10)
 4. **Extensions.** Enrichment and covar extensions are `ExtSuffStats` entries
    in the parents' `burden_extensions` and `covar_extensions`. Fitting selects
    one extension and assembles the augmented system internally.
-5. **Threads.** `compute_suffstats()`, `compute_gene_pvalue()` and
-   `fit_random_effects()` take `n_threads` (default 1). Statistics split genes,
-   the burden test shares its weight search's passes over genes, and random
-   fits run starts and jackknife deletes in parallel. Results do not depend on
-   the thread count.
-
-```python
-model.compute_suffstats(n_threads=4)
-pvalues = model.compute_gene_pvalue(method="burden_1d", n_threads=4)
-threaded_fit = kasm.fit_random_effects(
-    model, exclude_genes=signif_genes, n_jk_blocks=10, n_threads=4
-)
-```
 
 ## Enrichment
 

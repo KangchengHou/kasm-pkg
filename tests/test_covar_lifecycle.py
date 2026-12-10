@@ -24,9 +24,9 @@ def test_one_pass_prepares_burden_and_covar_extensions(
     original = suffstats._core.gene_sweep
     load = model.dataset.load_ldm
 
-    def sweep(data, targets, trace_only, n_threads):
+    def sweep(data, targets, trace_only):
         swept.append([target["kind"].size for target in targets])
-        return original(data, targets, trace_only, n_threads)
+        return original(data, targets, trace_only)
 
     def ld(gene):
         loaded.append(gene)

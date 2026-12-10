@@ -135,6 +135,7 @@ uv run --extra dev pre-commit install
 uv run --extra dev pytest
 ```
 
-The numerical core is a C++17 extension built with
+The Python package is in `src/kasm/`. Its numerical core, the private module
+`kasm._core`, is C++17 in `src/cpp/`, built with
 [nanobind](https://github.com/wjakob/nanobind) and scikit-build-core, so a
 source install needs a C++17 compiler; the build fetches CMake if needed.

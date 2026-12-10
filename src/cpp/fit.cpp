@@ -1,11 +1,9 @@
 #include "fit.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
-#include <thread>
 
 #include "linalg.hpp"
 
@@ -609,24 +607,12 @@ JobResult run_job(const std::vector<ModelInput>& models, int n_parameters, int b
 
 void run_jobs(const std::vector<ModelInput>& models, int n_parameters,
               const std::vector<int>& blocks, const double* starts, std::size_t start_stride,
-              const FitOptions& options, int n_threads, std::vector<JobResult>& results) {
-  const std::size_t n_jobs = blocks.size();
-  results.assign(n_jobs, JobResult());
-  auto work = [&](std::size_t job) {
-    results[job] = run_job(models, n_parameters, blocks[job], starts + job * start_stride, options);
-  };
-  n_threads = std::max(1, std::min<int>(n_threads, static_cast<int>(n_jobs)));
-  if (n_threads == 1) {
-    for (std::size_t job = 0; job < n_jobs; ++job) work(job);
-    return;
-  }
-  std::atomic<std::size_t> next{0};
-  std::vector<std::thread> pool;
-  for (int t = 0; t < n_threads; ++t)
-    pool.emplace_back([&] {
-      for (std::size_t job; (job = next.fetch_add(1)) < n_jobs;) work(job);
-    });
-  for (auto& thread : pool) thread.join();
+              const FitOptions& options, std::vector<JobResult>& results) {
+  results.clear();
+  results.reserve(blocks.size());
+  for (std::size_t job = 0; job < blocks.size(); ++job)
+    results.push_back(
+        run_job(models, n_parameters, blocks[job], starts + job * start_stride, options));
 }
 
 }  // namespace kasm

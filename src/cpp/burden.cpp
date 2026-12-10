@@ -1,9 +1,7 @@
 #include "burden.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
-#include <thread>
 #include <vector>
 
 #include "linalg.hpp"
@@ -11,8 +9,9 @@
 namespace kasm {
 namespace {
 
-// Genes are summed in fixed chunks, then the chunks in order, so results do
-// not depend on the number of threads.
+// Genes are summed in fixed chunks, then the chunks in order: every weight
+// vector reads a chunk while it is in cache, and the result does not depend
+// on how many weight vectors share the pass.
 constexpr int kChunk = 512;
 
 struct Direction {
@@ -107,8 +106,8 @@ void chunk_sums(const double* beta, const double* packed, const double* diag, in
 }  // namespace
 
 void burden_chisq(const double* beta, const double* packed, int n_genes, int B,
-                  const double* weights, int n_weights, double rtol, int n_threads,
-                  double* values, double* gradients) {
+                  const double* weights, int n_weights, double rtol, double* values,
+                  double* gradients) {
   const int P = B * (B + 1) / 2;
   const int width = 1 + B + P;
   std::vector<Direction> directions(n_weights);
@@ -126,36 +125,22 @@ void burden_chisq(const double* beta, const double* packed, int n_genes, int B,
   for (int g = 0; g < n_genes; ++g)
     for (int i = 0, k = 0; i < B; k += B - i, ++i)
       diag[static_cast<std::size_t>(g) * B + i] = packed[static_cast<std::size_t>(g) * P + k];
-  const int n_chunks = (n_genes + kChunk - 1) / kChunk;
-  std::vector<double> partial(static_cast<std::size_t>(n_chunks) * n_weights * width, 0.0);
-  auto work = [&](int chunk) {
-    const int g0 = chunk * kChunk, g1 = std::min(n_genes, g0 + kChunk);
-    // Weight vectors inside the chunk loop: the chunk's data stays in cache.
-    for (int m = 0; m < n_weights; ++m)
+  std::vector<double> totals(static_cast<std::size_t>(n_weights) * width, 0.0);
+  std::vector<double> partial(width);
+  for (int g0 = 0; g0 < n_genes; g0 += kChunk) {
+    const int g1 = std::min(n_genes, g0 + kChunk);
+    for (int m = 0; m < n_weights; ++m) {
+      std::fill(partial.begin(), partial.end(), 0.0);
       chunk_sums(beta, packed, diag.data(), g0, g1, B, weights + static_cast<std::size_t>(m) * B,
-                 directions[m], &partial[(static_cast<std::size_t>(chunk) * n_weights + m) * width]);
-  };
-  n_threads = std::max(1, std::min(n_threads, n_chunks));
-  if (n_threads == 1) {
-    for (int chunk = 0; chunk < n_chunks; ++chunk) work(chunk);
-  } else {
-    std::atomic<int> next{0};
-    std::vector<std::thread> pool;
-    for (int t = 0; t < n_threads; ++t)
-      pool.emplace_back([&] {
-        for (int chunk; (chunk = next.fetch_add(1)) < n_chunks;) work(chunk);
-      });
-    for (auto& thread : pool) thread.join();
-  }
-  std::vector<double> total(width);
-  for (int m = 0; m < n_weights; ++m) {
-    std::fill(total.begin(), total.end(), 0.0);
-    for (int chunk = 0; chunk < n_chunks; ++chunk) {
-      const double* p = &partial[(static_cast<std::size_t>(chunk) * n_weights + m) * width];
-      for (int k = 0; k < width; ++k) total[k] += p[k];
+                 directions[m], partial.data());
+      double* total = &totals[static_cast<std::size_t>(m) * width];
+      for (int k = 0; k < width; ++k) total[k] += partial[k];
     }
+  }
+  for (int m = 0; m < n_weights; ++m) {
+    const double* total = &totals[static_cast<std::size_t>(m) * width];
     const double* w = weights + static_cast<std::size_t>(m) * B;
-    const double* score = total.data() + 1;
+    const double* score = total + 1;
     const double* moment = score + B;
     double* gradient = gradients + static_cast<std::size_t>(m) * B;
     // gradient = 2 (sum_g r_g b_g - (sum_g r_g^2 G_g) w).

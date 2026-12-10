@@ -2,8 +2,7 @@
 //
 // A line-by-line port of kasm.fitting._alternating_fit_once without PSD
 // constraints. Each job is one start of the point fit or one delete-block
-// replicate; jobs are independent, so running them on several threads gives
-// the same results as running them in order.
+// replicate.
 #pragma once
 
 #include <cstdint>
@@ -55,6 +54,6 @@ JobResult run_job(const std::vector<ModelInput>& models, int n_parameters, int b
 
 void run_jobs(const std::vector<ModelInput>& models, int n_parameters,
               const std::vector<int>& blocks, const double* starts, std::size_t start_stride,
-              const FitOptions& options, int n_threads, std::vector<JobResult>& results);
+              const FitOptions& options, std::vector<JobResult>& results);
 
 }  // namespace kasm

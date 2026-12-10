@@ -100,14 +100,17 @@ def _extend_packed(
     return result
 
 
-def _extended_gram(base, extension, rows=slice(None)):
-    """Per-gene burden grams over an extension's burden columns."""
-    old, new = _burden_positions(base.burden_labels, extension.layout.burden_labels)
-    n_burden = extension.layout.n_burden
+def _extended_gram(base, layout, added, rows=slice(None)):
+    """Per-gene burden grams over an extension's burden columns.
+
+    ``added`` holds the added burden columns' rows of the gram.
+    """
+    old, new = _burden_positions(base.burden_labels, layout.burden_labels)
+    n_burden = layout.n_burden
     base_gram = unpack_symmetric(base.burden_cov_upper[rows], len(old))
     gram = np.empty((len(base_gram), n_burden, n_burden))
     gram[:, old[:, None], old] = base_gram
-    added = extension.payload.burden_cov[rows]
+    added = added[rows]
     gram[:, new, :] = added
     gram[:, :, new] = added.transpose(0, 2, 1)
     return gram
@@ -132,32 +135,33 @@ def _low_rank_factors(layout):
     return kernels, left, right, multiplier
 
 
-def _extension_pair_rows(base, extension, rows=slice(None)):
-    """Full per-gene pair rows of an extension's added kernels.
+_PAIR_CHUNK = 1024
 
-    Kernel ``(p, q)`` with multiplier ``c`` is ``c sym(u_p u_q')``, so a burden
-    or cross pair is ``c1 c2 / 2 (G_p1p2 G_q1q2 + G_p1q2 G_q1p2)`` for the
-    burden gram ``G``; diagonal columns are stored.
+
+def _fill_burden_pair_rows(base, layout, new_indices, added, pair):
+    """Write a burden extension's burden and cross pair columns from grams.
+
+    Without within-gene groups, kernel ``(p, q)`` with multiplier ``c`` is
+    ``c sym(u_p u_q')``, so a burden or cross pair is
+    ``c1 c2 / 2 (G_p1p2 G_q1q2 + G_p1q2 G_q1p2)`` for the burden gram ``G``.
+    The LD sweep therefore computes only the diagonal-kernel columns.
     """
-    if extension.pair_trace is not None:
-        return extension.pair_trace[rows]
-    layout = extension.layout
     kernels, left, right, multiplier = _low_rank_factors(layout)
     position = {kernel: i for i, kernel in enumerate(kernels)}
-    added = [position[kernel] for kernel in extension.new_indices]
-    p1, q1, c1 = left[added], right[added], multiplier[added]
-    gram = _extended_gram(base, extension, rows)
-    pair = np.zeros((len(gram), len(added), layout.n_kernels))
-    products = gram[:, p1[:, None], left] * gram[:, q1[:, None], right] + (
-        gram[:, p1[:, None], right] * gram[:, q1[:, None], left]
-    )
-    pair[:, :, kernels] = c1[:, None] * multiplier / 2 * products
-    pair[:, :, list(layout.diagonal_indices)] = extension.diag_pair_trace[rows]
-    return pair
+    rows_of = [position[kernel] for kernel in new_indices]
+    p1, q1, c1 = left[rows_of], right[rows_of], multiplier[rows_of]
+    scale = c1[:, None] * multiplier / 2
+    for start in range(0, len(pair), _PAIR_CHUNK):
+        rows = slice(start, start + _PAIR_CHUNK)
+        gram = _extended_gram(base, layout, added, rows)
+        products = gram[:, p1[:, None], left] * gram[:, q1[:, None], right] + (
+            gram[:, p1[:, None], right] * gram[:, q1[:, None], left]
+        )
+        pair[rows, :, kernels] = scale * products
 
 
 def _aggregate_pair_rows(base, extension, kept, weights, blocks, n_blocks):
-    """Block sums of full pair rows from grams and diagonal columns.
+    """Block sums of burden and cross pair rows from grams.
 
     ``weights`` holds one column per channel for the kept genes. Every burden
     or cross product has a factor ``G_ab`` with ``a`` an added burden column,
@@ -285,26 +289,65 @@ class CovarPayload:
 
 
 @dataclass(frozen=True)
+class _GramPairRows:
+    """Per-gene burden-extension pair rows stored as their diagonal columns.
+
+    Without within-gene groups, the burden and cross columns are products of
+    burden grams that ``grams`` (the parent statistics) and the extension's
+    ``payload.burden_cov`` already hold. The LD sweep computes only the
+    diagonal columns, and the full rows are built when they are read.
+    """
+
+    diagonal: np.ndarray
+    grams: SuffStats
+
+    def full(self, ext):
+        layout = ext.layout
+        pair = np.zeros((len(self.diagonal), len(ext.new_indices), layout.n_kernels))
+        pair[:, :, list(layout.diagonal_indices)] = self.diagonal
+        _fill_burden_pair_rows(
+            self.grams, layout, ext.new_indices, ext.payload.burden_cov, pair
+        )
+        return pair
+
+
+class _PairTrace:
+    """``ExtSuffStats.pair_trace``: an array, built on first read when stored
+    as :class:`_GramPairRows`."""
+
+    def __get__(self, ext, owner=None):
+        if ext is None:
+            raise AttributeError("pair_trace")  # a required field
+        stored = ext.__dict__["_pair_rows"]
+        if isinstance(stored, _GramPairRows):
+            stored = ext.__dict__["_pair_rows"] = stored.full(ext)
+        return stored
+
+    def __set__(self, ext, value):
+        ext.__dict__["_pair_rows"] = value
+
+
+def _pair_rows(ext):
+    """An extension's full pair rows, without keeping them if built."""
+    stored = ext.__dict__["_pair_rows"]
+    return stored.full(ext) if isinstance(stored, _GramPairRows) else stored
+
+
+@dataclass(frozen=True)
 class ExtSuffStats:
     """One named extension's added moments, actual layout, and typed readout.
 
     Per-gene moments have gene-leading axes. JK moments have block-leading
     axes and a final channel axis containing unweighted then annotation sums.
     Only rectangular added-kernel rows are retained, never sibling products.
-
-    Per-gene burden extensions of models without within-gene groups keep only
-    the diagonal-kernel columns of their pair rows, ``diag_pair_trace``: every
-    burden and cross column is a product of burden grams, which the parent
-    and ``payload.burden_cov`` already hold (see ``_extension_pair_rows``).
     """
 
     trace: np.ndarray
     quadform: np.ndarray
-    pair_trace: np.ndarray | None
+    pair_trace: np.ndarray = _PairTrace()
     layout: KernelLayout
     base_to_extended: np.ndarray
     payload: ExtraEnrichCols | CovarPayload
-    diag_pair_trace: np.ndarray | None = None
 
     @property
     def new_indices(self):
@@ -406,33 +449,29 @@ def _validate_extensions(parent, *, aggregated):
                     raise ValueError(
                         "covar independent kernel must belong to the independent indices"
                     )
-            compact = ext.pair_trace is None
-            if compact != (ext.diag_pair_trace is not None) or (
-                compact and (aggregated or namespace != "burden")
-            ):
+            stored = ext.__dict__["_pair_rows"]
+            gram_rows = isinstance(stored, _GramPairRows)
+            if gram_rows and (aggregated or namespace != "burden"):
                 raise ValueError(
-                    f"extension {name!r} needs pair rows, or only diagonal "
-                    "columns for a per-gene burden extension"
+                    f"extension {name!r}: only per-gene burden extensions "
+                    "derive pair rows from grams"
                 )
             expected = {
                 "trace": (n_rows, n_new, *channels),
                 "quadform": (n_rows, n_new, *channels),
+                "pair_trace": (n_rows, n_new, ext.layout.n_kernels, *channels),
             }
-            if compact:
-                expected["diag_pair_trace"] = (
+            if gram_rows:
+                expected["pair_trace"] = (
                     n_rows,
                     n_new,
                     len(ext.layout.diagonal_indices),
                 )
-            else:
-                expected["pair_trace"] = (
-                    n_rows,
-                    n_new,
-                    ext.layout.n_kernels,
-                    *channels,
-                )
             for key, shape in expected.items():
-                value = getattr(ext, key)
+                if key != "pair_trace":
+                    value = getattr(ext, key)
+                else:
+                    value = stored.diagonal if gram_rows else stored
                 if np.shape(value) != shape or not np.isfinite(value).all():
                     raise ValueError(
                         f"invalid extension {name!r} {key}; expected finite {shape}"
@@ -554,15 +593,9 @@ def _save_extensions(stored, parent):
         )
         for position, ext in enumerate(extensions.values()):
             prefix = f"{namespace}_extension_{position}_"
-            for key in (
-                "trace",
-                "quadform",
-                "pair_trace",
-                "diag_pair_trace",
-                "base_to_extended",
-            ):
-                if getattr(ext, key) is not None:
-                    stored[prefix + key] = getattr(ext, key)
+            for key in ("trace", "quadform", "base_to_extended"):
+                stored[prefix + key] = getattr(ext, key)
+            stored[prefix + "pair_trace"] = _pair_rows(ext)
             stored[prefix + "layout_json"] = np.array(json.dumps(asdict(ext.layout)))
             for key, value in vars(ext.payload).items():
                 if value is not None:
@@ -594,10 +627,8 @@ def _load_extensions(stored, namespace):
         extensions[name] = ExtSuffStats(
             **{
                 key: stored[prefix + key]
-                for key in ("trace", "quadform", "base_to_extended")
+                for key in ("trace", "quadform", "pair_trace", "base_to_extended")
             },
-            pair_trace=stored.get(prefix + "pair_trace"),
-            diag_pair_trace=stored.get(prefix + "diag_pair_trace"),
             layout=_layout_from_dict(json.loads(str(stored[prefix + "layout_json"]))),
             payload=payload,
         )
@@ -721,7 +752,7 @@ class SuffStats:
         return SuffStats(
             pair_trace_upper=_extend_packed(
                 base.pair_trace_upper,
-                _extension_pair_rows(base, extension),
+                _pair_rows(extension),
                 old,
                 new,
                 n_kernels,
@@ -954,12 +985,11 @@ class JKSuffStats:
 _SWEEP_VARIANTS = 1 << 18
 
 
-def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStats:
+def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
     """Compute a shared base and compact annotation extensions in one LD pass.
 
     The compiled sweep visits each gene once and writes the base statistics
-    and every burden extension's added rows. ``n_threads`` splits genes across
-    threads; results do not depend on it.
+    and every burden extension's added rows.
     """
     annotations = tuple(dict.fromkeys(extra_enrich_cols or ()))
     extended = {a: model._with_burden_column(a) for a in annotations}
@@ -1088,7 +1118,7 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
         n_genes,
         layout.n_kernels,
     )
-    blocks = dataset._panel_blocks(n_threads=n_threads)
+    blocks = dataset._panel_blocks()
     scale = model.variant_scale()
     beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
     partition = model.burden_partition_codes()
@@ -1099,13 +1129,13 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
         rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
         # The sweep reads column-major designs: one contiguous row per column.
         design = np.concatenate(
-            [model.burden_wgts(rows=rows).T]
+            [model._design(layout.burden_indices, None, rows).T]
             + [
                 value._design([kernel], None, rows).T
                 for value, kernel, _ in new_columns
             ]
         )
-        diagonal = model.diag_kernel_weights(rows=rows)
+        diagonal = model._design(layout.diagonal_indices, None, rows)
         r_diag = np.empty(rows.stop - rows.start)
         data = dict(
             _sweep_ld(blocks, g0, g1, rows),
@@ -1123,10 +1153,7 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
             r_diag=r_diag,
         )
         _core.gene_sweep(
-            data,
-            [_target_slice(target, g0, g1) for target in targets],
-            False,
-            n_threads,
+            data, [_target_slice(target, g0, g1) for target in targets], False
         )
         starts = gene_offset[g0:g1] - gene_offset[g0]
         if independent_traces is not None:
@@ -1144,12 +1171,16 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
             maf_layout = maf_model.layout
             trace_data = dict(
                 data,
-                design=np.ascontiguousarray(maf_model.burden_wgts(rows=rows).T),
+                design=np.ascontiguousarray(
+                    maf_model._design(maf_layout.burden_indices, None, rows).T
+                ),
                 owner=np.full(maf_layout.n_burden, -1, dtype=np.int32),
                 partition=None
                 if model.options.within_gene_group_col is None
                 else data["partition"],
-                diag=np.ascontiguousarray(maf_model.diag_kernel_weights(rows=rows).T),
+                diag=np.ascontiguousarray(
+                    maf_model._design(maf_layout.diagonal_indices, None, rows).T
+                ),
                 annotation=None,
                 total_het=None,
                 r_diag=None,
@@ -1163,7 +1194,7 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
                 annotation=-1,
                 trace=maf_trace[g0:g1],
             )
-            _core.gene_sweep(trace_data, [trace_target], True, n_threads)
+            _core.gene_sweep(trace_data, [trace_target], True)
         logger.info(
             "event=suffstats_progress genes=%d/%d elapsed_seconds=%.3f",
             g1,
@@ -1190,8 +1221,9 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
         result[annotation] = ExtSuffStats(
             trace=values["trace"],
             quadform=values["quadform"],
-            pair_trace=None if compact else values["pair_trace"],
-            diag_pair_trace=values["pair_trace"] if compact else None,
+            pair_trace=_GramPairRows(values["pair_trace"], stats)
+            if compact
+            else values["pair_trace"],
             layout=extended[annotation].layout,
             base_to_extended=mapping,
             payload=ExtraEnrichCols(
@@ -1558,14 +1590,20 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
             # Masks and moments of the kept genes only.
             gene_kernel_mask = gene_group_mask[:, ext.layout.kernel_groups][keep]
             new_gene_kernel_mask = gene_kernel_mask[:, ext.new_indices]
+            # Pair rows stored as grams and diagonal columns: with one kernel
+            # group, sum the burden and cross columns per block from the
+            # grams, and only the diagonal columns gene by gene.
+            stored = ext.__dict__["_pair_rows"]
+            support = gene_kernel_mask[:, 0]
+            from_grams = isinstance(stored, _GramPairRows) and np.all(
+                gene_kernel_mask == support[:, None]
+            )
             columns = (
-                gene_kernel_mask
-                if ext.pair_trace is not None
-                else gene_kernel_mask[:, list(ext.layout.diagonal_indices)]
+                gene_kernel_mask[:, list(ext.layout.diagonal_indices)]
+                if from_grams
+                else gene_kernel_mask
             )
-            pair_rows = (
-                ext.pair_trace if ext.pair_trace is not None else ext.diag_pair_trace
-            )
+            pair_rows = stored.diagonal if from_grams else _pair_rows(ext)
             enrich_ext = fitting.annotation_block_sums(
                 pair_rows[keep]
                 * new_gene_kernel_mask[:, :, None]
@@ -1576,11 +1614,7 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                 selected_blocks,
                 base.n_jk_blocks,
             )
-            if ext.pair_trace is None:
-                # One kernel group: a gene's mask is the same for every kernel.
-                support = gene_kernel_mask[:, 0]
-                if not np.all(gene_kernel_mask == support[:, None]):
-                    raise ValueError("burden extensions require a single kernel group")
+            if from_grams:
                 weights = (
                     np.column_stack((np.ones(len(annot)), annot)) * support[:, None]
                 )

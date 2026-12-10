@@ -8,9 +8,9 @@ namespace kasm {
 // gradient. beta is n_genes x B row-major; packed holds each G_g's upper
 // triangle row by row, B (B + 1) / 2 values per gene. Several weight vectors
 // share one pass over the genes. Each value is computed the same way whatever
-// n_weights and n_threads are.
+// n_weights is.
 void burden_chisq(const double* beta, const double* packed, int n_genes, int B,
-                  const double* weights, int n_weights, double rtol, int n_threads,
-                  double* values, double* gradients);
+                  const double* weights, int n_weights, double rtol, double* values,
+                  double* gradients);
 
 }  // namespace kasm

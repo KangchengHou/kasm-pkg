@@ -77,6 +77,19 @@ def test_interaction_design_is_the_annotated_subset(fitted):
         )
 
 
+def test_extension_pair_rows_match_the_extended_model(fitted):
+    """Pair rows rebuilt from grams equal the extended model's own LD pass."""
+    extension = fitted.suffstats.burden_extensions[ANNOTATION]
+    extended = fitted._with_burden_column(ANNOTATION).compute_suffstats()
+    assert extension.layout == extended.layout
+    expected = extended.suffstats.pair_trace()[:, extension.new_indices]
+    scale = np.abs(expected).max()
+    np.testing.assert_allclose(
+        extension.pair_trace, expected, rtol=1e-10, atol=1e-12 * scale
+    )
+    assert extension.pair_trace is extension.pair_trace
+
+
 @pytest.mark.parametrize("value", [0.0, 1.0])
 def test_constant_annotations_are_accepted(fitted, value):
     frame = fitted.dataset.variant_df().clone()

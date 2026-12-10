@@ -71,9 +71,7 @@ struct SweepData {
 };
 
 // Compute every target for every gene. trace_only skips pair traces,
-// quadratic forms and grams. Genes are independent, so threads change only
-// the wall time, never a result.
-void gene_sweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only,
-                int n_threads);
+// quadratic forms and grams.
+void gene_sweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only);
 
 }  // namespace kasm

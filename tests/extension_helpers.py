@@ -29,7 +29,7 @@ def inject_ld(monkeypatch, dataset, ldm_of_gene):
         mean=np.concatenate([ldm._mean for ldm in ldms]).astype(float),
     )
     monkeypatch.setattr(dataset, "load_ldm", ldm_of_gene)
-    monkeypatch.setattr(dataset, "_panel_blocks", lambda **_: blocks)
+    monkeypatch.setattr(dataset, "_panel_blocks", lambda: blocks)
 
 
 def extension_designs(base, *, extra_enrich_cols=(), extra_covar_kernels=()):

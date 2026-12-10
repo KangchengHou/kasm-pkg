@@ -1,13 +1,9 @@
 #include "sweep.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
-#include <exception>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
-#include <utility>
+#include <vector>
 
 #include "linalg.hpp"
 
@@ -568,33 +564,10 @@ class GeneSweep {
 
 }  // namespace
 
-void gene_sweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only,
-                int n_threads) {
+void gene_sweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only) {
   const GeneSweep sweep(data, targets, trace_only);
-  std::atomic<int> next{0};
-  std::exception_ptr error;
-  std::mutex error_lock;
-  auto worker = [&]() {
-    Scratch scratch;
-    for (int g = next++; g < data.n_genes; g = next++) {
-      try {
-        sweep.run(g, scratch);
-      } catch (...) {
-        std::lock_guard<std::mutex> guard(error_lock);
-        if (!error) error = std::current_exception();
-        next = data.n_genes;
-      }
-    }
-  };
-  const int n_workers = std::max(1, std::min(n_threads, data.n_genes));
-  if (n_workers == 1) {
-    worker();
-  } else {
-    std::vector<std::thread> pool;
-    for (int t = 0; t < n_workers; ++t) pool.emplace_back(worker);
-    for (std::thread& thread : pool) thread.join();
-  }
-  if (error) std::rethrow_exception(error);
+  Scratch scratch;
+  for (int g = 0; g < data.n_genes; ++g) sweep.run(g, scratch);
 }
 
 }  // namespace kasm

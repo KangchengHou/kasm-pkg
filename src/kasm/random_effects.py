@@ -601,7 +601,6 @@ def _fit_random_effects(
     max_iter: int = 50,
     tol: float = 1e-6,
     psd_burden_coef: bool = False,
-    n_threads: int = 1,
 ):
     """Numerically fit prepared JK statistics through one point/JK lifecycle."""
     from kasm.suffstats import JKSuffStats
@@ -767,9 +766,7 @@ def _fit_random_effects(
     logger.info(
         "event=fit_start method=random models=%d jk_blocks=%d", len(stats), n_jk_blocks
     )
-    fit_options = dict(
-        fix_gene_coef=fix_gene_coef, max_iter=max_iter, tol=tol, n_threads=n_threads
-    )
+    fit_options = dict(fix_gene_coef=fix_gene_coef, max_iter=max_iter, tol=tol)
     try:
         point = fitting.alternating_fit(inputs, init_gene_coef=starts, **fit_options)
     except np.linalg.LinAlgError as error:

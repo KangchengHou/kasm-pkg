@@ -1,51 +1,14 @@
 #include "panel.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <exception>
-#include <mutex>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace kasm {
 namespace {
-
-// Runs body(i, scratch) for every i in [0, n) with one Scratch per worker;
-// each i writes only its own outputs, so threads change the wall time, never
-// a result.
-template <class Scratch, class Body>
-void parallel_for(std::int64_t n, int n_threads, Body body) {
-  std::atomic<std::int64_t> next{0};
-  std::exception_ptr error;
-  std::mutex error_lock;
-  auto worker = [&]() {
-    Scratch scratch;
-    for (std::int64_t i = next++; i < n; i = next++) {
-      try {
-        body(i, scratch);
-      } catch (...) {
-        std::lock_guard<std::mutex> guard(error_lock);
-        if (!error) error = std::current_exception();
-        next = n;
-      }
-    }
-  };
-  const std::int64_t n_workers = std::max<std::int64_t>(1, std::min<std::int64_t>(n_threads, n));
-  if (n_workers == 1) {
-    worker();
-  } else {
-    std::vector<std::thread> pool;
-    for (std::int64_t t = 0; t < n_workers; ++t) pool.emplace_back(worker);
-    for (std::thread& thread : pool) thread.join();
-  }
-  if (error) std::rethrow_exception(error);
-}
-
-struct Unused {};
 
 std::uint64_t mix(std::uint64_t x) {
   x ^= x >> 33;
@@ -147,18 +110,17 @@ std::int64_t find_repeated_id(const char* data, const std::int64_t* offset, std:
 int match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,
                     const char* requested, const std::int64_t* offset,
                     const std::int64_t* gene_offset, int n_genes, std::int64_t* n_ids,
-                    std::int32_t* located, int n_threads) {
-  // Per worker: the gene's panel lines and an open-addressing table of line
-  // rows; slots hold row + 1, 0 when empty.
+                    std::int32_t* located) {
+  // Reused across genes: the gene's panel lines and an open-addressing table
+  // of line rows; slots hold row + 1, 0 when empty.
   struct Scratch {
     std::vector<std::string_view> lines;
     std::vector<std::uint64_t> hashes;
     std::vector<std::int32_t> slots;
     std::vector<std::int64_t> seen;
     std::vector<std::uint64_t> wanted;
-  };
-  std::vector<char> repeats(n_genes, 0);
-  parallel_for<Scratch>(n_genes, n_threads, [&](std::int64_t g, Scratch& w) {
+  } w;
+  for (int g = 0; g < n_genes; ++g) {
     std::int64_t b = begin[g], e = end[g];
     while (e > b && panel[e - 1] == '\n') --e;
     w.lines.clear();
@@ -200,30 +162,26 @@ int match_panel_ids(const char* panel, const std::int64_t* begin, const std::int
     }
     // A requested ID seen twice: the same table, over requested rows.
     w.seen.assign(capacity, -1);
-    for (std::int64_t i = r0; i < r1 && !repeats[g]; ++i) {
+    for (std::int64_t i = r0; i < r1; ++i) {
       const std::string_view id = item(requested, offset, i);
       const std::uint64_t h = w.wanted[i - r0];
       std::size_t at = h & mask;
       for (; w.seen[at] >= 0; at = (at + 1) & mask)
-        if (w.wanted[w.seen[at] - r0] == h && item(requested, offset, w.seen[at]) == id) {
-          repeats[g] = 1;
-          break;
-        }
+        if (w.wanted[w.seen[at] - r0] == h && item(requested, offset, w.seen[at]) == id)
+          return g;
       w.seen[at] = i;
     }
-  });
-  const auto first = std::find(repeats.begin(), repeats.end(), 1);
-  return first == repeats.end() ? -1 : static_cast<int>(first - repeats.begin());
+  }
+  return -1;
 }
 
 void unpack_panel_blocks(const std::vector<const std::uint8_t*>& payloads,
                          const std::int64_t* rows, const std::int64_t* nnz,
                          const std::int64_t* row_at, const std::int64_t* indptr_at,
                          const std::int64_t* nnz_at, std::int32_t* indptr, std::int32_t* indices,
-                         double* data, double* mean, std::int32_t* error, int n_threads) {
+                         double* data, double* mean, std::int32_t* error) {
   constexpr std::size_t kHeader = 24;
-  parallel_for<Unused>(static_cast<std::int64_t>(payloads.size()), n_threads,
-                       [&](std::int64_t k, Unused&) {
+  for (std::size_t k = 0; k < payloads.size(); ++k) {
     const std::int64_t n = rows[k], z = nnz[k];
     const std::uint8_t* at = payloads[k] + kHeader;
     std::int32_t* ip = indptr + indptr_at[k];
@@ -243,18 +201,19 @@ void unpack_panel_blocks(const std::vector<const std::uint8_t*>& payloads,
     for (std::int64_t r = 0; r < n && offsets_ok; ++r) offsets_ok = ip[r + 1] >= ip[r];
     if (!offsets_ok) {
       error[k] = kPanelBadOffsets;
-      return;
+      continue;
     }
-    for (std::int64_t t = 0; t < z; ++t)
-      if (ix[t] < 0 || ix[t] >= n) {
-        error[k] = kPanelBadIndex;
-        return;
-      }
+    bool indices_ok = true;
+    for (std::int64_t t = 0; t < z && indices_ok; ++t) indices_ok = ix[t] >= 0 && ix[t] < n;
+    if (!indices_ok) {
+      error[k] = kPanelBadIndex;
+      continue;
+    }
     bool finite = true;
     for (std::int64_t t = 0; t < z; ++t) finite &= std::isfinite(values[t]);
     for (std::int64_t r = 0; r < n; ++r) finite &= std::isfinite(m[r]);
     if (!finite) error[k] = kPanelNonFinite;
-  });
+  }
 }
 
 }  // namespace kasm

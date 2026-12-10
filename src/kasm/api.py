@@ -327,7 +327,6 @@ def fit_random_effects(
     psd_burden_coef: bool = False,
     max_iter: int = 50,
     tol: float = 1e-6,
-    n_threads: int = 1,
 ) -> (
     RandomFit
     | dict[str, RandomFit]
@@ -338,10 +337,8 @@ def fit_random_effects(
     Selecting ``extra_enrich_col`` returns ``(fit, enrichment)`` from one
     augmented fit. Selecting ``extra_covar_kernel`` returns ``(fit, covar)``
     from one full covar-augmented fit. Otherwise return a RandomFit or the existing
-    model mapping. ``n_threads`` runs independent starts and jackknife deletes
-    in parallel; results do not depend on it.
+    model mapping.
     """
-    n_threads = fitting.check_n_threads(n_threads)
     if type(psd_burden_coef) is not bool:
         raise TypeError("psd_burden_coef must be Boolean")
     if type(fix_gene_coef) is not bool:
@@ -476,7 +473,6 @@ def fit_random_effects(
         fix_gene_coef=fix_gene_coef,
         max_iter=max_iter,
         tol=tol,
-        n_threads=n_threads,
     )
     extension_result = selected = None
     if extra_enrich_col is not None or extra_covar_kernel is not None:

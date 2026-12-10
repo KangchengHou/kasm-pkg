@@ -316,7 +316,7 @@ class Dataset:
             return LDM.identity(self.variants_per_gene[gene])
         return loader.load_gene_ldm(gene, self._gene_variant_ids(gene), _canonical=True)
 
-    def _panel_blocks(self, *, n_threads=1):
+    def _panel_blocks(self):
         """Every gene's aligned panel block, loaded once per Dataset."""
         if self._blocks is None:
             from kasm.ldm import PanelBlocks
@@ -336,11 +336,8 @@ class Dataset:
                         gene,
                         self.ldm_source,
                     )
-            self._blocks = loader.load_blocks(
-                self._genes,
-                self._variant_df["variant"],
-                gene_offset,
-                n_threads=n_threads,
+            self._blocks = loader._load_blocks(
+                self._genes, self._variant_df["variant"], gene_offset
             )
         return self._blocks
 

@@ -342,15 +342,14 @@ class LDMLoader:
         full_vector[out_positions] = vector[rows]
         return LDM(full, full_vector, n_covered=rows.size)
 
-    def load_blocks(
-        self, genes, variant_ids: pl.Series, gene_offset: np.ndarray, *, n_threads=1
+    def _load_blocks(
+        self, genes, variant_ids: pl.Series, gene_offset: np.ndarray
     ) -> PanelBlocks:
         """Align every gene's block at once; genes not in the panel get none.
 
         ``variant_ids`` are canonical IDs in gene-major order with gene ``g``
         at rows ``gene_offset[g]:gene_offset[g + 1]``. The result matches
-        :meth:`load_gene_ldm` gene by gene. ``n_threads`` splits genes
-        across threads.
+        :meth:`load_gene_ldm` gene by gene.
         """
         from kasm import _core
         from kasm.dataset import _id_buffer
@@ -379,7 +378,6 @@ class LDMLoader:
             np.asarray(gene_offset, dtype=np.int64),
             n_ids,
             located,
-            n_threads,
         )
         if repeated >= 0:
             raise ValueError(
@@ -434,7 +432,6 @@ class LDMLoader:
             data,
             mean,
             error,
-            n_threads,
         )
         failed = np.flatnonzero(error)
         if failed.size:

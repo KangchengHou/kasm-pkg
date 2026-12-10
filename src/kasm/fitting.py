@@ -43,15 +43,6 @@ ANNOTATION_BLOCK_KEYS = (
 )
 
 
-def check_n_threads(n_threads) -> int:
-    """Validate a thread count for the compiled core."""
-    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)):
-        raise TypeError("n_threads must be an integer")
-    if n_threads < 1:
-        raise ValueError("n_threads must be at least 1")
-    return int(n_threads)
-
-
 def _variance_scale(burden_cov: np.ndarray, weights: np.ndarray) -> np.ndarray:
     """Natural scale of ``w'Gw`` per gene: ``sum_i w_i^2 G_ii``.
 
@@ -121,7 +112,7 @@ def burden_full_statistics(
     return {"chisq": chisq, "dof": dof, "pvalue": stats.chi2.sf(chisq, dof)}
 
 
-def _objective_and_gradient(burden_beta, burden_cov, *, n_threads=1):
+def _objective_and_gradient(burden_beta, burden_cov):
     """Negated total chi-square and its exact gradient, for rows of weights.
 
     ``f(w) = sum_g (w'b_g)^2 / (w'G_g w)``, the total per-gene burden
@@ -137,7 +128,7 @@ def _objective_and_gradient(burden_beta, burden_cov, *, n_threads=1):
     The returned function maps weights of shape ``(m, n_burden)`` to values
     ``(m,)`` and gradients ``(m, n_burden)``. The compiled core evaluates all
     rows in one pass over the packed covariances; each row's result does not
-    depend on the other rows or on ``n_threads``.
+    depend on the other rows.
     """
     from kasm import _core
 
@@ -150,9 +141,7 @@ def _objective_and_gradient(burden_beta, burden_cov, *, n_threads=1):
         weights = np.ascontiguousarray(weights, dtype=np.float64)
         values = np.empty(len(weights))
         gradients = np.empty_like(weights)
-        _core.burden_chisq(
-            beta, packed, weights, values, gradients, VARIANCE_RTOL, n_threads
-        )
+        _core.burden_chisq(beta, packed, weights, values, gradients, VARIANCE_RTOL)
         return -values, -gradients
 
     return evaluate
@@ -249,7 +238,6 @@ def optimal_1d_weights(
     *,
     n_random_starts: int = 16,
     seed: int = 0,
-    n_threads: int = 1,
 ) -> np.ndarray:
     """Burden weights maximizing total per-gene chi-square.
 
@@ -274,11 +262,9 @@ def optimal_1d_weights(
     burden_beta : ndarray, shape (n_genes, n_burden)
     burden_cov : ndarray, shape (n_genes, n_burden, n_burden)
     n_random_starts, seed : int
-        Extra starting points and the seed that fixes them.
-    n_threads : int
-        Threads for each objective evaluation. The starts are searched
-        concurrently, sharing passes over the genes; the result depends on
-        neither.
+        Extra starting points and the seed that fixes them. The starts are
+        searched concurrently, sharing passes over the genes; the result does
+        not depend on this.
 
     Returns
     -------
@@ -314,7 +300,7 @@ def optimal_1d_weights(
     ]
 
     # Put the objective on an O(1) scale so absolute tolerances mean something.
-    evaluate = _objective_and_gradient(burden_beta, burden_cov, n_threads=n_threads)
+    evaluate = _objective_and_gradient(burden_beta, burden_cov)
     reference = abs(evaluate(np.ones((1, n_burden)))[0][0])
     scale = 1.0 / reference if reference > 0 else 1.0
 
@@ -765,7 +751,6 @@ def alternating_fit(
     fix_gene_coef: bool = False,
     max_iter: int = 50,
     tol: float = 1e-6,
-    n_threads: int = 1,
 ) -> list[dict]:
     """Fit one or more models in one pooled alternating MoM lifecycle.
 
@@ -823,7 +808,6 @@ def alternating_fit(
             fix_gene_coef=fix_gene_coef,
             max_iter=max_iter,
             tol=tol,
-            n_threads=n_threads,
         )
         if isinstance(jobs[0], Exception):
             raise jobs[0]
@@ -848,14 +832,12 @@ def alternating_fit_deletes(
     fix_gene_coef: bool = False,
     max_iter: int = 50,
     tol: float = 1e-6,
-    n_threads: int = 1,
 ) -> list[list[dict]]:
     """Refit after deleting each block in turn, every replicate from one start.
 
     ``block_moments`` holds each model's per-block moments with a leading block
-    axis; replicate ``b`` fits the totals minus block ``b``. Replicates are
-    independent, so the compiled core may run them on several threads without
-    changing any result. Errors are raised for the first failing block.
+    axis; replicate ``b`` fits the totals minus block ``b``. Errors are raised
+    for the first failing block.
     """
     if _uses_python_solver(inputs):
         replicates = []
@@ -893,7 +875,6 @@ def alternating_fit_deletes(
         fix_gene_coef=fix_gene_coef,
         max_iter=max_iter,
         tol=tol,
-        n_threads=n_threads,
     )
     for block, (results, value) in enumerate(zip(jobs, objectives, strict=True)):
         if isinstance(results, np.linalg.LinAlgError):
@@ -925,7 +906,6 @@ def _compiled_fits(
     fix_gene_coef,
     max_iter,
     tol,
-    n_threads,
 ):
     """Run independent alternating fits in the compiled core.
 
@@ -996,7 +976,6 @@ def _compiled_fits(
         bool(fix_gene_coef),
         int(max_iter),
         float(tol),
-        int(n_threads),
     )
     jobs, objectives = [], []
     for job in range(len(blocks)):

@@ -38,7 +38,7 @@ OutDoubles to_array(std::vector<double> values, std::vector<std::size_t> shape) 
 
 // models: list of dicts with totals, blocks and index metadata.
 nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles starts,
-                  bool fix_gene_coef, int max_iter, double tol, int n_threads) {
+                  bool fix_gene_coef, int max_iter, double tol) {
   std::vector<kasm::ModelInput> models;
   std::vector<nb::object> keep_alive;
   for (nb::handle item : models_in) {
@@ -87,8 +87,7 @@ nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles 
   std::vector<kasm::JobResult> results;
   {
     nb::gil_scoped_release release;
-    kasm::run_jobs(models, n_parameters, blocks, starts.data(), stride, options, n_threads,
-                   results);
+    kasm::run_jobs(models, n_parameters, blocks, starts.data(), stride, options, results);
   }
   std::size_t n_theta = 0, n_eta = 0;
   for (const auto& m : models) {
@@ -152,7 +151,7 @@ std::vector<int> int32_vector(const nb::dict& d, const char* key) {
   return std::vector<int>(values.data(), values.data() + values.size());
 }
 
-void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only, int n_threads) {
+void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only) {
   kasm::SweepData data;
   Doubles design = nb::cast<Doubles>(data_in["design"]);
   Doubles diag = nb::cast<Doubles>(data_in["diag"]);
@@ -269,7 +268,7 @@ void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only, int n_th
     targets.push_back(std::move(t));
   }
   nb::gil_scoped_release release;
-  kasm::gene_sweep(data, targets, trace_only, n_threads);
+  kasm::gene_sweep(data, targets, trace_only);
 }
 
 using OutInt32s = nb::ndarray<std::int32_t, nb::c_contig, nb::device::cpu>;
@@ -302,7 +301,7 @@ std::int64_t find_repeated_id(nb::bytes data, Ints offset) {
 }
 
 int match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
-                    Ints gene_offset, OutInts n_ids, OutInt32s located, int n_threads) {
+                    Ints gene_offset, OutInts n_ids, OutInt32s located) {
   const std::int64_t n = string_count(requested, offset);
   const std::size_t genes = begin.size();
   if (end.size() != genes || gene_offset.size() != genes + 1 || n_ids.size() != genes ||
@@ -317,12 +316,12 @@ int match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, 
   nb::gil_scoped_release release;
   return kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), requested.c_str(),
                                offset.data(), gene_offset.data(), static_cast<int>(genes),
-                               n_ids.data(), located.data(), n_threads);
+                               n_ids.data(), located.data());
 }
 
 void unpack_panel_blocks(nb::list payloads_in, Ints rows, Ints nnz, Ints row_at, Ints indptr_at,
                          Ints nnz_at, OutInt32s indptr, OutInt32s indices, Writable data,
-                         Writable mean, OutInt32s error, int n_threads) {
+                         Writable mean, OutInt32s error) {
   const std::size_t n = payloads_in.size();
   if (rows.size() != n || nnz.size() != n || row_at.size() != n || indptr_at.size() != n ||
       nnz_at.size() != n || error.size() != n || data.size() != indices.size())
@@ -346,11 +345,11 @@ void unpack_panel_blocks(nb::list payloads_in, Ints rows, Ints nnz, Ints row_at,
   nb::gil_scoped_release release;
   kasm::unpack_panel_blocks(payloads, rows.data(), nnz.data(), row_at.data(), indptr_at.data(),
                             nnz_at.data(), indptr.data(), indices.data(), data.data(),
-                            mean.data(), error.data(), n_threads);
+                            mean.data(), error.data());
 }
 
 void burden_chisq(Doubles beta, Doubles packed, Doubles weights, Writable values,
-                  Writable gradients, double rtol, int n_threads) {
+                  Writable gradients, double rtol) {
   if (beta.ndim() != 2 || packed.ndim() != 2 || weights.ndim() != 2)
     throw std::invalid_argument("burden chi-square inputs must be matrices");
   const std::size_t B = beta.shape(1), n_weights = weights.shape(0);
@@ -361,7 +360,7 @@ void burden_chisq(Doubles beta, Doubles packed, Doubles weights, Writable values
   nb::gil_scoped_release release;
   kasm::burden_chisq(beta.data(), packed.data(), static_cast<int>(beta.shape(0)),
                      static_cast<int>(B), weights.data(), static_cast<int>(n_weights), rtol,
-                     n_threads, values.data(), gradients.data());
+                     values.data(), gradients.data());
 }
 
 }  // namespace
@@ -370,7 +369,6 @@ NB_MODULE(_core, m) {
   m.doc() = "Compiled numerical core for KASM.";
   m.def("fit_jobs", &fit_jobs, nb::arg("models"), nb::arg("n_parameters"), nb::arg("blocks"),
         nb::arg("starts"), nb::arg("fix_gene_coef"), nb::arg("max_iter"), nb::arg("tol"),
-        nb::arg("n_threads") = 1,
         "Run alternating random-effect fits for independent starts or delete blocks.");
   m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
         nb::arg("bad"), "Flag IDs that are not canonical; returns how many.");
@@ -378,17 +376,16 @@ NB_MODULE(_core, m) {
         "The first row whose ID equals an earlier row's, or -1.");
   m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),
         nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids"),
-        nb::arg("located"), nb::arg("n_threads") = 1,
+        nb::arg("located"),
         "Match requested IDs to panel rows within each gene.");
   m.def("unpack_panel_blocks", &unpack_panel_blocks, nb::arg("payloads"), nb::arg("rows"),
         nb::arg("nnz"), nb::arg("row_at"), nb::arg("indptr_at"), nb::arg("nnz_at"),
         nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("mean"),
-        nb::arg("error"), nb::arg("n_threads") = 1,
+        nb::arg("error"),
         "Copy and validate stored panel blocks into concatenated CSR buffers.");
   m.def("burden_chisq", &burden_chisq, nb::arg("beta"), nb::arg("packed"), nb::arg("weights"),
-        nb::arg("values"), nb::arg("gradients"), nb::arg("rtol"), nb::arg("n_threads") = 1,
+        nb::arg("values"), nb::arg("gradients"), nb::arg("rtol"),
         "Total per-gene burden chi-square of each weight row; writes the gradients.");
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
-        nb::arg("n_threads") = 1,
         "Write per-gene sufficient statistics for every target in one LD pass.");
 }
