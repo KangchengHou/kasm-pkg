@@ -41,6 +41,9 @@ struct PairTable {
   }
   int operator()(int a, int b) const { return id[static_cast<std::size_t>(a) * n + b]; }
   int size() const { return static_cast<int>(left.size()); }
+  // Row a's pairs are (a, b) for b in [a, stop(a)), with id b + shift(a).
+  int stop(int a) const { return a + row_len[a]; }
+  int shift(int a) const { return row_pid[a] - a; }
 };
 
 // Per target: the design columns its low-rank kernels read.
@@ -137,15 +140,17 @@ class GeneSweep {
         const double r = w.val[t];
         const int k = w.key_of[static_cast<std::size_t>(ei) * E + ej];
         // Only a <= b: the symmetric entry (j, i) supplies the transpose.
+        // Columns ascend, so j's first column >= ca only moves forward.
+        int y0 = w.nz_ptr[j];
+        const int y1 = w.nz_ptr[j + 1];
         for (int x = w.nz_ptr[i]; x < w.nz_ptr[i + 1]; ++x) {
           const int ca = w.nz[x];
           const double left = U(i, ca) * r;
-          for (int y = w.nz_ptr[j]; y < w.nz_ptr[j + 1]; ++y) {
+          while (y0 < y1 && w.nz[y0] < ca) ++y0;
+          const int stop = pairs_.stop(ca), shift = pairs_.shift(ca);
+          for (int y = y0; y < y1 && w.nz[y] < stop; ++y) {
             const int cb = w.nz[y];
-            if (cb < ca) continue;
-            const int pid = pairs_(ca, cb);
-            if (pid < 0) continue;
-            w.X[static_cast<std::size_t>(pid) * nk + k] += left * U(j, cb);
+            w.X[static_cast<std::size_t>(cb + shift) * nk + k] += left * U(j, cb);
           }
         }
       }
@@ -329,10 +334,9 @@ class GeneSweep {
         for (int x = 0; x < nt; ++x) {
           const int a = w.touched[x];
           const double sa = w.s[a];
-          const int* id_row = pairs_.id.data() + static_cast<std::size_t>(a) * nc;
-          for (int y = x; y < nt; ++y) {
-            const int pid = id_row[w.touched[y]];
-            if (pid < 0) continue;
+          const int stop = pairs_.stop(a), shift = pairs_.shift(a);
+          for (int y = x; y < nt && w.touched[y] < stop; ++y) {
+            const int pid = w.touched[y] + shift;
             const double product = sa * w.s[w.touched[y]];
             for (const int dd : w.active)
               w.M[static_cast<std::size_t>(dd) * np + pid] += wi[dd] * product;
@@ -522,11 +526,9 @@ class GeneSweep {
       for (int x = w.nz_ptr[i]; x < w.nz_ptr[i + 1]; ++x) {
         const int a = w.nz[x];
         const double left = d2 * u[a];
-        const int* id_row = pairs_.id.data() + static_cast<std::size_t>(a) * nc;
-        for (int y = x; y < w.nz_ptr[i + 1]; ++y) {
-          const int pid = id_row[w.nz[y]];
-          if (pid >= 0) w.G2[pid] += left * u[w.nz[y]];
-        }
+        const int stop = pairs_.stop(a), shift = pairs_.shift(a);
+        for (int y = x; y < w.nz_ptr[i + 1] && w.nz[y] < stop; ++y)
+          w.G2[w.nz[y] + shift] += left * u[w.nz[y]];
       }
       const double* wi = w.W.data() + static_cast<std::size_t>(i) * nd;
       for (int dd = 0; dd < nd; ++dd) w.DW[dd] += d2 * wi[dd];
@@ -554,12 +556,10 @@ class GeneSweep {
         if (index.column[w.nz[t]]) w.read.push_back(w.nz[t]);
       const int nr = static_cast<int>(w.read.size());
       for (int x = 0; x < nr; ++x) {
-        const double left = weighted * u[w.read[x]];
-        const int* id_row = pairs_.id.data() + static_cast<std::size_t>(w.read[x]) * nc;
-        for (int y = x; y < nr; ++y) {
-          const int pid = id_row[w.read[y]];
-          if (pid >= 0) w.GA[pid] += left * u[w.read[y]];
-        }
+        const int a = w.read[x];
+        const double left = weighted * u[a];
+        const int stop = pairs_.stop(a), shift = pairs_.shift(a);
+        for (int y = x; y < nr && w.read[y] < stop; ++y) w.GA[w.read[y] + shift] += left * u[w.read[y]];
       }
       const double* wi = w.W.data() + static_cast<std::size_t>(i) * nd;
       for (int dd = 0; dd < nd; ++dd) w.DAW[dd] += weighted * wi[dd];
