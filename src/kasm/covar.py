@@ -243,61 +243,78 @@ def _compute_covar_ext(
 
 
 def _group_projection(model, group_col, group_col2):
-    """Compute selected additive moments directly, without pair matrices."""
+    """Compute selected additive moments directly, without pair matrices.
+
+    Every gene's moments come from per-gene sums over its indicated variants,
+    formed for all genes at once.
+    """
     is_self = group_col == group_col2
     layout = model.layout
-    diagonal_position = {
-        index: position for position, index in enumerate(layout.diagonal_indices)
-    }
-    burden_indices = [
+    frame = model.dataset.variant_df()
+    masks = {}
+    for column in dict.fromkeys((group_col, group_col2)):
+        if column not in frame.columns:
+            raise ValueError(f"unknown covariance indicator column: {column!r}")
+        values = frame[column].to_numpy()
+        if frame[column].null_count() or not np.isin(values, [0, 1]).all():
+            raise ValueError(
+                f"covariance indicator {column!r} must contain only non-null 0/1 values"
+            )
+        masks[column] = values.astype(bool)
+    ma, mb = masks[group_col], masks[group_col2]
+    if not is_self and (ma & mb).any():
+        raise ValueError("cross-covariance indicator columns must not overlap")
+
+    sizes = np.fromiter(
+        model.dataset.variants_per_gene.values(), dtype=np.intp, count=len(model.genes)
+    )
+    starts = np.cumsum(sizes) - sizes
+
+    def per_gene(values):
+        return np.add.reduceat(values, starts, axis=0)
+
+    na = per_gene(ma.astype(np.int64))
+    nb = per_gene(mb.astype(np.int64))
+    pairs = na * (na - 1) // 2 if is_self else na * nb
+    has_pairs = pairs > 0
+    table = np.zeros((len(starts), layout.n_kernels, 2 if is_self else 1))
+    burden = model.burden_wgts()
+    sum_a = per_gene(burden * ma[:, None])
+    sum_b = sum_a if is_self else per_gene(burden * mb[:, None])
+    if is_self:
+        cov_denominator = (na * (na - 1)).astype(float)
+    else:
+        cov_denominator = (2 * na * nb).astype(float)
+    for kernel, left, right in (
         *((index, p, p) for p, index in enumerate(layout.burden_indices)),
         *(
             (index, left, right)
             for (left, right), index in zip(layout.cross_pairs, layout.cross_indices)
         ),
-    ]
-    rows, pairs = [], []
-    for gene in model.genes:
-        frame = model.dataset.variant_df(gene)
-        masks = {}
-        for column in dict.fromkeys((group_col, group_col2)):
-            if column not in frame.columns:
-                raise ValueError(f"unknown covariance indicator column: {column!r}")
-            values = frame[column].to_numpy()
-            if frame[column].null_count() or not np.isin(values, [0, 1]).all():
-                raise ValueError(
-                    f"covariance indicator {column!r} must contain only non-null 0/1 values"
-                )
-            masks[column] = values.astype(bool)
-        ma, mb = masks[group_col], masks[group_col2]
-        if not is_self and (ma & mb).any():
-            raise ValueError("cross-covariance indicator columns must not overlap")
-        na, nb = int(ma.sum()), int(mb.sum())
-        count = na * (na - 1) // 2 if is_self else na * nb
-        table = np.zeros((layout.n_kernels, 2 if is_self else 1))
-        pairs.append(count)
-        if count:
-            burden = model.burden_wgts(gene)
-            diagonal = model.diag_kernel_weights(gene) if is_self else None
-            for kernel, left, right in burden_indices:
-                u, v = burden[:, left], burden[:, right]
-                factor = 2.0 if kernel in layout.cross_indices else 1.0
-                if is_self:
-                    covariance = (u[ma].sum() * v[ma].sum() - (u[ma] * v[ma]).sum()) / (
-                        na * (na - 1)
-                    )
-                else:
-                    covariance = (
-                        u[ma].sum() * v[mb].sum() + v[ma].sum() * u[mb].sum()
-                    ) / (2 * na * nb)
-                table[kernel, 0] = factor * covariance
-                if is_self:
-                    table[kernel, 1] = factor * (u[ma] * v[ma]).mean()
-            if is_self:
-                for index in layout.independent_indices:
-                    table[index, 1] = diagonal[ma, diagonal_position[index]].mean()
-        rows.append(table)
-    return np.stack(rows), np.asarray(pairs, dtype=np.int64)
+    ):
+        factor = 2.0 if kernel in layout.cross_indices else 1.0
+        if is_self:
+            product = per_gene(burden[:, left] * burden[:, right] * ma)
+            covariance = sum_a[:, left] * sum_a[:, right] - product
+            np.divide(product, na, out=table[:, kernel, 1], where=has_pairs)
+            table[:, kernel, 1] *= factor
+        else:
+            covariance = (
+                sum_a[:, left] * sum_b[:, right] + sum_a[:, right] * sum_b[:, left]
+            )
+        np.divide(covariance, cov_denominator, out=table[:, kernel, 0], where=has_pairs)
+        table[:, kernel, 0] *= factor
+    if is_self:
+        diagonal = model.diag_kernel_weights()
+        diagonal_position = {
+            index: position for position, index in enumerate(layout.diagonal_indices)
+        }
+        for index in layout.independent_indices:
+            column = diagonal[:, diagonal_position[index]]
+            np.divide(
+                per_gene(column * ma), na, out=table[:, index, 1], where=has_pairs
+            )
+    return table, pairs.astype(np.int64)
 
 
 def compute_random_covar(
