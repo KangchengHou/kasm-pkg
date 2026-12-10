@@ -8,9 +8,11 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "burden.hpp"
 #include "fit.hpp"
+#include "linalg.hpp"
 #include "panel.hpp"
 #include "sweep.hpp"
 
@@ -374,9 +376,28 @@ void burden_chisq(Doubles beta, Doubles packed, Doubles weights, Writable values
                      values.data(), gradients.data());
 }
 
+// Bind the fitting core to the LAPACK routines SciPy exports.
+void bind_lapack() {
+  nb::object table = nb::module_::import_("scipy.linalg.cython_lapack").attr("__pyx_capi__");
+  auto bind = [&table](auto& slot, const char* name) {
+    nb::object capsule = table[name];
+    void* routine = PyCapsule_GetPointer(capsule.ptr(), PyCapsule_GetName(capsule.ptr()));
+    if (routine == nullptr) throw nb::python_error();
+    slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(routine);
+  };
+  kasm::Lapack& lapack = kasm::lapack;
+  bind(lapack.dpotf2, "dpotf2");
+  bind(lapack.dpotrs, "dpotrs");
+  bind(lapack.dpocon, "dpocon");
+  bind(lapack.dgesv, "dgesv");
+  bind(lapack.dgesdd, "dgesdd");
+  bind(lapack.dgelsd, "dgelsd");
+}
+
 }  // namespace
 
 NB_MODULE(_core, m) {
+  bind_lapack();
   m.doc() = "Compiled numerical core for KASM.";
   m.def("fit_jobs", &fit_jobs, nb::arg("models"), nb::arg("n_parameters"), nb::arg("blocks"),
         nb::arg("starts"), nb::arg("fix_gene_coef"), nb::arg("max_iter"), nb::arg("tol"),

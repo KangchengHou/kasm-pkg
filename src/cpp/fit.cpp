@@ -99,8 +99,8 @@ void scaled_totals(const ModelInput& m, const Moments& t, const double* eta,
 }
 
 struct Workspace {
-  std::vector<double> pair, trace, quad, left, right, system, sub_right, chol, estimate,
-      scale_work, gene_work, scale, normalized, solution;
+  std::vector<double> pair, trace, quad, left, right, system, sub_right, chol, scale_work,
+      gene_work, scale, normalized, solution;
   std::vector<int> live;
 };
 
@@ -136,26 +136,18 @@ bool gram_solve(const std::vector<double>& system, const std::vector<double>& ri
   // below both the warning level (1e10) and numerical rank deficiency
   // (about 1 / (n eps)) proves full rank without an SVD.
   const double norm1 = normalize(w.chol);
-  bool factored = cholesky_upper(w.chol.data(), n);
+  bool factored = cholesky(w.chol.data(), n);
   bool exact = !factored;
-  if (factored) {
-    const double condition = norm1 * cholesky_inverse_norm1_estimate(w.chol.data(), n, w.estimate);
-    exact = !(condition < 1e7);
-  }
+  if (factored) exact = !(cholesky_rcond(w.chol.data(), n, norm1) > 1e-7);
   std::vector<double>& normalized = w.normalized;
   if (exact) normalize(normalized);
   if (exact) {
-    // numpy.linalg.matrix_rank and cond use singular values; for a symmetric
-    // matrix these are the absolute eigenvalues.
-    std::vector<double> values = symmetric_eigenvalues(normalized.data(), n);
-    double largest = 0.0, smallest = std::numeric_limits<double>::infinity();
-    for (double v : values) {
-      largest = std::max(largest, std::abs(v));
-      smallest = std::min(smallest, std::abs(v));
-    }
+    // numpy.linalg.matrix_rank and cond, from the singular values.
+    const std::vector<double> values = singular_values(normalized.data(), n, n);
+    const double largest = values.front(), smallest = values.back();
     const double tol = largest * n * kEps;
     rank = 0;
-    for (double v : values) rank += std::abs(v) > tol;
+    for (double v : values) rank += v > tol;
     if (rank < n) {
       std::fill(solution.begin(), solution.end(), 0.0);
       return false;
@@ -286,7 +278,7 @@ std::vector<double> active_set_qp(const std::vector<double>& Q, const std::vecto
       for (int e = 0; e < me; ++e)
         for (int bb = 0; bb < k; ++bb) stacked[at(k + e, bb, k)] = E[at(e, free[bb], n)];
       std::vector<double> s, v;
-      svd_jacobi(stacked.data(), rows, k, s, v);
+      svd(stacked.data(), rows, k, s, v);
       const double tol = (s.empty() ? 0.0 : s[0]) * kEps * std::max(rows, k);
       std::vector<double> descent(k, 0.0);
       for (int col = 0; col < k; ++col) {
