@@ -139,3 +139,8 @@ The Python package is in `src/kasm/`. Its numerical core, the private module
 `kasm._core`, is C++17 in `src/cpp/`, built with
 [nanobind](https://github.com/wjakob/nanobind) and scikit-build-core, so a
 source install needs a C++17 compiler; the build fetches CMake if needed.
+
+On Linux kernels without the fix for CVE-2026-97945 (such as RHEL 9 with
+transparent huge pages set to `always`), polars data can silently turn to zeros
+under memory pressure; set `export _RJEM_MALLOC_CONF=muzzy_decay_ms:0` before
+starting Python ([pola-rs/polars#29061](https://github.com/pola-rs/polars/issues/29061)).
