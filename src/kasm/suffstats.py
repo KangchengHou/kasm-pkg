@@ -19,7 +19,7 @@ Symmetric statistics are packed upper triangles, and every array is gene-major
 so one gene's block is contiguous.
 
 ``compute_suffstats`` gathers NumPy arrays from ``Model`` and hands every gene
-to the compiled sweep in ``cpp/sweep.cpp``; the arithmetic never sees
+to the compiled sweep in ``src/cpp/sweep.cpp``; the arithmetic never sees
 ``Model``.
 """
 

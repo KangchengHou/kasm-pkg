@@ -213,7 +213,7 @@ class GeneSweep {
         w.quad_d[dd] += wi[dd] * (b * b);
       }
     }
-    if (!trace_only_) diagonal_moments(n, off, E, w, part, U);
+    if (!trace_only_) diagonal_moments(n, E, w, part, U);
     if (d_.total_het) {
       double sum = 0.0;
       for (int i = 0; i < n; ++i) sum += d_.scale[off + i] * d_.scale[off + i];
@@ -269,7 +269,7 @@ class GeneSweep {
   }
 
   template <class Part, class Design>
-  void diagonal_moments(int n, int64_t off, int E, Scratch& w, Part part, Design U) const {
+  void diagonal_moments(int n, int E, Scratch& w, Part part, Design U) const {
     // With P = R U per partition, M[d][ab] = sum_i W_id P_ia P_ib. Variant i's
     // row in partition f is s_f - m_i a_f, where s_f = sum of r_ij U_j over its
     // stored neighbours j in f (zero for partitions without one). Expanding,
