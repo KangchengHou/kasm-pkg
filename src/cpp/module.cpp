@@ -311,8 +311,8 @@ std::int64_t find_repeated_id(nb::bytes data, Ints offset) {
   return kasm::find_repeated_id(data.c_str(), offset.data(), n);
 }
 
-int match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
-                    Ints gene_offset, OutInts n_ids, OutInt32s located) {
+void match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
+                     Ints gene_offset, OutInts n_ids, OutInt32s located) {
   const std::int64_t n = string_count(requested, offset);
   const std::size_t genes = begin.size();
   if (end.size() != genes || gene_offset.size() != genes + 1 || n_ids.size() != genes ||
@@ -325,9 +325,9 @@ int match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, 
         gene_offset.data()[g + 1] < gene_offset.data()[g])
       throw std::invalid_argument("invalid panel ID ranges");
   nb::gil_scoped_release release;
-  return kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), requested.c_str(),
-                               offset.data(), gene_offset.data(), static_cast<int>(genes),
-                               n_ids.data(), located.data());
+  kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), requested.c_str(),
+                        offset.data(), gene_offset.data(), static_cast<int>(genes), n_ids.data(),
+                        located.data());
 }
 
 void unpack_panel_blocks(nb::list payloads_in, Ints rows, Ints nnz, Ints row_at, Ints indptr_at,

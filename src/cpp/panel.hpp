@@ -22,12 +22,11 @@ std::int64_t find_repeated_id(const char* data, const std::int64_t* offset, std:
 // Gene g's panel IDs are the lines of panel[begin[g], end[g]) after trailing
 // newlines are dropped. Writes each gene's panel ID count and, for each
 // requested ID (gene g owns rows [gene_offset[g], gene_offset[g + 1])), the
-// last panel row of its gene with the same ID, or -1. Stops at and returns
-// the first gene that requests one ID twice; returns -1 otherwise.
-int match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,
-                    const char* requested, const std::int64_t* offset,
-                    const std::int64_t* gene_offset, int n_genes, std::int64_t* n_ids,
-                    std::int32_t* located);
+// last panel row of its gene with the same ID, or -1.
+void match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,
+                     const char* requested, const std::int64_t* offset,
+                     const std::int64_t* gene_offset, int n_genes, std::int64_t* n_ids,
+                     std::int32_t* located);
 
 enum PanelError : std::int32_t {
   kPanelOk = 0,

@@ -107,18 +107,16 @@ std::int64_t find_repeated_id(const char* data, const std::int64_t* offset, std:
   return repeated;
 }
 
-int match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,
-                    const char* requested, const std::int64_t* offset,
-                    const std::int64_t* gene_offset, int n_genes, std::int64_t* n_ids,
-                    std::int32_t* located) {
+void match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,
+                     const char* requested, const std::int64_t* offset,
+                     const std::int64_t* gene_offset, int n_genes, std::int64_t* n_ids,
+                     std::int32_t* located) {
   // Reused across genes: the gene's panel lines and an open-addressing table
   // of line rows; slots hold row + 1, 0 when empty.
   struct Scratch {
     std::vector<std::string_view> lines;
     std::vector<std::uint64_t> hashes;
     std::vector<std::int32_t> slots;
-    std::vector<std::int64_t> seen;
-    std::vector<std::uint64_t> wanted;
   } w;
   for (int g = 0; g < n_genes; ++g) {
     std::int64_t b = begin[g], e = end[g];
@@ -146,10 +144,9 @@ int match_panel_ids(const char* panel, const std::int64_t* begin, const std::int
         at = (at + 1) & mask;
       w.slots[at] = static_cast<std::int32_t>(r + 1);
     }
-    w.wanted.resize(r1 - r0);
     for (std::int64_t i = r0; i < r1; ++i) {
       const std::string_view id = item(requested, offset, i);
-      const std::uint64_t h = w.wanted[i - r0] = hash_bytes(id);
+      const std::uint64_t h = hash_bytes(id);
       std::size_t at = h & mask;
       located[i] = -1;
       for (; w.slots[at] != 0; at = (at + 1) & mask) {
@@ -160,19 +157,7 @@ int match_panel_ids(const char* panel, const std::int64_t* begin, const std::int
         }
       }
     }
-    // A requested ID seen twice: the same table, over requested rows.
-    w.seen.assign(capacity, -1);
-    for (std::int64_t i = r0; i < r1; ++i) {
-      const std::string_view id = item(requested, offset, i);
-      const std::uint64_t h = w.wanted[i - r0];
-      std::size_t at = h & mask;
-      for (; w.seen[at] >= 0; at = (at + 1) & mask)
-        if (w.wanted[w.seen[at] - r0] == h && item(requested, offset, w.seen[at]) == id)
-          return g;
-      w.seen[at] = i;
-    }
   }
-  return -1;
 }
 
 void unpack_panel_blocks(const std::vector<const std::uint8_t*>& payloads,

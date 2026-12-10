@@ -495,9 +495,9 @@ class LDMLoader:
     ) -> PanelBlocks:
         """Align every gene's block at once; genes not in the panel get none.
 
-        ``variant_ids`` are canonical IDs in gene-major order with gene ``g``
-        at rows ``gene_offset[g]:gene_offset[g + 1]``. The result matches
-        :meth:`load_gene_ldm` gene by gene.
+        ``variant_ids`` are a Dataset's distinct canonical IDs in gene-major
+        order, with gene ``g`` at rows ``gene_offset[g]:gene_offset[g + 1]``.
+        The result matches :meth:`load_gene_ldm` gene by gene.
         """
         from kasm import _core
         from kasm.dataset import _id_buffer
@@ -514,7 +514,7 @@ class LDMLoader:
         requested, offset = _id_buffer(variant_ids)
         n_ids = np.empty(len(genes), dtype=np.int64)
         located = np.empty(len(variant_ids), dtype=np.int32)
-        repeated = _core.match_panel_ids(
+        _core.match_panel_ids(
             self._variant_bytes,
             begin,
             end,
@@ -524,12 +524,6 @@ class LDMLoader:
             n_ids,
             located,
         )
-        if repeated >= 0:
-            raise ValueError(
-                f"duplicate variant IDs requested for {genes[repeated]!r}; "
-                "LD would be structurally singular"
-            )
-
         stored = _stored_blocks(*self._key)
         if stored.failure:
             for g in present:

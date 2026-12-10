@@ -45,8 +45,7 @@ class Model:
         self.layout = kernel_options.layout
 
         _validate_columns(dataset, kernel_options)
-        self._maf_masks = _maf_masks(dataset, kernel_options)
-        self.n_unbinned = _count_unbinned(dataset, kernel_options, self._maf_masks)
+        self._maf_masks, self.n_unbinned = _maf_masks(dataset, kernel_options)
         self.suffstats: SuffStats | None = None
         self.jk_suffstats: JKSuffStats | None = None
         self.burden_1d_wgts: dict[str, float] | None = None
@@ -422,42 +421,37 @@ def _validate_columns(dataset: Dataset, options: KernelOptions) -> None:
             )
 
 
-def _maf_masks(dataset: Dataset, options: KernelOptions) -> dict[str, np.ndarray]:
-    """Float 0/1 membership mask per MAF bin, over all variants.
+def _maf_masks(
+    dataset: Dataset, options: KernelOptions
+) -> tuple[dict[str, np.ndarray], int]:
+    """Float 0/1 membership mask per MAF bin, over all variants, and the count
+    of variants in no bin, which contribute to no stratified kernel.
 
-    Read-only, and built once per Dataset for each MAF column and binning.
+    The masks are read-only, and both are built once per Dataset for each MAF
+    column and binning.
     """
     if not options.maf_bins:
-        return {}
+        return {}, 0
     key = (
         "maf_masks",
         options.maf_col,
         tuple((name, *bounds) for name, bounds in options.maf_bins.items()),
     )
-    masks = dataset._derived.get(key)
-    if masks is None:
+    if key not in dataset._derived:
         maf = dataset.variant_values(options.maf_col)
         masks = {
             name: ((low <= maf) & (maf < high)).astype(np.float64)
             for name, (low, high) in options.maf_bins.items()
         }
+        covered = np.zeros(dataset.n_variants, dtype=bool)
         for mask in masks.values():
             mask.flags.writeable = False
-        dataset._derived[key] = masks
-    return dict(masks)
-
-
-def _count_unbinned(dataset, options, masks) -> int:
-    """Variants in no MAF bin. They contribute to no stratified kernel."""
-    if not masks:
-        return 0
-    covered = np.zeros(dataset.n_variants, dtype=bool)
-    for mask in masks.values():
-        covered |= mask > 0
-    unbinned = int((~covered).sum())
+            covered |= mask > 0
+        dataset._derived[key] = masks, int((~covered).sum())
+    masks, unbinned = dataset._derived[key]
     if unbinned == dataset.n_variants:
         raise ValueError(
             f"no variant falls in any MAF bin; check {options.maf_col!r} against "
             f"maf_bins {options.maf_bins}"
         )
-    return unbinned
+    return dict(masks), unbinned

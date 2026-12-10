@@ -393,6 +393,7 @@ def _validate_extensions(parent, *, aggregated):
     n_rows = parent.n_jk_blocks if aggregated else parent.n_genes
     n_base = parent.layout.n_kernels if aggregated else parent.n_kernels
     channels = (len(parent.gene_annot_names) + 1,) if aggregated else ()
+    parent_labels = parent.kernel_labels
     for namespace, payload_type in (
         ("burden", ExtraEnrichCols),
         ("covar", CovarPayload),
@@ -406,9 +407,10 @@ def _validate_extensions(parent, *, aggregated):
                 )
             if not isinstance(ext.layout, KernelLayout):
                 raise TypeError("extension requires an actual KernelLayout")
+            labels = ext.kernel_labels
             if (
                 len(ext.layout.kernel_groups) != ext.layout.n_kernels
-                or len(set(ext.kernel_labels)) != ext.layout.n_kernels
+                or len(set(labels)) != ext.layout.n_kernels
             ):
                 raise ValueError("invalid extension layout kernel identities/groups")
             old = np.asarray(ext.base_to_extended)
@@ -420,7 +422,7 @@ def _validate_extensions(parent, *, aggregated):
                 or np.any(old >= ext.layout.n_kernels)
             ):
                 raise ValueError("invalid extension base-kernel mapping")
-            if tuple(ext.kernel_labels[i] for i in old) != parent.kernel_labels:
+            if tuple(labels[i] for i in old) != parent_labels:
                 raise ValueError("extension layout does not match parent kernels")
             if aggregated and (
                 ext.layout.kernel_group_names != parent.layout.kernel_group_names
