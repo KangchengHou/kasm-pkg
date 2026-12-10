@@ -7,7 +7,7 @@
 
 namespace kasm {
 
-KASM_HOT bool cholesky_upper(double* a, int n) {
+bool cholesky_upper(double* a, int n) {
   // Right-looking with 4-row panels; the trailing update fuses the panel's
   // four rank-one terms into one contiguous pass.
   constexpr int kPanel = 4;
@@ -52,7 +52,7 @@ KASM_HOT bool cholesky_upper(double* a, int n) {
   return true;
 }
 
-KASM_HOT void cholesky_solve(const double* u, int n, double* b) {
+void cholesky_solve(const double* u, int n, double* b) {
   // U' y = b (forward), column-oriented so the inner loop is contiguous.
   for (int k = 0; k < n; ++k) {
     const double* uk = u + static_cast<std::size_t>(k) * n;
@@ -236,7 +236,7 @@ void svd_jacobi(const double* a, int m, int n, std::vector<double>& s, std::vect
   v.swap(sorted_v);
 }
 
-KASM_HOT std::vector<double> symmetric_eigenvalues(const double* a, int n) {
+std::vector<double> symmetric_eigenvalues(const double* a, int n) {
   // Householder reduction to tridiagonal form, then implicit QL. Both are
   // backward stable, so eigenvalues carry absolute error O(eps ||A||) as in
   // LAPACK's dsyevd/dgesdd used by numpy.

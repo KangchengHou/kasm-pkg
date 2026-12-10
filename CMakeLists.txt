@@ -16,7 +16,7 @@ execute_process(
 find_package(nanobind CONFIG REQUIRED)
 
 nanobind_add_module(_core STABLE_ABI NB_STATIC
-  cpp/module.cpp cpp/burden.cpp cpp/fit.cpp cpp/linalg.cpp cpp/sweep.cpp)
+  cpp/module.cpp cpp/burden.cpp cpp/fit.cpp cpp/linalg.cpp cpp/panel.cpp cpp/sweep.cpp)
 target_link_libraries(_core PRIVATE Threads::Threads)
 if(NOT MSVC)
   target_compile_options(_core PRIVATE -O3 -fopenmp-simd)

@@ -11,6 +11,7 @@
 
 #include "burden.hpp"
 #include "fit.hpp"
+#include "panel.hpp"
 #include "sweep.hpp"
 
 namespace nb = nanobind;
@@ -271,20 +272,81 @@ void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only, int n_th
   kasm::gene_sweep(data, targets, trace_only, n_threads);
 }
 
-using Keys = nb::ndarray<const std::uint64_t, nb::c_contig, nb::device::cpu>;
-using Located = nb::ndarray<std::int32_t, nb::c_contig, nb::device::cpu>;
+using OutInt32s = nb::ndarray<std::int32_t, nb::c_contig, nb::device::cpu>;
+using OutInts = nb::ndarray<std::int64_t, nb::c_contig, nb::device::cpu>;
+using OutBytes = nb::ndarray<std::uint8_t, nb::c_contig, nb::device::cpu>;
 
-int match_gene_keys(Keys panel, Ints panel_offset, Keys requested, Ints requested_offset,
-                    Located located) {
-  const int n_genes = static_cast<int>(panel_offset.size()) - 1;
-  if (static_cast<int>(requested_offset.size()) - 1 != n_genes ||
-      located.size() != requested.size() ||
-      panel_offset.data()[n_genes] != static_cast<std::int64_t>(panel.size()) ||
-      requested_offset.data()[n_genes] != static_cast<std::int64_t>(requested.size()))
-    throw std::invalid_argument("gene key offsets do not match the keys");
+// A string list: n + 1 nondecreasing offsets into a buffer.
+std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
+  const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
+  if (n < 0 || offset.data()[0] != 0 || offset.data()[n] != static_cast<std::int64_t>(data.size()))
+    throw std::invalid_argument("string offsets do not match the buffer");
+  for (std::int64_t i = 0; i < n; ++i)
+    if (offset.data()[i + 1] < offset.data()[i])
+      throw std::invalid_argument("string offsets must not decrease");
+  return n;
+}
+
+std::int64_t check_variant_ids(nb::bytes data, Ints offset, OutBytes bad) {
+  const std::int64_t n = string_count(data, offset);
+  if (static_cast<std::int64_t>(bad.size()) != n)
+    throw std::invalid_argument("one flag per ID is required");
   nb::gil_scoped_release release;
-  return kasm::match_gene_keys(panel.data(), panel_offset.data(), requested.data(),
-                               requested_offset.data(), n_genes, located.data());
+  return kasm::check_variant_ids(data.c_str(), offset.data(), n, bad.data());
+}
+
+std::int64_t find_repeated_id(nb::bytes data, Ints offset) {
+  const std::int64_t n = string_count(data, offset);
+  nb::gil_scoped_release release;
+  return kasm::find_repeated_id(data.c_str(), offset.data(), n);
+}
+
+int match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
+                    Ints gene_offset, OutInts n_ids, OutInt32s located, int n_threads) {
+  const std::int64_t n = string_count(requested, offset);
+  const std::size_t genes = begin.size();
+  if (end.size() != genes || gene_offset.size() != genes + 1 || n_ids.size() != genes ||
+      static_cast<std::int64_t>(located.size()) != n || gene_offset.data()[0] != 0 ||
+      gene_offset.data()[genes] != n)
+    throw std::invalid_argument("panel ID inputs have inconsistent shapes");
+  const std::int64_t size = static_cast<std::int64_t>(panel.size());
+  for (std::size_t g = 0; g < genes; ++g)
+    if (begin.data()[g] < 0 || end.data()[g] < begin.data()[g] || end.data()[g] > size ||
+        gene_offset.data()[g + 1] < gene_offset.data()[g])
+      throw std::invalid_argument("invalid panel ID ranges");
+  nb::gil_scoped_release release;
+  return kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), requested.c_str(),
+                               offset.data(), gene_offset.data(), static_cast<int>(genes),
+                               n_ids.data(), located.data(), n_threads);
+}
+
+void unpack_panel_blocks(nb::list payloads_in, Ints rows, Ints nnz, Ints row_at, Ints indptr_at,
+                         Ints nnz_at, OutInt32s indptr, OutInt32s indices, Writable data,
+                         Writable mean, OutInt32s error, int n_threads) {
+  const std::size_t n = payloads_in.size();
+  if (rows.size() != n || nnz.size() != n || row_at.size() != n || indptr_at.size() != n ||
+      nnz_at.size() != n || error.size() != n || data.size() != indices.size())
+    throw std::invalid_argument("panel block inputs have inconsistent shapes");
+  std::vector<nb::bytes> keep;
+  std::vector<const std::uint8_t*> payloads;
+  for (std::size_t k = 0; k < n; ++k) {
+    nb::bytes payload = nb::cast<nb::bytes>(payloads_in[k]);
+    const std::int64_t r = rows.data()[k], z = nnz.data()[k];
+    // Each payload must hold exactly its block, which must fit its slots.
+    if (r < 0 || z < 0 ||
+        static_cast<std::int64_t>(payload.size()) != 24 + (r + 1 + z) * 4 + (z + r) * 8 ||
+        row_at.data()[k] < 0 || indptr_at.data()[k] < 0 || nnz_at.data()[k] < 0 ||
+        row_at.data()[k] + r > static_cast<std::int64_t>(mean.size()) ||
+        indptr_at.data()[k] + r + 1 > static_cast<std::int64_t>(indptr.size()) ||
+        nnz_at.data()[k] + z > static_cast<std::int64_t>(indices.size()))
+      throw std::invalid_argument("panel blocks do not match their payloads or buffers");
+    payloads.push_back(reinterpret_cast<const std::uint8_t*>(payload.c_str()));
+    keep.push_back(std::move(payload));
+  }
+  nb::gil_scoped_release release;
+  kasm::unpack_panel_blocks(payloads, rows.data(), nnz.data(), row_at.data(), indptr_at.data(),
+                            nnz_at.data(), indptr.data(), indices.data(), data.data(),
+                            mean.data(), error.data(), n_threads);
 }
 
 void burden_chisq(Doubles beta, Doubles packed, Doubles weights, Writable values,
@@ -310,9 +372,19 @@ NB_MODULE(_core, m) {
         nb::arg("starts"), nb::arg("fix_gene_coef"), nb::arg("max_iter"), nb::arg("tol"),
         nb::arg("n_threads") = 1,
         "Run alternating random-effect fits for independent starts or delete blocks.");
-  m.def("match_gene_keys", &match_gene_keys, nb::arg("panel"), nb::arg("panel_offset"),
-        nb::arg("requested"), nb::arg("requested_offset"), nb::arg("located"),
-        "Match requested keys to panel rows within each gene.");
+  m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
+        nb::arg("bad"), "Flag IDs that are not canonical; returns how many.");
+  m.def("find_repeated_id", &find_repeated_id, nb::arg("data"), nb::arg("offset"),
+        "The first row whose ID equals an earlier row's, or -1.");
+  m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),
+        nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids"),
+        nb::arg("located"), nb::arg("n_threads") = 1,
+        "Match requested IDs to panel rows within each gene.");
+  m.def("unpack_panel_blocks", &unpack_panel_blocks, nb::arg("payloads"), nb::arg("rows"),
+        nb::arg("nnz"), nb::arg("row_at"), nb::arg("indptr_at"), nb::arg("nnz_at"),
+        nb::arg("indptr"), nb::arg("indices"), nb::arg("data"), nb::arg("mean"),
+        nb::arg("error"), nb::arg("n_threads") = 1,
+        "Copy and validate stored panel blocks into concatenated CSR buffers.");
   m.def("burden_chisq", &burden_chisq, nb::arg("beta"), nb::arg("packed"), nb::arg("weights"),
         nb::arg("values"), nb::arg("gradients"), nb::arg("rtol"), nb::arg("n_threads") = 1,
         "Total per-gene burden chi-square of each weight row; writes the gradients.");

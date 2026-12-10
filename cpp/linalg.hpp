@@ -9,13 +9,6 @@
 #include <limits>
 #include <vector>
 
-// Hot loops get an AVX2/FMA clone on x86-64 Linux, chosen at load time.
-#if defined(__x86_64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
-#define KASM_HOT __attribute__((target_clones("arch=x86-64-v3", "default")))
-#else
-#define KASM_HOT
-#endif
-
 namespace kasm {
 
 constexpr double kEps = std::numeric_limits<double>::epsilon();

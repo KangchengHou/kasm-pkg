@@ -26,8 +26,8 @@ inline double floored(double variance, double floor) {
 }
 
 // Partial sums of one chunk for one weight vector: value, score (B), moment (P).
-KASM_HOT void chunk_sums(const double* beta, const double* packed, const double* diag, int g0,
-                         int g1, int B, const double* weights, const Direction& d, double* out) {
+void chunk_sums(const double* beta, const double* packed, const double* diag, int g0, int g1,
+                int B, const double* weights, const Direction& d, double* out) {
   const int P = B * (B + 1) / 2;
   double* score = out + 1;
   double* moment = out + 1 + B;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mmap
 import struct
 import zlib
 from dataclasses import dataclass
@@ -15,11 +16,10 @@ import scipy.sparse as sps
 from kasm.dataset import parse_variant_ids
 
 _CHUNK = struct.Struct("<8sQQ")
+_LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
 _CHUNK_MAGIC = b"KASMLD1\0"
 _I4 = np.dtype("<i4")
 _F8 = np.dtype("<f8")
-_LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
-_KEY_SEED = 0x6B61736D
 
 
 @dataclass(frozen=True)
@@ -179,8 +179,7 @@ def _pack_chunk(matrix: sps.spmatrix, vector: np.ndarray) -> bytes:
     )
 
 
-def _unpack_arrays(payload: bytes):
-    """Validated CSR buffers and rank-one vector of one stored panel block."""
+def _unpack_chunk(payload: bytes) -> tuple[sps.csr_matrix, np.ndarray]:
     if len(payload) < _CHUNK.size:
         raise ValueError("truncated LDM matrix chunk")
     magic, n, nnz = _CHUNK.unpack_from(payload)
@@ -203,50 +202,19 @@ def _unpack_arrays(payload: bytes):
         raise ValueError("invalid CSR row offsets in LDM matrix chunk")
     if np.any(indices < 0) or np.any(indices >= n):
         raise ValueError("invalid CSR column index in LDM matrix chunk")
-    return indptr, indices, data, vector
-
-
-def _unpack_chunk(payload: bytes) -> tuple[sps.csr_matrix, np.ndarray]:
-    indptr, indices, data, vector = _unpack_arrays(payload)
-    n = len(vector)
     return sps.csr_matrix((data, indices, indptr), shape=(n, n)), vector
 
 
-def _gene_keys(variants: pl.Series) -> np.ndarray:
-    return variants.hash(_KEY_SEED).to_numpy()
+def _offsets(counts: np.ndarray) -> np.ndarray:
+    return np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
 
 
-def _match_within_genes(requested, requested_offset, panel, panel_offset, genes):
-    """Each requested ID's row among its gene's panel IDs, or -1.
-
-    Matching is by hashed ID and confirmed by exact comparison. A repeated
-    panel ID resolves to its last row, as a dict would.
-    """
-    from kasm import _core
-
-    located = np.empty(len(requested), dtype=np.int32)
-    repeated = _core.match_gene_keys(
-        _gene_keys(panel),
-        panel_offset,
-        _gene_keys(requested),
-        requested_offset,
-        located,
-    )
-    if repeated >= 0:
-        ids = requested.slice(
-            int(requested_offset[repeated]),
-            int(requested_offset[repeated + 1] - requested_offset[repeated]),
-        )
-        if ids.is_duplicated().any():
-            raise ValueError(
-                f"duplicate variant IDs requested for {genes[repeated]!r}; "
-                "LD would be structurally singular"
-            )
-    found = located >= 0
-    rows = (np.repeat(panel_offset[:-1], np.diff(requested_offset)) + located)[found]
-    if not (requested.filter(pl.Series(found)) == panel.gather(rows)).all():
-        raise ValueError("variant ID hash collision while aligning the LD panel")
-    return located
+# Messages for the compiled block checks' error codes.
+_BLOCK_ERRORS = {
+    1: "invalid CSR row offsets in LDM matrix chunk",
+    2: "invalid CSR column index in LDM matrix chunk",
+    3: "LDM matrix contains non-finite values for {gene!r}",
+}
 
 
 @dataclass(frozen=True)
@@ -375,104 +343,142 @@ class LDMLoader:
         return LDM(full, full_vector, n_covered=rows.size)
 
     def load_blocks(
-        self, genes, variant_ids: pl.Series, gene_offset: np.ndarray
+        self, genes, variant_ids: pl.Series, gene_offset: np.ndarray, *, n_threads=1
     ) -> PanelBlocks:
         """Align every gene's block at once; genes not in the panel get none.
 
         ``variant_ids`` are canonical IDs in gene-major order with gene ``g``
         at rows ``gene_offset[g]:gene_offset[g + 1]``. The result matches
-        :meth:`load_gene_ldm` gene by gene.
+        :meth:`load_gene_ldm` gene by gene. ``n_threads`` splits genes
+        across threads.
         """
+        from kasm import _core
+        from kasm.dataset import _id_buffer
+
         genes = list(genes)
-        present = [g for g, gene in enumerate(genes) if gene in self._gene_position]
-        segments = [""] * len(genes)
-        for g in present:
-            position = self._gene_position[genes[g]]
-            start, stop = map(int, self._byte_offsets[position : position + 2])
-            segments[g] = self._variant_bytes[start:stop].decode()
-        lists = (
-            pl.Series(segments, dtype=pl.String)
-            .str.strip_chars_end("\n")
-            .str.split("\n")
+        present = np.asarray(
+            [g for g, gene in enumerate(genes) if gene in self._gene_position],
+            dtype=np.intp,
         )
-        n_ids = np.where(
-            (lists.list.first() == "").to_numpy(), 0, lists.list.len().to_numpy()
+        positions = np.asarray(
+            [self._gene_position[genes[g]] for g in present], dtype=np.intp
         )
-        panel = lists.explode().filter(
-            pl.Series(np.repeat(n_ids > 0, lists.list.len()))
-        )
-        located = _match_within_genes(
-            variant_ids.cast(pl.String),
+        begin = np.zeros(len(genes), dtype=np.int64)
+        end = np.zeros(len(genes), dtype=np.int64)
+        begin[present] = self._byte_offsets[positions]
+        end[present] = self._byte_offsets[positions + 1]
+        requested, offset = _id_buffer(variant_ids)
+        n_ids = np.empty(len(genes), dtype=np.int64)
+        located = np.empty(len(variant_ids), dtype=np.int32)
+        repeated = _core.match_panel_ids(
+            self._variant_bytes,
+            begin,
+            end,
+            requested,
+            offset,
             np.asarray(gene_offset, dtype=np.int64),
-            panel,
-            np.concatenate(([0], np.cumsum(n_ids))).astype(np.int64),
-            genes,
-        )
-        n_ids = n_ids[present]
-
-        rows = np.zeros(len(genes), dtype=np.int64)
-        nnz = np.zeros(len(genes), dtype=np.int64)
-        # Genes without a block still own one CSR offset.
-        indptrs = [np.zeros(1, dtype=np.int32)] * len(genes)
-        parts = {"indices": [], "data": [], "mean": []}
-        for g, count, payload in zip(
-            present,
             n_ids,
-            self._read_members(f"matrix/{genes[g]}.bin" for g in present),
-        ):
-            indptr, indices, data, vector = _unpack_arrays(payload)
-            if len(vector) != count:
-                raise ValueError(f"LDM metadata and matrix disagree for {genes[g]!r}")
-            if not np.isfinite(data).all() or not np.isfinite(vector).all():
-                raise ValueError(
-                    f"LDM matrix contains non-finite values for {genes[g]!r}"
-                )
-            rows[g], nnz[g], indptrs[g] = len(vector), len(data), indptr
-            parts["indices"].append(indices)
-            parts["data"].append(data)
-            parts["mean"].append(vector)
-
-        def offsets(counts):
-            return np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
-
-        def joined(values, dtype):
-            return (
-                np.concatenate(values).astype(dtype, copy=False)
-                if values
-                else np.zeros(0, dtype)
+            located,
+            n_threads,
+        )
+        if repeated >= 0:
+            raise ValueError(
+                f"duplicate variant IDs requested for {genes[repeated]!r}; "
+                "LD would be structurally singular"
             )
 
+        names = [f"matrix/{genes[g]}.bin" for g in present]
+        payloads = self._read_members(names)
+        rows, nnz = [], []
+        for at, payload in enumerate(payloads):
+            if len(payload) < _CHUNK.size:
+                raise ValueError("truncated LDM matrix chunk")
+            magic, n, z = _CHUNK.unpack_from(payload)
+            if magic != _CHUNK_MAGIC:
+                raise ValueError("invalid LDM matrix chunk")
+            expected = _CHUNK.size + (n + 1 + z) * 4 + (z + n) * 8
+            if len(payload) != expected:
+                raise ValueError(
+                    "invalid LDM matrix chunk length: "
+                    f"expected {expected}, got {len(payload)}"
+                )
+            if n != n_ids[present[at]]:
+                raise ValueError(
+                    f"LDM metadata and matrix disagree for {genes[present[at]]!r}"
+                )
+            rows.append(n)
+            nnz.append(z)
+        rows = np.asarray(rows, dtype=np.int64)
+        nnz = np.asarray(nnz, dtype=np.int64)
+        gene_rows = np.zeros(len(genes), dtype=np.int64)
+        gene_nnz = np.zeros(len(genes), dtype=np.int64)
+        gene_rows[present], gene_nnz[present] = rows, nnz
+        # Genes without a block still own one CSR offset.
+        row_offset = _offsets(gene_rows)
+        indptr_offset = _offsets(gene_rows + 1)
+        nnz_offset = _offsets(gene_nnz)
+        indptr = np.zeros(indptr_offset[-1], dtype=np.int32)
+        indices = np.empty(nnz_offset[-1], dtype=np.int32)
+        data = np.empty(nnz_offset[-1])
+        mean = np.empty(row_offset[-1])
+        error = np.empty(len(present), dtype=np.int32)
+        _core.unpack_panel_blocks(
+            payloads,
+            rows,
+            nnz,
+            row_offset[present],
+            indptr_offset[present],
+            nnz_offset[present],
+            indptr,
+            indices,
+            data,
+            mean,
+            error,
+            n_threads,
+        )
+        failed = np.flatnonzero(error)
+        if failed.size:
+            at = failed[0]
+            raise ValueError(
+                _BLOCK_ERRORS[int(error[at])].format(gene=genes[present[at]])
+            )
         return PanelBlocks(
             located=located,
-            row_offset=offsets(rows),
-            indptr_offset=offsets(rows + 1),
-            nnz_offset=offsets(nnz),
-            indptr=joined(indptrs, np.int32),
-            indices=joined(parts["indices"], np.int32),
-            data=joined(parts["data"], np.float64),
-            mean=joined(parts["mean"], np.float64),
+            row_offset=row_offset,
+            indptr_offset=indptr_offset,
+            nnz_offset=nnz_offset,
+            indptr=indptr,
+            indices=indices,
+            data=data,
+            mean=mean,
         )
 
-    def _read_members(self, names):
-        """Yield member payloads from one in-memory copy of the archive."""
-        with open(self.path, "rb") as handle:
-            archive = handle.read()
-        for name in names:
-            info = self._zfile.getinfo(name)
-            header = _LOCAL_HEADER.unpack_from(archive, info.header_offset)
-            if header[0] != b"PK\x03\x04":
-                raise BadZipFile(f"bad local file header for {name!r}")
-            start = info.header_offset + _LOCAL_HEADER.size + header[-2] + header[-1]
-            raw = archive[start : start + info.compress_size]
-            if info.compress_type == ZIP_STORED:
-                payload = raw
-            elif info.compress_type == ZIP_DEFLATED:
-                payload = zlib.decompress(raw, -15, info.file_size)
-            else:
-                payload = self._zfile.read(name)
-            if zlib.crc32(payload) != info.CRC:
-                raise BadZipFile(f"bad CRC-32 for {name!r}")
-            yield payload
+    def _read_members(self, names) -> list[bytes]:
+        """Decompressed, CRC-checked member payloads, read through one mapping."""
+        payloads = []
+        with (
+            open(self.path, "rb") as handle,
+            mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as archive,
+        ):
+            for name in names:
+                info = self._zfile.getinfo(name)
+                header = _LOCAL_HEADER.unpack_from(archive, info.header_offset)
+                if header[0] != b"PK\x03\x04":
+                    raise BadZipFile(f"bad local file header for {name!r}")
+                start = (
+                    info.header_offset + _LOCAL_HEADER.size + header[-2] + header[-1]
+                )
+                raw = archive[start : start + info.compress_size]
+                if info.compress_type == ZIP_STORED:
+                    payload = raw
+                elif info.compress_type == ZIP_DEFLATED:
+                    payload = zlib.decompress(raw, -15, info.file_size)
+                else:
+                    raise BadZipFile(f"unsupported compression for {name!r}")
+                if len(payload) != info.file_size or zlib.crc32(payload) != info.CRC:
+                    raise BadZipFile(f"bad CRC-32 for {name!r}")
+                payloads.append(payload)
+        return payloads
 
     def close(self) -> None:
         self._zfile.close()

@@ -47,31 +47,21 @@ struct PairTable {
   int size() const { return static_cast<int>(left.size()); }
 };
 
-// Per target: the kernel of each low-rank design-column pair (both orders),
-// the heritable diagonal kernels, and the design columns the target reads.
+// Per target: the design columns its low-rank kernels read.
 struct TargetIndex {
-  std::vector<int> kernel_of;  // n_cols * n_cols, -1 for none
-  std::vector<int> heritable_diagonal;
   std::vector<char> column;
 
-  TargetIndex(const SweepKernels& K, int n_cols)
-      : kernel_of(static_cast<std::size_t>(n_cols) * n_cols, -1), column(n_cols, 0) {
-    for (int k = 0; k < K.K; ++k) {
-      if (K.kind[k] == 1) heritable_diagonal.push_back(k);
-      if (K.kind[k] != 0) continue;
-      int& forward = kernel_of[static_cast<std::size_t>(K.p[k]) * n_cols + K.q[k]];
-      if (forward >= 0) throw std::invalid_argument("two kernels share one design-column pair");
-      forward = k;
-      kernel_of[static_cast<std::size_t>(K.q[k]) * n_cols + K.p[k]] = k;
-      column[K.p[k]] = column[K.q[k]] = 1;
-    }
+  TargetIndex(const SweepKernels& K, int n_cols) : column(n_cols, 0) {
+    for (int k = 0; k < K.K; ++k)
+      if (K.kind[k] == 0) column[K.p[k]] = column[K.q[k]] = 1;
   }
 };
 
 struct Scratch {
-  std::vector<int> inv, row_ptr, col, nz_ptr, nz, key_of, key_e, key_f, key_t, slots, read;
-  std::vector<double> val, md, a, A, X, G, scores, colbeta, M, P1, P2, w2, corr, trace_d, quad_d,
-      s, t, rdiag, full, U, W;
+  std::vector<int> inv, row_ptr, col, nz_ptr, nz, key_of, key_e, key_f, key_t, slots, read, active,
+      touched;
+  std::vector<double> val, md, a, A, X, G, scores, colbeta, M, P1, P2, w2, S1, trace_d, quad_d,
+      s, rdiag, U, W, G2, GA, DW, DAW;
   std::vector<char> diag_key;
 };
 
@@ -79,7 +69,10 @@ class GeneSweep {
  public:
   GeneSweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only)
       : d_(data), targets_(targets), trace_only_(trace_only), pairs_(data.n_cols, data.owner) {
-    for (const SweepTarget& target : targets_) index_.emplace_back(target.kernels, data.n_cols);
+    for (const SweepTarget& target : targets_) {
+      index_.emplace_back(target.kernels, data.n_cols);
+      attributed_ |= target.annotation >= 0;
+    }
   }
 
   void run(int g, Scratch& w) const {
@@ -225,6 +218,7 @@ class GeneSweep {
       for (int i = 0; i < n; ++i) sum += d_.scale[off + i] * d_.scale[off + i];
       d_.total_het[g] = sum;
     }
+    if (attributed_) attribution_sums(n, off, w);
     for (std::size_t t = 0; t < targets_.size(); ++t)
       write(targets_[t], index_[t], g, n, off, E, nk, w);
   }
@@ -273,14 +267,20 @@ class GeneSweep {
 
   template <class Part, class Design>
   void diagonal_moments(int n, int64_t off, int E, Scratch& w, Part part, Design U) const {
+    // With P = R U per partition, M[d][ab] = sum_i W_id P_ia P_ib. Variant i's
+    // row in partition f is s_f - m_i a_f, where s_f = sum of r_ij U_j over its
+    // stored neighbours j in f (zero for partitions without one). Expanding,
+    //   M[d][ab] = S2[d][ab] - sum_f (S1[d][f][a] a_bf + a_af S1[d][f][b]) + w2[d] A[ab]
+    // with S2 = sum W s_a s_b and S1 = sum W m s over stored neighbour sums,
+    // so each variant only visits pairs of the columns its neighbours touch.
     const int nc = d_.n_cols, nd = d_.n_diag, np = pairs_.size();
     w.M.assign(static_cast<std::size_t>(nd) * np, 0.0);
     w.P1.assign(static_cast<std::size_t>(nd) * nd, 0.0);
     w.P2.assign(static_cast<std::size_t>(nd) * nd, 0.0);
     w.w2.assign(nd, 0.0);
-    w.corr.assign(static_cast<std::size_t>(nd) * E, 0.0);
-    const int* left = pairs_.left.data();
-    const int* right = pairs_.right.data();
+    w.S1.assign(static_cast<std::size_t>(nd) * E * nc, 0.0);
+    w.s.resize(nc);
+    std::fill(w.s.begin(), w.s.end(), 0.0);
     for (int i = 0; i < n; ++i) {
       const double* wi = w.W.data() + static_cast<std::size_t>(i) * nd;
       const double mi = w.md[i];
@@ -297,63 +297,67 @@ class GeneSweep {
           }
         }
       }
-      for (int dd = 0; dd < nd; ++dd) w.w2[dd] += wi[dd] * (mi * mi);
-      bool any = false;
-      for (int dd = 0; dd < nd; ++dd) any |= wi[dd] != 0.0;
-      if (!any) continue;
-      // s[f] = sum over neighbours j in partition f of r_ij U_j.
-      w.slots.clear();
-      w.s.clear();
-      for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) {
-        const int j = w.col[t], f = part(j);
-        int slot = 0;
-        while (slot < static_cast<int>(w.slots.size()) && w.slots[slot] != f) ++slot;
-        if (slot == static_cast<int>(w.slots.size())) {
-          w.slots.push_back(f);
-          w.s.resize(w.s.size() + nc, 0.0);
-        }
-        double* s = w.s.data() + static_cast<std::size_t>(slot) * nc;
-        for (int y = w.nz_ptr[j]; y < w.nz_ptr[j + 1]; ++y) s[w.nz[y]] += w.val[t] * U(j, w.nz[y]);
+      w.active.clear();
+      for (int dd = 0; dd < nd; ++dd) {
+        w.w2[dd] += wi[dd] * (mi * mi);
+        if (wi[dd] != 0.0) w.active.push_back(dd);
       }
-      w.t.resize(nc);
-      for (int slot = 0; slot < static_cast<int>(w.slots.size()); ++slot) {
-        const int f = w.slots[slot];
-        const double* s = w.s.data() + static_cast<std::size_t>(slot) * nc;
-        for (int c = 0; c < nc; ++c) w.t[c] = s[c] - mi * w.a[static_cast<std::size_t>(c) * E + f];
-        const double* tv = w.t.data();
-        for (int dd = 0; dd < nd; ++dd) {
-          const double weight = wi[dd];
-          if (weight == 0.0) continue;
-          double* m = w.M.data() + static_cast<std::size_t>(dd) * np;
-          accumulate_products(m, tv, pairs_, weight);
-          w.corr[static_cast<std::size_t>(dd) * E + f] += weight * (mi * mi);
+      if (w.active.empty()) continue;
+      // Neighbours grouped by partition: one sum s_f at a time.
+      w.slots.clear();
+      for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) {
+        const int f = part(w.col[t]);
+        if (std::find(w.slots.begin(), w.slots.end(), f) == w.slots.end()) w.slots.push_back(f);
+      }
+      for (const int f : w.slots) {
+        w.touched.clear();
+        for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) {
+          const int j = w.col[t];
+          if (part(j) != f) continue;
+          for (int y = w.nz_ptr[j]; y < w.nz_ptr[j + 1]; ++y) {
+            const int c = w.nz[y];
+            if (w.s[c] == 0.0) w.touched.push_back(c);
+            w.s[c] += w.val[t] * U(j, c);
+          }
         }
+        std::sort(w.touched.begin(), w.touched.end());
+        w.touched.erase(std::unique(w.touched.begin(), w.touched.end()), w.touched.end());
+        const int nt = static_cast<int>(w.touched.size());
+        for (const int dd : w.active) {
+          double* s1 = w.S1.data() + (static_cast<std::size_t>(dd) * E + f) * nc;
+          const double scaled = wi[dd] * mi;
+          for (int x = 0; x < nt; ++x) s1[w.touched[x]] += scaled * w.s[w.touched[x]];
+        }
+        for (int x = 0; x < nt; ++x) {
+          const int a = w.touched[x];
+          const double sa = w.s[a];
+          const int* id_row = pairs_.id.data() + static_cast<std::size_t>(a) * nc;
+          for (int y = x; y < nt; ++y) {
+            const int pid = id_row[w.touched[y]];
+            if (pid < 0) continue;
+            const double product = sa * w.s[w.touched[y]];
+            for (const int dd : w.active)
+              w.M[static_cast<std::size_t>(dd) * np + pid] += wi[dd] * product;
+          }
+        }
+        for (int x = 0; x < nt; ++x) w.s[w.touched[x]] = 0.0;
       }
     }
-    // Partitions without a stored neighbour carry only the rank-one part.
+    const int* left = pairs_.left.data();
+    const int* right = pairs_.right.data();
     for (int dd = 0; dd < nd; ++dd) {
       double* m = w.M.data() + static_cast<std::size_t>(dd) * np;
-      const double* corr = w.corr.data() + static_cast<std::size_t>(dd) * E;
+      const double* s1 = w.S1.data() + static_cast<std::size_t>(dd) * E * nc;
       for (int pid = 0; pid < np; ++pid) {
-        const double* aa = w.a.data() + static_cast<std::size_t>(left[pid]) * E;
-        const double* ab = w.a.data() + static_cast<std::size_t>(right[pid]) * E;
-        double seen = 0.0;
-        for (int e = 0; e < E; ++e) seen += corr[e] * (aa[e] * ab[e]);
-        m[pid] += w.w2[dd] * w.A[pid] - seen;
+        const int a = left[pid], b = right[pid];
+        const double* aa = w.a.data() + static_cast<std::size_t>(a) * E;
+        const double* ab = w.a.data() + static_cast<std::size_t>(b) * E;
+        double cross = 0.0;
+        for (int f = 0; f < E; ++f)
+          cross += s1[static_cast<std::size_t>(f) * nc + a] * ab[f] +
+                   aa[f] * s1[static_cast<std::size_t>(f) * nc + b];
+        m[pid] += w.w2[dd] * w.A[pid] - cross;
       }
-    }
-  }
-
-  // m[pair(a, b)] += weight t_a t_b over every pair, one row's run at a time.
-  KASM_HOT static void accumulate_products(double* m, const double* t, const PairTable& pairs,
-                                           double weight) {
-    for (int a = 0; a < pairs.n; ++a) {
-      const int len = pairs.row_len[a];
-      double* row = m + pairs.row_pid[a];
-      const double ta = t[a];
-      const double* tb = t + a;
-#pragma omp simd
-      for (int k = 0; k < len; ++k) row[k] += weight * (ta * tb[k]);
     }
   }
 
@@ -481,44 +485,74 @@ class GeneSweep {
 
   // Diagonal-attribution weights: sum_i d_i^2 (annotated: times the
   // annotation) of each heritable kernel's diagonal. A low-rank kernel's
-  // diagonal c U_p U_q is nonzero only where both design columns are, so each
-  // variant visits pairs of its nonzero columns that the target reads.
+  // diagonal c U_p U_q is c times the d^2-weighted product of its two design
+  // columns, so the unannotated weights come from the gene's shared column
+  // products G2 and diagonal sums DW, and the annotated ones from the same
+  // sums over annotated variants, restricted to the columns the target reads.
+  void attribution_sums(int n, int64_t off, Scratch& w) const {
+    const int nc = d_.n_cols, nd = d_.n_diag;
+    w.G2.assign(pairs_.size(), 0.0);
+    w.DW.assign(nd, 0.0);
+    for (int i = 0; i < n; ++i) {
+      const double d2 = d_.scale[off + i] * d_.scale[off + i];
+      const double* u = w.U.data() + static_cast<std::size_t>(i) * nc;
+      for (int x = w.nz_ptr[i]; x < w.nz_ptr[i + 1]; ++x) {
+        const int a = w.nz[x];
+        const double left = d2 * u[a];
+        const int* id_row = pairs_.id.data() + static_cast<std::size_t>(a) * nc;
+        for (int y = x; y < w.nz_ptr[i + 1]; ++y) {
+          const int pid = id_row[w.nz[y]];
+          if (pid >= 0) w.G2[pid] += left * u[w.nz[y]];
+        }
+      }
+      const double* wi = w.W.data() + static_cast<std::size_t>(i) * nd;
+      for (int dd = 0; dd < nd; ++dd) w.DW[dd] += d2 * wi[dd];
+    }
+  }
+
   void attribution(SweepTarget& target, const TargetIndex& index, int g, int n, int64_t off,
                    Scratch& w) const {
     const SweepKernels& K = target.kernels;
-    double* total = target.total_weights + static_cast<std::size_t>(g) * K.K;
-    double* annotated = target.annot_weights + static_cast<std::size_t>(g) * K.K;
-    std::fill(total, total + K.K, 0.0);
-    std::fill(annotated, annotated + K.K, 0.0);
-    double het = 0.0;
     const int nc = d_.n_cols, nd = d_.n_diag;
     const double* annotation =
         d_.annotation + static_cast<std::size_t>(target.annotation) * d_.n_rows + off;
+    w.GA.assign(pairs_.size(), 0.0);
+    w.DAW.assign(nd, 0.0);
+    double het = 0.0;
     for (int i = 0; i < n; ++i) {
       const double d2 = d_.scale[off + i] * d_.scale[off + i];
       const double ann = annotation[i];
-      const double weighted = d2 * ann;
       het += ann * d2;
+      if (ann == 0.0) continue;
+      const double weighted = d2 * ann;
       const double* u = w.U.data() + static_cast<std::size_t>(i) * nc;
       w.read.clear();
       for (int t = w.nz_ptr[i]; t < w.nz_ptr[i + 1]; ++t)
         if (index.column[w.nz[t]]) w.read.push_back(w.nz[t]);
       const int nr = static_cast<int>(w.read.size());
       for (int x = 0; x < nr; ++x) {
-        const int* kernel_row = index.kernel_of.data() + static_cast<std::size_t>(w.read[x]) * nc;
+        const double left = weighted * u[w.read[x]];
+        const int* id_row = pairs_.id.data() + static_cast<std::size_t>(w.read[x]) * nc;
         for (int y = x; y < nr; ++y) {
-          const int k = kernel_row[w.read[y]];
-          if (k < 0) continue;
-          const double value = K.c[k] * u[K.p[k]] * u[K.q[k]];
-          total[k] += d2 * value;
-          annotated[k] += weighted * value;
+          const int pid = id_row[w.read[y]];
+          if (pid >= 0) w.GA[pid] += left * u[w.read[y]];
         }
       }
       const double* wi = w.W.data() + static_cast<std::size_t>(i) * nd;
-      for (int k : index.heritable_diagonal) {
-        const double value = wi[K.p[k]];
-        total[k] += d2 * value;
-        annotated[k] += weighted * value;
+      for (int dd = 0; dd < nd; ++dd) w.DAW[dd] += weighted * wi[dd];
+    }
+    double* total = target.total_weights + static_cast<std::size_t>(g) * K.K;
+    double* annotated = target.annot_weights + static_cast<std::size_t>(g) * K.K;
+    for (int k = 0; k < K.K; ++k) {
+      if (K.kind[k] == 0) {
+        const int pid = pairs_(K.p[k], K.q[k]);
+        total[k] = K.c[k] * w.G2[pid];
+        annotated[k] = K.c[k] * w.GA[pid];
+      } else if (K.kind[k] == 1) {
+        total[k] = w.DW[K.p[k]];
+        annotated[k] = w.DAW[K.p[k]];
+      } else {
+        total[k] = annotated[k] = 0.0;
       }
     }
     target.annot_het[g] = het;
@@ -529,6 +563,7 @@ class GeneSweep {
   bool trace_only_;
   PairTable pairs_;
   std::vector<TargetIndex> index_;
+  bool attributed_ = false;
 };
 
 }  // namespace
@@ -560,32 +595,6 @@ void gene_sweep(const SweepData& data, std::vector<SweepTarget>& targets, bool t
     for (std::thread& thread : pool) thread.join();
   }
   if (error) std::rethrow_exception(error);
-}
-
-int match_gene_keys(const uint64_t* panel, const int64_t* panel_offset, const uint64_t* requested,
-                    const int64_t* requested_offset, int n_genes, int32_t* located) {
-  std::vector<std::pair<uint64_t, int32_t>> rows;
-  std::vector<uint64_t> wanted;
-  int repeated = -1;
-  for (int g = 0; g < n_genes; ++g) {
-    rows.clear();
-    for (int64_t i = panel_offset[g]; i < panel_offset[g + 1]; ++i)
-      rows.emplace_back(panel[i], static_cast<int32_t>(i - panel_offset[g]));
-    std::sort(rows.begin(), rows.end());
-    for (int64_t i = requested_offset[g]; i < requested_offset[g + 1]; ++i) {
-      const auto it = std::upper_bound(rows.begin(), rows.end(),
-                                       std::make_pair(requested[i], INT32_MAX));
-      located[i] = (it != rows.begin() && std::prev(it)->first == requested[i])
-                       ? std::prev(it)->second
-                       : -1;
-    }
-    if (repeated < 0) {
-      wanted.assign(requested + requested_offset[g], requested + requested_offset[g + 1]);
-      std::sort(wanted.begin(), wanted.end());
-      if (std::adjacent_find(wanted.begin(), wanted.end()) != wanted.end()) repeated = g;
-    }
-  }
-  return repeated;
 }
 
 }  // namespace kasm

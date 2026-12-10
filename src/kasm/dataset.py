@@ -38,9 +38,37 @@ def _variant_series(variant_ids) -> pl.Series:
     return ids
 
 
+def _id_buffer(ids: pl.Series) -> tuple[bytes, np.ndarray]:
+    """IDs as one UTF-8 buffer with n + 1 byte offsets; a null is empty."""
+    offset = np.zeros(len(ids) + 1, dtype=np.int64)
+    np.cumsum(ids.str.len_bytes().fill_null(0).to_numpy(), out=offset[1:])
+    return ids.str.join("").item().encode(), offset
+
+
+def _check_variant_ids(ids: pl.Series) -> tuple[bytes, np.ndarray]:
+    """Reject nulls and IDs that are not canonical [chr]:[pos]:[ref]:[alt].
+
+    Returns the IDs' buffer and offsets from :func:`_id_buffer`.
+    """
+    from kasm import _core
+
+    buffer = _id_buffer(ids)
+    bad = np.empty(len(ids), dtype=np.uint8)
+    _core.check_variant_ids(*buffer, bad)
+    bad = bad.astype(bool) | ids.is_null().to_numpy()
+    if bad.any():
+        examples = ids.filter(pl.Series(bad)).head(5).to_list()
+        raise ValueError(
+            f"{int(bad.sum())} variant IDs are not canonical "
+            f"[chr]:[pos]:[ref]:[alt]: {examples}"
+        )
+    return buffer
+
+
 def parse_variant_ids(variant_ids) -> pl.DataFrame:
     """Validate and split IDs, including their canonical string spelling."""
     ids = _variant_series(variant_ids)
+    _check_variant_ids(ids)
     fields = ids.str.split_exact(":", 3).struct.unnest()
     chrom = fields["field_0"]
     parsed = fields.with_columns(
@@ -51,23 +79,6 @@ def parse_variant_ids(variant_ids) -> pl.DataFrame:
         pl.col("field_2").alias("ref"),
         pl.col("field_3").alias("alt"),
     )
-    bad = parsed.select(
-        pl.any_horizontal(
-            ids.is_null(),
-            ids.str.count_matches(":") != 3,
-            pl.col("chrom_rank").is_null(),
-            pl.col("pos").is_null(),
-            ~pl.col("field_1").str.contains(r"^[1-9][0-9]*$"),
-            pl.col("ref").is_null() | (pl.col("ref") == ""),
-            pl.col("alt").is_null() | (pl.col("alt") == ""),
-        ).fill_null(True)
-    ).to_series()
-    if bad.any():
-        examples = ids.filter(bad).head(5).to_list()
-        raise ValueError(
-            f"{int(bad.sum())} variant IDs are not canonical "
-            f"[chr]:[pos]:[ref]:[alt]: {examples}"
-        )
     return parsed.select(
         "chrom_rank",
         "pos",
@@ -193,12 +204,10 @@ class Dataset:
             )
 
         self.n_variants = len(variant_df)
-        gene_labels = np.asarray(variant_df["gene"].to_list(), dtype=object)
-        starts = np.concatenate(
-            [[0], np.flatnonzero(gene_labels[:-1] != gene_labels[1:]) + 1]
-        )
-        ends = np.concatenate([starts[1:], [self.n_variants]])
-        genes = tuple(gene_labels[start] for start in starts)
+        runs = variant_df["gene"].rle().struct.unnest()
+        ends = np.cumsum(runs["len"].to_numpy(), dtype=np.int64)
+        starts = ends - runs["len"].to_numpy()
+        genes = tuple(runs["value"].to_list())
         if len(set(genes)) != len(genes):
             raise ValueError("variant_df rows for each gene must be contiguous")
         gene_slices = {
@@ -307,7 +316,7 @@ class Dataset:
             return LDM.identity(self.variants_per_gene[gene])
         return loader.load_gene_ldm(gene, self._gene_variant_ids(gene), _canonical=True)
 
-    def _panel_blocks(self):
+    def _panel_blocks(self, *, n_threads=1):
         """Every gene's aligned panel block, loaded once per Dataset."""
         if self._blocks is None:
             from kasm.ldm import PanelBlocks
@@ -328,7 +337,10 @@ class Dataset:
                         self.ldm_source,
                     )
             self._blocks = loader.load_blocks(
-                self._genes, self._variant_df["variant"], gene_offset
+                self._genes,
+                self._variant_df["variant"],
+                gene_offset,
+                n_threads=n_threads,
             )
         return self._blocks
 
@@ -396,26 +408,25 @@ def _float_series(values: pl.Series) -> pl.Series:
 
 def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
     """Validate and canonicalize IDs without changing variant-table row order."""
-    if isinstance(variant_df, pl.DataFrame):
-        frame = variant_df
-        missing = set(INDEX_NAMES) - set(frame.columns)
-        if missing:
-            raise ValueError(
-                "Polars variant_df must contain columns "
-                f"{INDEX_NAMES}, missing {sorted(missing)}"
-            )
-        if frame.height == 0:
-            raise ValueError("variant_df is empty")
-        if frame["variant"].n_unique() != frame.height:
-            raise ValueError("variant_df has duplicate variant IDs")
-    else:
+    if not isinstance(variant_df, pl.DataFrame):
         raise TypeError("variant_df must be a Polars DataFrame")
-
+    frame = variant_df
+    missing = set(INDEX_NAMES) - set(frame.columns)
+    if missing:
+        raise ValueError(
+            "Polars variant_df must contain columns "
+            f"{INDEX_NAMES}, missing {sorted(missing)}"
+        )
+    if frame.height == 0:
+        raise ValueError("variant_df is empty")
     if frame["variant"].dtype != pl.String or frame["gene"].dtype != pl.String:
         raise ValueError("variant and gene labels must be strings")
 
-    # Parsing rejects noncanonical spellings; accepted IDs are unchanged.
-    parse_variant_ids(frame["variant"])
+    # Accepted IDs are canonical and unchanged.
+    from kasm import _core
+
+    if _core.find_repeated_id(*_check_variant_ids(frame["variant"])) >= 0:
+        raise ValueError("variant_df has duplicate variant IDs")
 
     numeric_columns = [
         column for column, dtype in frame.schema.items() if _numeric_dtype(dtype)

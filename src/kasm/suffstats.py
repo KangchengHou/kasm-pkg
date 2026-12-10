@@ -1088,7 +1088,7 @@ def compute_suffstats(model, extra_enrich_cols=None, *, n_threads=1) -> SuffStat
         n_genes,
         layout.n_kernels,
     )
-    blocks = dataset._panel_blocks()
+    blocks = dataset._panel_blocks(n_threads=n_threads)
     scale = model.variant_scale()
     beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
     partition = model.burden_partition_codes()

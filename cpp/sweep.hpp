@@ -76,10 +76,4 @@ struct SweepData {
 void gene_sweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only,
                 int n_threads);
 
-// Within each gene, the panel row whose key equals each requested key (the
-// last such row), or -1. Returns the first gene with a repeated requested
-// key, or -1. Gene g owns keys [offset[g], offset[g + 1]) on either side.
-int match_gene_keys(const uint64_t* panel, const int64_t* panel_offset, const uint64_t* requested,
-                    const int64_t* requested_offset, int n_genes, int32_t* located);
-
 }  // namespace kasm

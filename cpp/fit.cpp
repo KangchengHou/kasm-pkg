@@ -51,9 +51,9 @@ void job_moments(const ModelInput& m, int block, Moments& out) {
 }
 
 // grouped_scaled_totals: kernel moments contracted with the gene coefficients.
-KASM_HOT void scaled_totals(const ModelInput& m, const Moments& t, const double* eta,
-                            std::vector<double>& pair, std::vector<double>& trace,
-                            std::vector<double>& quad, std::vector<double>& scale_work) {
+void scaled_totals(const ModelInput& m, const Moments& t, const double* eta,
+                   std::vector<double>& pair, std::vector<double>& trace,
+                   std::vector<double>& quad, std::vector<double>& scale_work) {
   const int K = m.K, A = m.A, G = m.G;
   const std::size_t KK = static_cast<std::size_t>(K) * K;
   pair.assign(KK, 0.0);
@@ -107,7 +107,7 @@ struct Workspace {
 };
 
 // _gram_solve on the live parameters. Returns false when rank deficient.
-KASM_HOT bool gram_solve(const std::vector<double>& system, const std::vector<double>& right, int n,
+bool gram_solve(const std::vector<double>& system, const std::vector<double>& right, int n,
                 std::vector<double>& solution, int& rank, Workspace& w,
                 std::vector<double>& near_singular) {
   std::vector<double>& scale = w.scale;
@@ -422,8 +422,7 @@ std::vector<double> simplex_solve(std::vector<double> pair, std::vector<double> 
 }
 
 // gene_coef_system followed by the constrained solve; returns eta (A, G).
-KASM_HOT std::vector<double> solve_gene(const ModelInput& m, const Moments& t,
-                                     const double* theta_global) {
+std::vector<double> solve_gene(const ModelInput& m, const Moments& t, const double* theta_global) {
   const int K = m.K, A = m.A, G = m.G;
   const int no = static_cast<int>(m.od_params.size());
   const int AG = A * G;

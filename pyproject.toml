@@ -48,7 +48,11 @@ minimum-version = "build-system.requires"
 wheel.packages = ["src/kasm"]
 wheel.py-api = "cp312"
 cmake.build-type = "Release"
-sdist.include = ["cpp/", "CMakeLists.txt"]
+
+[tool.cibuildwheel]
+build = "cp312-*"
+skip = "*-musllinux_*"
+test-command = "python -c \"import kasm\""
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
