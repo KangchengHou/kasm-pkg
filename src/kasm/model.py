@@ -320,12 +320,15 @@ class Model:
             ]
         )
 
-    def _design(self, kernel_indices, gene: str | None, rows: slice | None = None):
+    def _design(
+        self, kernel_indices, gene: str | None, rows: slice | None = None, out=None
+    ):
         """Stack each kernel's annotation column, masked to its MAF bin.
 
         Rows are one gene's, the given slice, or every variant. Callers that
         walk every gene should build the design over many genes at once
-        rather than one gene at a time. The result is column-major.
+        rather than one gene at a time. The result is column-major: the
+        transpose of a (kernels, m) array, ``out`` when given.
         """
         if rows is None:
             rows = slice(None) if gene is None else self.dataset.gene_slice(gene)
@@ -333,7 +336,7 @@ class Model:
 
         # Filled column by column into a column-major array: each copy is
         # contiguous, and the transpose is a free row-major (kernels, m) view.
-        columns = np.empty((len(kernel_indices), m))
+        columns = np.empty((len(kernel_indices), m)) if out is None else out
         for position, index in enumerate(kernel_indices):
             kernel_id = self.layout.kernel_ids[index]
             values = self.dataset.variant_values(kernel_id.col)[rows]

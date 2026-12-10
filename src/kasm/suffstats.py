@@ -1130,13 +1130,11 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
     for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
         rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
         # The sweep reads column-major designs: one contiguous row per column.
-        design = np.concatenate(
-            [model._design(layout.burden_indices, None, rows).T]
-            + [
-                value._design([kernel], None, rows).T
-                for value, kernel, _ in new_columns
-            ]
-        )
+        n_base = len(layout.burden_indices)
+        design = np.empty((n_base + len(new_columns), rows.stop - rows.start))
+        model._design(layout.burden_indices, None, rows, out=design[:n_base])
+        for position, (value, kernel, _) in enumerate(new_columns, n_base):
+            value._design([kernel], None, rows, out=design[position : position + 1])
         diagonal = model._design(layout.diagonal_indices, None, rows)
         r_diag = np.empty(rows.stop - rows.start)
         data = dict(
