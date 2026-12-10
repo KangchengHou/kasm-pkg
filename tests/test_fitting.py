@@ -378,14 +378,16 @@ def test_exact_derivatives_match_finite_differences(monkeypatch, rtol):
     packed = _packed_covariances(burden_cov)
     weights = np.random.default_rng(2).normal(size=burden_beta.shape[1])
     variance = np.einsum("i,gij,j->g", weights, burden_cov, weights)
-    floored = variance < fitting.VARIANCE_RTOL * (diagonals @ (weights * weights))
+    floor = fitting.VARIANCE_RTOL * (diagonals @ (weights * weights))
+    floored = variance < floor
     assert floored.any() == (rtol is not None) and not floored.all()
 
     def derivatives(w):
         return _objective_derivatives(w, burden_beta, packed)
 
     value, gradient, hessian = derivatives(weights)
-    assert value == pytest.approx(total_chisq(burden_beta, burden_cov, weights))
+    expected = np.sum((burden_beta @ weights) ** 2 / np.maximum(variance, floor))
+    assert value == pytest.approx(expected)
     step = 1e-6
     units = np.eye(len(weights))
     numeric_gradient = [
@@ -641,6 +643,49 @@ def test_small_but_real_variance_is_still_usable():
     )
     assert 1e-6 < ratio < 1e-2, ratio
     assert np.isfinite(statistics["pvalue"][1])
+
+
+def test_a_score_along_a_null_direction_makes_no_pole():
+    """LD-panel mismatch can leave a score where its covariance has no variance.
+
+    Gene 2's covariance is singular and its beta has a part along the null
+    direction. The raw objective there rides the variance floor to a huge value;
+    the search must neither see that pole nor climb to it, and the other genes'
+    scores must not change at all.
+    """
+    from kasm.fitting import (
+        _in_covariance_range,
+        _local_maximum,
+        _objective_derivatives,
+        _packed_covariances,
+        _search_inputs,
+    )
+
+    burden_beta, burden_cov, _ = random_burden_inputs(n_genes=20, seed=41)
+    values, vectors = np.linalg.eigh(burden_cov[2])
+    values[0] = 0.0
+    burden_cov[2] = vectors @ np.diag(values) @ vectors.T
+    null_direction = vectors[:, 0]
+    burden_beta[2] += 0.05 * np.linalg.norm(burden_beta[2]) * null_direction
+
+    joint = burden_full_statistics(burden_beta, burden_cov, 1.0)["chisq"].sum()
+    raw_packed = _packed_covariances(burden_cov)
+    raw = _objective_derivatives(null_direction, burden_beta, raw_packed)[0]
+    assert raw > 1e3 * joint, "guard the premise: the raw objective has a pole"
+
+    assert total_chisq(burden_beta, burden_cov, null_direction) <= joint
+    inputs = _search_inputs(burden_beta, burden_cov)
+    _, climbed = _local_maximum(
+        null_direction, lambda w: _objective_derivatives(w, *inputs)
+    )
+    assert climbed <= joint
+    weights = optimal_1d_weights(burden_beta, burden_cov)
+    assert total_chisq(burden_beta, burden_cov, weights) <= joint
+
+    projected = _in_covariance_range(burden_beta, burden_cov)
+    others = np.arange(len(burden_beta)) != 2
+    np.testing.assert_array_equal(projected[others], burden_beta[others])
+    assert abs(projected[2] @ null_direction) < 1e-12 * np.linalg.norm(burden_beta[2])
 
 
 def test_non_finite_statistics_are_rejected_up_front():

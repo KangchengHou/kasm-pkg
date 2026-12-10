@@ -110,6 +110,34 @@ def burden_full_statistics(
     return {"chisq": chisq, "dof": dof, "pvalue": stats.chi2.sf(chisq, dof)}
 
 
+def _in_covariance_range(burden_beta, burden_cov):
+    """Each gene's burden scores without their part along its null directions.
+
+    The variance floor treats an eigen-direction of ``G_g`` whose variance is
+    below ``VARIANCE_RTOL`` times its scale, ``sum_i v_i^2 G_ii``, as roundoff.
+    ``b_g`` has covariance ``G_g / N``, so its part along such a direction is
+    roundoff too, or a mismatch between the LD panel and the summary statistics.
+    Left in, it sends ``(w'b_g)^2 / (w'G_g w)`` toward infinity as ``w`` nears the
+    direction, held back only by the floor, and the weight search finds that
+    pole. Dropping it leaves every gene's term bounded. A gene of full numerical
+    rank keeps its scores exactly.
+    """
+    eigenvalues, eigenvectors = np.linalg.eigh(burden_cov)
+    scales = np.einsum("gii,gij->gj", burden_cov, eigenvectors * eigenvectors)
+    null = eigenvalues <= VARIANCE_RTOL * scales
+    deficient = np.flatnonzero(null.any(axis=1))
+    projected = burden_beta.copy()
+    if deficient.size:
+        basis = eigenvectors[deficient] * null[deficient, None, :]
+        projected[deficient] -= np.einsum(
+            "gij,gkj,gk->gi", basis, basis, burden_beta[deficient]
+        )
+    # A column with no variance in a gene is null there exactly; rounding in the
+    # eigenvectors must not leave it a score that no variance can divide.
+    projected[np.einsum("gii->gi", burden_cov) == 0] = 0.0
+    return projected
+
+
 def _objective_derivatives(weights, burden_beta, packed):
     """Total chi-square with its gradient and exact Hessian.
 
@@ -305,8 +333,10 @@ def optimal_1d_weights(
     random_starts = [
         rng.standard_normal(n_burden)[live] for _ in range(n_random_starts)
     ]
-    burden_beta = np.ascontiguousarray(burden_beta[:, live])
     burden_cov = burden_cov[:, live][:, :, live]
+    burden_beta = np.ascontiguousarray(
+        _in_covariance_range(burden_beta[:, live], burden_cov)
+    )
     weights = np.zeros(n_burden)
     if live.sum() == 1:
         weights[live] = 1.0
@@ -337,21 +367,20 @@ def optimal_1d_weights(
 
 
 def total_chisq(burden_beta, burden_cov, weights) -> float:
-    """``sum_g (w'b_g)^2 / (w'G_g w)`` — the objective, for diagnostics."""
-    return _objective_derivatives(
-        weights,
-        np.ascontiguousarray(burden_beta, dtype=float),
-        _packed_covariances(np.asarray(burden_cov, dtype=float)),
-    )[0]
+    """``sum_g (w'b_g)^2 / (w'G_g w)`` as :func:`optimal_1d_weights` maximizes it."""
+    return _objective_derivatives(weights, *_search_inputs(burden_beta, burden_cov))[0]
 
 
 def total_chisq_gradient(burden_beta, burden_cov, weights) -> np.ndarray:
     """Gradient of :func:`total_chisq`, for convergence checks."""
-    return _objective_derivatives(
-        weights,
-        np.ascontiguousarray(burden_beta, dtype=float),
-        _packed_covariances(np.asarray(burden_cov, dtype=float)),
-    )[1]
+    return _objective_derivatives(weights, *_search_inputs(burden_beta, burden_cov))[1]
+
+
+def _search_inputs(burden_beta, burden_cov):
+    """The scores and packed covariances the weight search sees."""
+    burden_cov = np.asarray(burden_cov, dtype=float)
+    burden_beta = _in_covariance_range(np.asarray(burden_beta, dtype=float), burden_cov)
+    return np.ascontiguousarray(burden_beta), _packed_covariances(burden_cov)
 
 
 # ---------------------------------------------------------------------------
