@@ -124,7 +124,7 @@ covers each step, the LD matrix format, and examples on a 50-gene dataset.
 
 ## Reproducing UK Biobank height
 
-The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (242 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height and its enrichment in 20 structural annotations:
+The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (222 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height and its enrichment in 20 structural annotations:
 
 ```python
 import kasm
@@ -194,7 +194,7 @@ Measured on one CPU core:
 
 | Step | Time | Peak memory |
 |---|---|---|
-| Download (242 MB) | 6 s | 0.2 GB |
+| Download (222 MB) | 6 s | 0.2 GB |
 | Heritability (missense, random + fixed) | 1 min | 4 GB |
 | Enrichment statistics for 20 annotations | 11 min | 20 GB |
 | Enrichment fits (20 × random + fixed) | 2 min | 20 GB |
