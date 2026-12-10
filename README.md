@@ -132,15 +132,17 @@ import polars as pl
 from huggingface_hub import snapshot_download
 
 root = snapshot_download("kasm-pkg/ukb-height", repo_type="dataset")
-read = lambda name: pl.read_parquet(f"{root}/{name}.parquet")
 scores = ["constant", "polyphen", "esm", "alphamissense"]
-variants = read("variant_annots").filter(pl.col("variant_class") == "missense")
-variants = variants.join(read("sumstats"), on="variant", maintain_order="left")
+variants = (
+    pl.scan_parquet(f"{root}/variants.parquet")
+    .filter(pl.col("variant_class") == "missense")
+    .collect()
+)
 structure = ("primaryseq", "netsurfp", "g2p", "pioneer")
 annots = [c for c in variants.columns if c.split(".")[0] in structure]
 dataset = kasm.Dataset(
     variants.select("variant", "gene", "beta", "se", "af", *scores, *annots),
-    gene_df=read("gene_annots"),
+    gene_df=pl.read_parquet(f"{root}/gene_annots.parquet"),
     beta_col="beta",
     se_col="se",
     sample_size=variants["n"][0],
