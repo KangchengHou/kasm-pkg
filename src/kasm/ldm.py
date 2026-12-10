@@ -217,6 +217,32 @@ def _offsets(counts: np.ndarray) -> np.ndarray:
     return np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
 
 
+def _aligned_ldm(matrix: sps.csr_matrix, vector: np.ndarray, located) -> LDM:
+    """A stored block aligned to requested variants: row ``located[i]`` of the
+    block, or an identity row and column where it is -1 (off the panel)."""
+    located = np.asarray(located, dtype=np.intp)
+    usable = located >= 0
+    rows = located[usable]
+    if rows.size == 0:
+        return LDM.identity(len(located))
+    out_positions = np.flatnonzero(usable)
+    selected = matrix[rows, :][:, rows].tocoo()
+    off_panel = np.flatnonzero(~usable)
+    full = sps.csr_matrix(
+        (
+            np.concatenate((np.ones(off_panel.size), selected.data)),
+            (
+                np.concatenate((off_panel, out_positions[selected.row])),
+                np.concatenate((off_panel, out_positions[selected.col])),
+            ),
+        ),
+        shape=(len(located), len(located)),
+    )
+    full_vector = np.zeros(len(located))
+    full_vector[out_positions] = vector[rows]
+    return LDM(full, full_vector, n_covered=rows.size)
+
+
 # Messages for the compiled block checks' error codes.
 _BLOCK_ERRORS = {
     1: "invalid CSR row offsets in LDM matrix chunk",
@@ -261,6 +287,26 @@ class PanelBlocks:
             data=np.zeros(0),
             mean=np.zeros(0),
         )
+
+    def ldm(self, gene: int, rows: slice) -> LDM:
+        """Dataset gene ``gene``'s LD, whose variants are dataset rows ``rows``.
+
+        The same matrix as :meth:`LDMLoader.load_gene_ldm`, read from these
+        arrays instead of the panel file.
+        """
+        n = rows.stop - rows.start
+        block = int(self.block[gene])
+        if block < 0:
+            return LDM.identity(n)
+        first, last = self.row_offset[block], self.row_offset[block + 1]
+        size = int(last - first)
+        start = self.indptr_offset[block]
+        indptr = self.indptr[start : start + size + 1]
+        entries = slice(self.nnz_offset[block], self.nnz_offset[block] + indptr[-1])
+        matrix = sps.csr_matrix(
+            (self.data[entries], self.indices[entries], indptr), shape=(size, size)
+        )
+        return _aligned_ldm(matrix, self.mean[first:last], self.located[rows])
 
 
 @dataclass(frozen=True)
@@ -470,26 +516,7 @@ class LDMLoader:
             dtype=np.intp,
             count=len(requested),
         )
-        usable = located >= 0
-        rows = located[usable]
-        if rows.size == 0:
-            return LDM.identity(len(requested))
-        out_positions = np.flatnonzero(usable)
-        selected = matrix[rows, :][:, rows].tocoo()
-        off_panel = np.flatnonzero(~usable)
-        full = sps.csr_matrix(
-            (
-                np.concatenate((np.ones(off_panel.size), selected.data)),
-                (
-                    np.concatenate((off_panel, out_positions[selected.row])),
-                    np.concatenate((off_panel, out_positions[selected.col])),
-                ),
-            ),
-            shape=(len(requested), len(requested)),
-        )
-        full_vector = np.zeros(len(requested))
-        full_vector[out_positions] = vector[rows]
-        return LDM(full, full_vector, n_covered=rows.size)
+        return _aligned_ldm(matrix, vector, located)
 
     def _load_blocks(
         self, genes, variant_ids: pl.Series, gene_offset: np.ndarray

@@ -224,6 +224,9 @@ class Dataset:
         self._gene_columns = _float_columns(aligned_gene_df)
         self._genes = genes
         self._gene_slices = MappingProxyType(gene_slices)
+        self._gene_number = MappingProxyType(
+            {gene: number for number, gene in enumerate(genes)}
+        )
         self._variants_per_gene = MappingProxyType(
             {gene: rows.stop - rows.start for gene, rows in gene_slices.items()}
         )
@@ -309,6 +312,11 @@ class Dataset:
             raise KeyError(f"gene {gene!r} is not in this dataset")
         if self.ldm_source is None:
             return LDM.identity(self.variants_per_gene[gene])
+        # Once the panel is in memory, read the gene's block from it rather
+        # than from the file. A loop over every gene primes it with
+        # _panel_blocks(); one gene alone need not unpack the whole panel.
+        if self._blocks is not None:
+            return self._blocks.ldm(self._gene_number[gene], self._gene_slices[gene])
         loader = self._get_ldm_loader()
         if gene not in loader:
             logger.warning(
