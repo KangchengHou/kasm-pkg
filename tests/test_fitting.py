@@ -645,6 +645,26 @@ def test_small_but_real_variance_is_still_usable():
     assert np.isfinite(statistics["pvalue"][1])
 
 
+def test_genes_on_disjoint_columns_get_weights():
+    """Each gene's variants in one burden column, as in a small dataset.
+
+    The pooled start then has no variance in some gene's columns; that gene
+    says nothing about it, where 0/0 used to stop the search.
+    """
+    weights = optimal_1d_weights(
+        np.array([[1.0, 0.0], [0.0, 2.0], [0.5, 0.0]]),
+        np.array([np.diag([1.0, 0.0]), np.diag([0.0, 1.0]), np.diag([2.0, 0.0])]),
+    )
+    np.testing.assert_allclose(weights, [1.0, 1.0])
+    block = np.zeros((3, 3))
+    block[:2, :2] = [[1.0, 0.3], [0.3, 1.0]]
+    weights = optimal_1d_weights(
+        np.array([[1.0, 0.5, 0.0], [0.0, 0.0, 1.0]]),
+        np.array([block, np.diag([0.0, 0.0, 1.0])]),
+    )
+    assert np.isfinite(weights).all() and weights[2] != 0
+
+
 def test_a_score_along_a_null_direction_makes_no_pole():
     """LD-panel mismatch can leave a score where its covariance has no variance.
 

@@ -146,7 +146,8 @@ def _objective_derivatives(weights, burden_beta, packed):
     Each ``d_g`` is floored at ``VARIANCE_RTOL`` times :func:`_variance_scale`,
     which keeps the ratio bounded for near-singular directions; a gene on the
     floor takes the floor's derivatives, with ``diag(G_g)`` scaled by
-    ``VARIANCE_RTOL`` in place of ``G_g``.
+    ``VARIANCE_RTOL`` in place of ``G_g``. A gene with no variance at all along
+    ``w``, whose columns ``w`` leaves empty, adds nothing.
 
     ``packed`` holds each ``G_g``'s upper triangle row by row
     (:func:`_packed_covariances`).

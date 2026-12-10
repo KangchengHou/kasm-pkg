@@ -41,6 +41,9 @@ void burden_derivatives(const double* beta, const double* packed, int n_genes, i
       variance = floor;
       for (int i = 0, k = 0; i < B; k += B - i, ++i) u[i] = rtol * c[k] * w[i];
     }
+    // w lies on columns where this gene has no variance at all, and so no
+    // score: the gene says nothing about w.
+    if (!(variance > 0.0)) continue;
     const double ratio = projected / variance;
     const double squared = ratio * ratio;
     const double inverse = 2.0 / variance;
