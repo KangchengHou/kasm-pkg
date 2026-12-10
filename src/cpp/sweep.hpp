@@ -57,8 +57,10 @@ struct SweepData {
   const int32_t* partition = nullptr;  // per variant, gene-local codes; null for none
   const double* diag = nullptr;
   const double* annotation = nullptr;
-  // Panel chunks of these genes: rows [row_offset[g], row_offset[g + 1]) of
-  // mean, indptr from indptr_offset[g], entries from nnz_offset[g].
+  // Panel blocks: block b owns rows [row_offset[b], row_offset[b + 1]) of
+  // mean, indptr from indptr_offset[b], entries from nnz_offset[b]. Gene g
+  // reads block block[g], none when it is -1.
+  const int32_t* block = nullptr;
   const int64_t* row_offset = nullptr;
   const int64_t* indptr_offset = nullptr;
   const int64_t* nnz_offset = nullptr;

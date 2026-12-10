@@ -42,7 +42,7 @@ def _id_buffer(ids: pl.Series) -> tuple[bytes, np.ndarray]:
     """IDs as one UTF-8 buffer with n + 1 byte offsets; a null is empty."""
     offset = np.zeros(len(ids) + 1, dtype=np.int64)
     np.cumsum(ids.str.len_bytes().fill_null(0).to_numpy(), out=offset[1:])
-    return ids.str.join("").item().encode(), offset
+    return ids.str.join("").cast(pl.Binary).item(), offset
 
 
 def _check_variant_ids(ids: pl.Series) -> tuple[bytes, np.ndarray]:

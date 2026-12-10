@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from zipfile import ZipFile
 
 import numpy as np
 import polars as pl
@@ -12,7 +13,7 @@ from conftest import write_ldm
 
 import kasm
 from kasm.dataset import Dataset, parse_variant_ids
-from kasm.ldm import LDM, LDMLoader
+from kasm.ldm import LDM, LDMLoader, _pack_chunk
 
 # ---------------------------------------------------------------------------
 # Variant IDs
@@ -512,6 +513,36 @@ def test_empty_panel_falls_back_to_identity(synthetic, tmp_path):
     ldm = LDMLoader(path).load_gene_ldm("GENE", ["1:1000:A:G", "1:2000:C:T"])
     np.testing.assert_array_equal(ldm.toarray(), np.eye(2))
     assert ldm.n_covered == 0
+
+
+def test_datasets_on_one_panel_share_its_blocks(synthetic_ldm_path):
+    first, second = (
+        _dataset_from_rows([(variant, "GENE_A")], ldm=synthetic_ldm_path)
+        for variant in ("1:1000:A:G", "1:2000:C:T")
+    )
+    blocks = first._panel_blocks(), second._panel_blocks()
+    assert blocks[0].data is blocks[1].data
+    assert not blocks[0].data.flags.writeable
+    np.testing.assert_array_equal(blocks[0].located, [0])
+    np.testing.assert_array_equal(blocks[1].located, [1])
+
+
+def test_a_bad_panel_block_fails_only_datasets_that_use_it(tmp_path):
+    path = tmp_path / "panel.ldm"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("matrix/BAD.bin", _pack_chunk(sps.csr_matrix([[np.nan]]), [0]))
+        archive.writestr("matrix/GOOD.bin", _pack_chunk(sps.eye(1), [0.0]))
+        archive.writestr("meta/genes.txt", b"BAD\nGOOD")
+        archive.writestr(
+            "meta/gene_byte_offsets.i8", np.array([0, 10, 20], "<i8").tobytes()
+        )
+        archive.writestr("meta/variant_ids.txt", b"1:1000:A:G1:2000:C:T")
+
+    good = _dataset_from_rows([("1:2000:C:T", "GOOD")], ldm=path)
+    np.testing.assert_array_equal(good._panel_blocks().located, [0])
+    bad = _dataset_from_rows([("1:1000:A:G", "BAD")], ldm=path)
+    with pytest.raises(ValueError, match="non-finite values for 'BAD'"):
+        bad._panel_blocks()
 
 
 def test_closing_a_dataset_releases_the_panel(synthetic, synthetic_ldm_path):

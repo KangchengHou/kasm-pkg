@@ -18,6 +18,7 @@ def inject_ld(monkeypatch, dataset, ldm_of_gene):
 
     blocks = PanelBlocks(
         located=np.concatenate([np.arange(n, dtype=np.int32) for n in sizes]),
+        block=np.arange(len(sizes), dtype=np.int32),
         row_offset=offsets(sizes),
         indptr_offset=offsets([n + 1 for n in sizes]),
         nnz_offset=offsets([matrix.nnz for matrix in matrices]),

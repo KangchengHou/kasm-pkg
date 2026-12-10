@@ -184,9 +184,13 @@ void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only) {
     data.annotation = annotation.data();
     data.n_annot = static_cast<int>(annotation.shape(0));
   }
-  data.row_offset = sized<Ints>(data_in, "row_offset", genes + 1, false);
-  data.indptr_offset = sized<Ints>(data_in, "indptr_offset", genes + 1, false);
-  data.nnz_offset = sized<Ints>(data_in, "nnz_offset", genes + 1, false);
+  Ints row_offset = nb::cast<Ints>(data_in["row_offset"]);
+  if (row_offset.size() < 1) throw std::invalid_argument("invalid panel block offsets");
+  const std::size_t blocks = row_offset.size() - 1;
+  data.block = sized<Int32s>(data_in, "block", genes, false);
+  data.row_offset = row_offset.data();
+  data.indptr_offset = sized<Ints>(data_in, "indptr_offset", blocks + 1, false);
+  data.nnz_offset = sized<Ints>(data_in, "nnz_offset", blocks + 1, false);
   Int32s indptr = nb::cast<Int32s>(data_in["indptr"]);
   Int32s indices = nb::cast<Int32s>(data_in["indices"]);
   Doubles values = nb::cast<Doubles>(data_in["data"]);
@@ -195,12 +199,19 @@ void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only) {
   data.indices = indices.data();
   data.data = values.data();
   data.mean = mean.data();
-  // Panel blocks must lie inside the concatenated buffers, and every variant's
-  // panel row inside its gene's block.
+  // The blocks genes read must lie inside the concatenated buffers, and every
+  // variant's panel row inside its gene's block.
   for (std::size_t g = 0; g < genes; ++g) {
-    const std::int64_t r0 = data.row_offset[g], r1 = data.row_offset[g + 1];
-    const std::int64_t p0 = data.indptr_offset[g], z0 = data.nnz_offset[g];
-    if (r1 < r0 || r1 > static_cast<std::int64_t>(mean.size()) || p0 < 0 ||
+    const std::int32_t b = data.block[g];
+    if (b < 0) {
+      for (std::int64_t i = data.gene_offset[g]; i < data.gene_offset[g + 1]; ++i)
+        if (data.located[i] >= 0) throw std::invalid_argument("panel row out of range");
+      continue;
+    }
+    if (static_cast<std::size_t>(b) >= blocks) throw std::invalid_argument("invalid panel block");
+    const std::int64_t r0 = data.row_offset[b], r1 = data.row_offset[b + 1];
+    const std::int64_t p0 = data.indptr_offset[b], z0 = data.nnz_offset[b];
+    if (r0 < 0 || r1 < r0 || r1 > static_cast<std::int64_t>(mean.size()) || p0 < 0 ||
         p0 + (r1 - r0) + 1 > static_cast<std::int64_t>(indptr.size()))
       throw std::invalid_argument("invalid panel block offsets");
     const std::int64_t n_panel = r1 - r0;

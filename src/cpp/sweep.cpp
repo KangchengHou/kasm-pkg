@@ -231,8 +231,10 @@ class GeneSweep {
 
   // Aligned, scaled sparse rows of D S D and the scaled mean m = D v.
   void align(int g, int n, int64_t off, Scratch& w) const {
-    const int64_t r0 = d_.row_offset[g];
-    const int n_panel = static_cast<int>(d_.row_offset[g + 1] - r0);
+    // A gene without a block has every variant off the panel.
+    const int b = std::max(d_.block[g], 0);
+    const int64_t r0 = d_.row_offset[b];
+    const int n_panel = d_.block[g] < 0 ? 0 : static_cast<int>(d_.row_offset[b + 1] - r0);
     w.inv.assign(n_panel, -1);
     for (int i = 0; i < n; ++i)
       if (d_.located[off + i] >= 0) w.inv[d_.located[off + i]] = i;
@@ -240,8 +242,8 @@ class GeneSweep {
     w.col.clear();
     w.val.clear();
     w.md.assign(n, 0.0);
-    const int32_t* indptr = d_.indptr + d_.indptr_offset[g];
-    const int64_t nnz0 = d_.nnz_offset[g];
+    const int32_t* indptr = d_.indptr + d_.indptr_offset[b];
+    const int64_t nnz0 = d_.nnz_offset[b];
     for (int i = 0; i < n; ++i) {
       const double di = d_.scale[off + i];
       const int r = d_.located[off + i];

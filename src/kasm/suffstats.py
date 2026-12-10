@@ -1312,9 +1312,10 @@ def _gene_chunks(gene_offset, n_variants):
 def _sweep_ld(blocks, g0, g1, rows):
     return dict(
         located=blocks.located[rows],
-        row_offset=blocks.row_offset[g0 : g1 + 1],
-        indptr_offset=blocks.indptr_offset[g0 : g1 + 1],
-        nnz_offset=blocks.nnz_offset[g0 : g1 + 1],
+        block=blocks.block[g0:g1],
+        row_offset=blocks.row_offset,
+        indptr_offset=blocks.indptr_offset,
+        nnz_offset=blocks.nnz_offset,
         indptr=blocks.indptr,
         indices=blocks.indices,
         data=blocks.data,
