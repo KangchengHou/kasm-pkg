@@ -178,6 +178,7 @@ def simulate_sumstats(model, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     betahat = np.zeros(values.shape)
     started = time.perf_counter()
     genes = model.dataset.genes
+    model.dataset._panel_blocks()  # every gene's LD, unpacked once
     deficient = largest = 0
     for position, gene in enumerate(genes, start=1):
         rows = model.dataset.gene_slice(gene)
