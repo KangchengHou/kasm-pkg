@@ -111,35 +111,39 @@ bool gram_solve(const std::vector<double>& system, const std::vector<double>& ri
   std::vector<double>& scale = w.scale;
   scale.resize(n);
   for (int i = 0; i < n; ++i) scale[i] = std::sqrt(system[at(i, i, n)]);
-  std::vector<double>& normalized = w.normalized;
-  normalized.resize(static_cast<std::size_t>(n) * n);
-  for (int i = 0; i < n; ++i) {
-    const double si = scale[i];
-    const double* src = system.data() + static_cast<std::size_t>(i) * n;
-    double* dst = normalized.data() + static_cast<std::size_t>(i) * n;
-    for (int j = 0; j < n; ++j) dst[j] = src[j] / (si * scale[j]);
-  }
+  // The normalized system, and its 1-norm: being symmetric, its largest row
+  // sum. It is factored in place, and rebuilt for the exact path.
+  auto normalize = [&](std::vector<double>& out) {
+    out.resize(static_cast<std::size_t>(n) * n);
+    double norm1 = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const double si = scale[i];
+      const double* src = system.data() + static_cast<std::size_t>(i) * n;
+      double* dst = out.data() + static_cast<std::size_t>(i) * n;
+      double sum = 0.0;
+      for (int j = 0; j < n; ++j) {
+        dst[j] = src[j] / (si * scale[j]);
+        sum += std::abs(dst[j]);
+      }
+      norm1 = std::max(norm1, sum);
+    }
+    return norm1;
+  };
   solution.resize(n);
   for (int i = 0; i < n; ++i) solution[i] = right[i] / scale[i];
 
   // Fast path: a successful Cholesky whose estimated condition number is far
   // below both the warning level (1e10) and numerical rank deficiency
   // (about 1 / (n eps)) proves full rank without an SVD.
-  w.chol = normalized;
+  const double norm1 = normalize(w.chol);
   bool factored = cholesky_upper(w.chol.data(), n);
   bool exact = !factored;
   if (factored) {
-    // The matrix is symmetric, so its 1-norm is the largest row sum.
-    double norm1 = 0.0;
-    for (int i = 0; i < n; ++i) {
-      const double* row = normalized.data() + static_cast<std::size_t>(i) * n;
-      double sum = 0.0;
-      for (int j = 0; j < n; ++j) sum += std::abs(row[j]);
-      norm1 = std::max(norm1, sum);
-    }
     const double condition = norm1 * cholesky_inverse_norm1_estimate(w.chol.data(), n, w.estimate);
     exact = !(condition < 1e7);
   }
+  std::vector<double>& normalized = w.normalized;
+  if (exact) normalize(normalized);
   if (exact) {
     // numpy.linalg.matrix_rank and cond use singular values; for a symmetric
     // matrix these are the absolute eigenvalues.
