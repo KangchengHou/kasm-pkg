@@ -357,35 +357,61 @@ class GeneSweep {
     }
   }
 
-  // sum over all partition pairs of C_ab[e, f] C_cd[e, f].
-  double frob(int a, int b, int c, int dcol, int E, int nk, const Scratch& w) const {
-    const int p1 = pairs_(a, b), p2 = pairs_(c, dcol);
-    const double* x1 = w.X.data() + static_cast<std::size_t>(p1) * nk;
-    const double* x2 = w.X.data() + static_cast<std::size_t>(p2) * nk;
-    const bool t1 = a > b, t2 = c > dcol;
-    double sum = 0.0;
-    if (t1 == t2) {
-      for (int k = 0; k < nk; ++k) sum += x1[k] * x2[k];
-    } else {
-      // Exactly one block is read transposed: pair key k with its transpose.
-      const int* kt = w.key_t.data();
-      if (t1)
-        for (int k = 0; k < nk; ++k) sum += x1[kt[k]] * x2[k];
-      else
-        for (int k = 0; k < nk; ++k) sum += x1[k] * x2[kt[k]];
+  // Burden-pair value c1 c2 / 2 (frob(p1, p2, q1, q2) + frob(p1, q2, q1, p2)),
+  // where frob(a, b, c, d) sums C_ab[e, f] C_cd[e, f] over all partition
+  // pairs. Linked pairs are stored in X; an unlinked pair holds a_a[e] a_b[f],
+  // so the unlinked part of both terms is the same A_ac A_bd minus its linked
+  // share: it is computed once, and one pass over the linked keys forms both
+  // stored sums. Each sum keeps its own order, so the values are those of two
+  // separate passes.
+  double burden_pair(int p1, int q1, int p2, int q2, int E, int nk, const Scratch& w) const {
+    const double* xa = w.X.data() + static_cast<std::size_t>(pairs_(p1, p2)) * nk;
+    const double* xb = w.X.data() + static_cast<std::size_t>(pairs_(q1, q2)) * nk;
+    const double* xc = w.X.data() + static_cast<std::size_t>(pairs_(p1, q2)) * nk;
+    const double* xd = w.X.data() + static_cast<std::size_t>(pairs_(q1, p2)) * nk;
+    // A block stored for (b, a) with a > b is read transposed; when both
+    // blocks of a term are, neither needs to be.
+    const int first = transposed(p1 > p2, q1 > q2);
+    const int second = transposed(p1 > q2, q1 > p2);
+    double s1 = 0.0, s2 = 0.0;
+    switch (first * 3 + second) {
+      case 0: dots<0, 0>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 1: dots<0, 1>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 2: dots<0, 2>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 3: dots<1, 0>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 4: dots<1, 1>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 5: dots<1, 2>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 6: dots<2, 0>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      case 7: dots<2, 1>(xa, xb, xc, xd, nk, w, s1, s2); break;
+      default: dots<2, 2>(xa, xb, xc, xd, nk, w, s1, s2); break;
     }
     if (nk < E * E) {
-      // Unlinked partition pairs hold only a_a[e] a_b[f].
-      const double* aa = w.a.data() + static_cast<std::size_t>(a) * E;
-      const double* ab = w.a.data() + static_cast<std::size_t>(b) * E;
-      const double* ac = w.a.data() + static_cast<std::size_t>(c) * E;
-      const double* ad = w.a.data() + static_cast<std::size_t>(dcol) * E;
+      const double* ap = w.a.data() + static_cast<std::size_t>(p1) * E;
+      const double* aq = w.a.data() + static_cast<std::size_t>(q1) * E;
+      const double* ar = w.a.data() + static_cast<std::size_t>(p2) * E;
+      const double* as = w.a.data() + static_cast<std::size_t>(q2) * E;
+      const int* ke = w.key_e.data();
+      const int* kf = w.key_f.data();
       double linked = 0.0;
-      for (int k = 0; k < nk; ++k)
-        linked += (aa[w.key_e[k]] * ac[w.key_e[k]]) * (ab[w.key_f[k]] * ad[w.key_f[k]]);
-      sum += w.A[pairs_(a, c)] * w.A[pairs_(b, dcol)] - linked;
+      for (int k = 0; k < nk; ++k) linked += (ap[ke[k]] * aq[ke[k]]) * (ar[kf[k]] * as[kf[k]]);
+      const double unlinked = w.A[pairs_(p1, q1)] * w.A[pairs_(p2, q2)] - linked;
+      s1 += unlinked;
+      s2 += unlinked;
     }
-    return sum;
+    return s1 + s2;
+  }
+
+  // 0: read both blocks as stored; 1: the first transposed; 2: the second.
+  static int transposed(bool t1, bool t2) { return t1 == t2 ? 0 : t1 ? 1 : 2; }
+
+  template <int M1, int M2>
+  static void dots(const double* xa, const double* xb, const double* xc, const double* xd,
+                   int nk, const Scratch& w, double& s1, double& s2) {
+    const int* kt = w.key_t.data();
+    for (int k = 0; k < nk; ++k) {
+      s1 += xa[M1 == 1 ? kt[k] : k] * xb[M1 == 2 ? kt[k] : k];
+      s2 += xc[M2 == 1 ? kt[k] : k] * xd[M2 == 2 ? kt[k] : k];
+    }
   }
 
   double low_rank_trace(int p, int q, int E, int nk, const Scratch& w) const {
@@ -405,8 +431,7 @@ class GeneSweep {
     const int nd = d_.n_diag, np = pairs_.size();
     if (kind1 == 0 && kind2 == 0) {
       const int p1 = K.p[k1], q1 = K.q[k1], p2 = K.p[k2], q2 = K.q[k2];
-      return K.c[k1] * K.c[k2] / 2 *
-             (frob(p1, p2, q1, q2, E, nk, w) + frob(p1, q2, q1, p2, E, nk, w));
+      return K.c[k1] * K.c[k2] / 2 * burden_pair(p1, q1, p2, q2, E, nk, w);
     }
     if (kind1 != 0 && kind2 != 0) {
       const int d1 = K.p[k1], d2 = K.p[k2];
