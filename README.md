@@ -124,7 +124,7 @@ covers each step, the LD matrix format, and examples on a 50-gene dataset.
 
 ## Reproducing UK Biobank height
 
-The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (222 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height and its enrichment in 20 structural annotations:
+The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (223 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height and its enrichment in 20 structural annotations:
 
 ```python
 import kasm
@@ -138,8 +138,32 @@ variants = (
     .filter(pl.col("variant_class") == "missense")
     .collect()
 )
-structure = ("primaryseq", "netsurfp", "g2p", "pioneer")
-annots = [c for c in variants.columns if c.split(".")[0] in structure]
+annots = [
+    # Primary sequence
+    "large_volume_changing",
+    "hydrophobicity_disrupting",
+    "charge_reversing",
+    # Secondary motif
+    "most_disordered",
+    "coil",
+    "alpha_helix",
+    "beta_sheet",
+    "transmembrane",
+    # Tertiary folding
+    "monomer_buried",
+    "nonbonded_interaction_intrachain",
+    "hydrogen_bond_intrachain",
+    "salt_bridge",
+    "disulfide_bond",
+    # Protein complex
+    "nonbonded_interaction_interchain",
+    "hydrogen_bond_interchain",
+    "pdb_supported_interface",
+    "homology_inferred_interface",
+    "pioneer_medium",
+    "pioneer_high",
+    "pioneer_very_high",
+]
 dataset = kasm.Dataset(
     variants.select("variant", "gene", "beta", "se", "af", *scores, *annots),
     gene_df=pl.read_parquet(f"{root}/gene_annots.parquet"),
@@ -176,6 +200,7 @@ enrich = kasm.Model(dataset, model.options)
 enrich.compute_suffstats(extra_enrich_cols=annots)
 enrich.compute_jk_suffstats(exclude_genes=signif)
 init = {q: random_fit.gene_coef_dict[q] for q in ["q1", "q2", "q3", "q4", "q5"]}
+rows = []
 for annot in annots:
     _, rand = kasm.fit_random_effects(
         enrich, extra_enrich_col=annot, init_gene_coef=init
@@ -183,18 +208,19 @@ for annot in annots:
     _, fixed = kasm.fit_fixed_effects(
         enrich, extra_enrich_col=annot, include_genes=signif
     )
-    print(
-        f"{annot:42} random {rand.enrichment():5.2f} (SE {rand.enrichment_se():.2f})"
-        f"  fixed {fixed.enrichment():5.2f} (SE {fixed.enrichment_se():.2f})"
-    )
-# paper: netsurfp.buried random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
+    rows.append([annot, rand.enrichment(), rand.enrichment_se()])
+    rows[-1] += [fixed.enrichment(), fixed.enrichment_se()]
+columns = ["annotation", "random", "random_se", "fixed", "fixed_se"]
+with pl.Config(tbl_rows=-1, float_precision=2, fmt_str_lengths=40):
+    print(pl.DataFrame(rows, schema=columns, orient="row"))
+# paper, monomer_buried: random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
 ```
 
 Measured on one CPU core:
 
 | Step | Time | Peak memory |
 |---|---|---|
-| Download (222 MB) | 6 s | 0.2 GB |
+| Download (223 MB) | 6 s | 0.2 GB |
 | Heritability (missense, random + fixed) | 1 min | 4 GB |
 | Enrichment statistics for 20 annotations | 11 min | 20 GB |
 | Enrichment fits (20 × random + fixed) | 2 min | 20 GB |
