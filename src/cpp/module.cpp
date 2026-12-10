@@ -38,6 +38,16 @@ OutDoubles to_array(std::vector<double> values, std::vector<std::size_t> shape) 
   return OutDoubles(owned->data(), shape.size(), shape.data(), owner);
 }
 
+// The caller's own array, without implicit conversion: callers keep raw
+// pointers past the cast, which a converted copy would not outlive.
+template <class Array>
+Array exact(nb::handle value, const char* key) {
+  Array array;
+  if (!nb::try_cast<Array>(value, array, false))
+    throw std::invalid_argument(std::string("array ") + key + " has the wrong dtype or layout");
+  return array;
+}
+
 // models: list of dicts with totals, blocks and index metadata.
 nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles starts,
                   bool fix_gene_coef, int max_iter, double tol) {
@@ -47,7 +57,7 @@ nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles 
     nb::dict d = nb::borrow<nb::dict>(item);
     kasm::ModelInput m;
     auto get = [&](const char* key) {
-      Doubles array = nb::cast<Doubles>(d[key]);
+      Doubles array = exact<Doubles>(d[key], key);
       keep_alive.push_back(nb::borrow(d[key]));
       return array;
     };
@@ -134,7 +144,7 @@ nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles 
 
 // Arrays are borrowed from the caller, which keeps them alive for the call.
 // Every array's size is checked here, since the sweep writes through raw
-// pointers.
+// pointers, which outlive the cast (see exact).
 template <class Array>
 auto* sized(const nb::dict& d, const char* key, std::size_t expected, bool optional) {
   using Pointer = decltype(nb::cast<Array>(d[key]).data());
@@ -142,7 +152,7 @@ auto* sized(const nb::dict& d, const char* key, std::size_t expected, bool optio
     if (optional) return static_cast<Pointer>(nullptr);
     throw std::invalid_argument(std::string("missing sweep array ") + key);
   }
-  Array array = nb::cast<Array>(d[key]);
+  Array array = exact<Array>(d[key], key);
   if (array.size() != expected)
     throw std::invalid_argument(std::string("sweep array ") + key + " has the wrong size");
   return array.data();
@@ -180,7 +190,7 @@ void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only) {
   data.owner = sized<Int32s>(data_in, "owner", data.n_cols, false);
   data.partition = sized<Int32s>(data_in, "partition", rows, true);
   if (data_in.contains("annotation") && !data_in["annotation"].is_none()) {
-    Doubles annotation = nb::cast<Doubles>(data_in["annotation"]);
+    Doubles annotation = exact<Doubles>(data_in["annotation"], "annotation");
     if (annotation.ndim() != 2 || annotation.shape(1) != rows)
       throw std::invalid_argument("sweep annotations must cover every variant");
     data.annotation = annotation.data();
