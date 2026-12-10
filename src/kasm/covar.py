@@ -103,12 +103,19 @@ def _validate_covar_kernel(
         raise ValueError(f"covar kernel {name!r} for {gene!r} must be nonnegative")
     if np.any(kernel.data != 1):
         raise ValueError(f"covar kernel {name!r} for {gene!r} must be binary")
-    if np.any(kernel.diagonal() != 0):
+    rows = np.repeat(np.arange(size), np.diff(kernel.indptr))
+    if np.any(rows == kernel.indices):
         raise ValueError(f"covar kernel {name!r} for {gene!r} must have zero diagonal")
-    difference = kernel - kernel.T
-    if difference.nnz and np.max(np.abs(difference.data)) > 1e-12:
+    # Binary and canonical, so symmetric exactly when the transpose has the
+    # same pattern.
+    transpose = kernel.T.tocsr()
+    transpose.sort_indices()
+    if not (
+        np.array_equal(transpose.indptr, kernel.indptr)
+        and np.array_equal(transpose.indices, kernel.indices)
+    ):
         raise ValueError(f"covar kernel {name!r} for {gene!r} must be symmetric")
-    if support is not None and kernel[np.flatnonzero(~support)].nnz:
+    if support is not None and not support[rows].all():
         raise ValueError(
             f"covar kernel {name!r} for {gene!r} has entries outside its "
             "kernel group support"
