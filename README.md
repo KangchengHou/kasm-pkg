@@ -19,7 +19,7 @@ describes the methodology and applications in detail.
 pip install kasm-pkg   # or: uv add kasm-pkg
 ```
 
-KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14.
+KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14. Prebuilt wheels cover Linux (x86_64 and arm64, glibc) and macOS on Apple silicon for Python 3.12 and later; other platforms build KASM's C++ core from source, which needs a C++17 compiler.
 
 ## Quick start
 
@@ -121,6 +121,111 @@ To run KASM on your own data:
 
 The [documentation](https://github.com/KangchengHou/kasm-pkg/blob/main/DOCS.md)
 covers each step, the LD matrix format, and examples on a 50-gene dataset.
+
+## Reproducing height analysis
+
+The Hugging Face dataset [`kasm-pkg/ukb-height`](https://huggingface.co/datasets/kasm-pkg/ukb-height) (198 MB, non-commercial use; currently private) holds Genebass height summary statistics, missense scores and structural annotations, gene constraint bins, and UK Biobank in-sample LD. This reproduces the paper's missense heritability for height and its enrichment in 20 structural annotations:
+
+```python
+import kasm
+import polars as pl
+from huggingface_hub import snapshot_download
+
+root = snapshot_download("kasm-pkg/ukb-height", repo_type="dataset")
+scores = ["constant", "polyphen", "esm", "alphamissense"]
+variants = (
+    pl.scan_parquet(f"{root}/variants.parquet")
+    .filter(pl.col("variant_class") == "missense")
+    .collect()
+)
+annots = [
+    # Primary sequence
+    "volume_change",
+    "hydrophobicity_change",
+    "charge_reversal",
+    # Secondary motif
+    "disordered",
+    "coil",
+    "helix",
+    "sheet",
+    "transmembrane",
+    # Tertiary folding
+    "buried",
+    "intra_nonbonded",
+    "intra_hbond",
+    "salt_bridge",
+    "disulfide",
+    # Protein complex
+    "inter_nonbonded",
+    "inter_hbond",
+    "interface_pdb",
+    "interface_homology",
+    "pioneer_medium",
+    "pioneer_high",
+    "pioneer_very_high",
+]
+dataset = kasm.Dataset(
+    variants.select("variant", "gene", "beta", "se", "af", *scores, *annots),
+    gene_df=pl.read_parquet(f"{root}/genes.parquet"),
+    beta_col="beta",
+    se_col="se",
+    sample_size=variants["n"][0],
+    ldm=f"{root}/exome.ldm",
+)
+model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        maf_col="af",
+        maf_bins={"ultrarare": (0, 1e-5), "rare": (1e-5, 1e-4), "lf": (1e-4, 1)},
+        gene_annot_cols=["q1", "q2", "q3", "q4", "q5"],
+        burden_cols=scores,
+        burden_by_maf=True,
+        overdispersion_cols=["constant"],
+        overdispersion_by_maf=True,
+    ),
+).compute_suffstats()
+
+# Significant genes (burden test, Bonferroni) enter as fixed effects.
+tests = model.compute_gene_pvalue(method="burden_1d")
+signif = tests.filter(pl.col("pvalue") < 0.05 / len(tests))["gene"].to_list()
+random_fit = kasm.fit_random_effects(model, exclude_genes=signif)
+fixed_fit = kasm.fit_fixed_effects(model, include_genes=signif, method="burden")
+hsq, hsq_se = kasm.combine_mixed_effects(random_fit=random_fit, fixed_fit=fixed_fit)
+print(f"missense h2 = {hsq:.4f} (SE {hsq_se:.4f})")  # paper: 0.0311 (SE 0.0014)
+
+# Enrichment of missense h2 in 20 structural annotations, relative to their
+# share of heterozygosity: random effects on subthreshold genes, fixed effects
+# on significant genes.
+enrich = kasm.Model(dataset, model.options)
+enrich.compute_suffstats(extra_enrich_cols=annots)
+enrich.compute_jk_suffstats(exclude_genes=signif)
+init = {q: random_fit.gene_coef_dict[q] for q in ["q1", "q2", "q3", "q4", "q5"]}
+rows = []
+for annot in annots:
+    _, rand = kasm.fit_random_effects(
+        enrich, extra_enrich_col=annot, init_gene_coef=init
+    )
+    _, fixed = kasm.fit_fixed_effects(
+        enrich, extra_enrich_col=annot, include_genes=signif
+    )
+    rows.append([annot, rand.enrichment(), rand.enrichment_se()])
+    rows[-1] += [fixed.enrichment(), fixed.enrichment_se()]
+columns = ["annotation", "random", "random_se", "fixed", "fixed_se"]
+with pl.Config(tbl_rows=-1, float_precision=2):
+    print(pl.DataFrame(rows, schema=columns, orient="row"))
+# paper, buried: random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
+```
+
+Measured on one CPU core:
+
+| Step | Time | Peak memory |
+|---|---|---|
+| Download (198 MB) | 7 s | 0.3 GB |
+| Heritability (missense, random + fixed) | 14 s | 3.2 GB |
+| Enrichment statistics for 20 annotations | 14 s | 5.4 GB |
+| Enrichment fits (20 × random + fixed) | 16 s | 5.4 GB |
+
+pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`.
 
 ## Performance
 
