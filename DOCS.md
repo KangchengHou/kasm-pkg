@@ -489,7 +489,10 @@ from_file = kasm.fit_random_effects(loaded, n_jk_blocks=10)
    variant table.
 4. **Extensions.** Enrichment and covar extensions are `ExtSuffStats` entries
    in the parents' `burden_extensions` and `covar_extensions`. Fitting selects
-   one extension and assembles the augmented system internally.
+   one extension and assembles the augmented system internally. Without
+   within-gene groups, a per-gene burden extension's `pair_trace` holds only
+   its diagonal-kernel columns, since the burden grams give the rest;
+   `suffstats.with_burden_extension(column)` returns the full statistics.
 
 ## Enrichment
 

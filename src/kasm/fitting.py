@@ -533,22 +533,25 @@ def moment_solve(
 
 
 def annotation_weighted_sums(values, gene_annot, block_of_gene, n_blocks):
-    """Sum gene-major arrays and their binary-annotation contractions by block."""
+    """Sum gene-major arrays and their binary-annotation contractions by block.
+
+    Genes of a negative block are left out. Every block and channel sums its
+    genes in gene order, in one sparse product that reads each gene's values
+    once per nonzero channel.
+    """
     shape = values.shape[1:]
-    plain = np.zeros((n_blocks, *shape))
-    weighted = np.zeros((n_blocks, *shape, gene_annot.shape[1]))
-    for block in range(n_blocks):
-        rows = np.flatnonzero(block_of_gene == block)
-        if not rows.size:
-            continue
-        # A block of consecutive genes is read in place rather than copied.
-        contiguous = rows[-1] - rows[0] + 1 == rows.size
-        selected = values[rows[0] : rows[-1] + 1] if contiguous else values[rows]
-        plain[block] = selected.sum(axis=0)
-        weighted[block] = (
-            selected.reshape(len(rows), -1).T @ gene_annot[rows]
-        ).reshape(*shape, gene_annot.shape[1])
-    return plain, weighted
+    width = 1 + gene_annot.shape[1]
+    channels = np.column_stack((np.ones(len(gene_annot)), gene_annot))
+    gene, channel = np.nonzero(channels * (block_of_gene >= 0)[:, None])
+    spread = sps.csr_array(
+        (channels[gene, channel], (block_of_gene[gene] * width + channel, gene)),
+        shape=(n_blocks * width, len(values)),
+    )
+    size = int(np.prod(shape))
+    sums = (spread @ values.reshape(len(values), size)).reshape(n_blocks, width, size)
+    plain = np.ascontiguousarray(sums[:, 0]).reshape(n_blocks, *shape)
+    weighted = np.ascontiguousarray(np.moveaxis(sums[:, 1:], 1, -1))
+    return plain, weighted.reshape(n_blocks, *shape, width - 1)
 
 
 def annotation_block_sums(
