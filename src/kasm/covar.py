@@ -15,6 +15,7 @@ import numpy as np
 import scipy.sparse as sps
 
 from kasm import fitting
+from kasm._npz import read_npz
 
 
 @dataclass(frozen=True)
@@ -102,13 +103,13 @@ class CovarResult:
 
     @classmethod
     def load(cls, path) -> CovarResult:
-        with np.load(path, allow_pickle=False) as stored:
-            return cls(
-                point=stored["point"],
-                jk=stored["jk"],
-                n_genes=int(stored["n_genes"]),
-                n_pairs=int(stored["n_pairs"]),
-            )
+        stored = read_npz(path)
+        return cls(
+            point=stored["point"],
+            jk=stored["jk"],
+            n_genes=int(stored["n_genes"]),
+            n_pairs=int(stored["n_pairs"]),
+        )
 
 
 class _Kernel(NamedTuple):

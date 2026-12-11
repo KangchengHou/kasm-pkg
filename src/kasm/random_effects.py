@@ -21,6 +21,7 @@ import polars as pl
 
 from kasm import fitting
 from kasm._logging import logger
+from kasm._npz import read_npz
 
 
 @dataclass(frozen=True)
@@ -307,8 +308,7 @@ class RandomFit:
 
     @classmethod
     def load(cls, path) -> RandomFit:
-        with np.load(path, allow_pickle=False) as archive:
-            stored = {name: archive[name] for name in archive.files}
+        stored = read_npz(path)
         kernel_labels = tuple(stored["kernel_labels"].tolist())
         result = json.loads(str(stored["result_json"]))
         result["kernel_group_names"] = tuple(result["kernel_group_names"])

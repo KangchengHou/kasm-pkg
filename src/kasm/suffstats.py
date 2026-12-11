@@ -34,6 +34,7 @@ import numpy as np
 
 from kasm import _core
 from kasm._logging import logger
+from kasm._npz import read_npz
 from kasm.kernels import KernelLayout
 
 # ---------------------------------------------------------------------------
@@ -836,22 +837,22 @@ class SuffStats:
     @classmethod
     def load(cls, path) -> SuffStats:
         """Read the base and all compact extensions from one ``.npz``."""
-        with np.load(path, allow_pickle=False) as stored:
-            return cls(
-                pair_trace_upper=stored["pair_trace_upper"],
-                trace=stored["trace"],
-                quadform=stored["quadform"],
-                burden_cov_upper=stored["burden_cov_upper"],
-                burden_beta=stored["burden_beta"],
-                total_het=stored["total_het"],
-                n_variants=stored["n_variants"],
-                genes=tuple(stored["genes"].tolist()),
-                kernel_labels=tuple(stored["kernel_labels"].tolist()),
-                burden_labels=tuple(stored["burden_labels"].tolist()),
-                burden_extensions=_load_extensions(stored, "burden"),
-                covar_extensions=_load_extensions(stored, "covar"),
-                **_load_maf(stored),
-            )
+        stored = read_npz(path)
+        return cls(
+            pair_trace_upper=stored["pair_trace_upper"],
+            trace=stored["trace"],
+            quadform=stored["quadform"],
+            burden_cov_upper=stored["burden_cov_upper"],
+            burden_beta=stored["burden_beta"],
+            total_het=stored["total_het"],
+            n_variants=stored["n_variants"],
+            genes=tuple(stored["genes"].tolist()),
+            kernel_labels=tuple(stored["kernel_labels"].tolist()),
+            burden_labels=tuple(stored["burden_labels"].tolist()),
+            burden_extensions=_load_extensions(stored, "burden"),
+            covar_extensions=_load_extensions(stored, "covar"),
+            **_load_maf(stored),
+        )
 
 
 @dataclass(frozen=True)
@@ -996,24 +997,24 @@ class JKSuffStats:
     def load(cls, path, *, exclude_genes=None, n_jk_blocks=None):
         from kasm import fitting
 
-        with np.load(path, allow_pickle=False) as stored:
-            loaded = cls(
-                blocks={
-                    key: stored[f"block_{key}"] for key in fitting.ANNOTATION_BLOCK_KEYS
-                },
-                layout=_layout_from_dict(json.loads(str(stored["layout_json"]))),
-                genes=tuple(stored["genes"].tolist()),
-                excluded_genes=json.loads(str(stored["excluded_genes_json"])),
-                n_jk_blocks=int(stored["n_jk_blocks"]),
-                gene_blocks=stored["gene_blocks"],
-                sample_size=float(stored["sample_size"]),
-                gene_annot_names=tuple(stored["gene_annot_names"].tolist()),
-                kernel_options=json.loads(str(stored["kernel_options_json"])),
-                total_het=stored["total_het"],
-                burden_extensions=_load_extensions(stored, "burden"),
-                covar_extensions=_load_extensions(stored, "covar"),
-                **_load_maf(stored),
-            )
+        stored = read_npz(path)
+        loaded = cls(
+            blocks={
+                key: stored[f"block_{key}"] for key in fitting.ANNOTATION_BLOCK_KEYS
+            },
+            layout=_layout_from_dict(json.loads(str(stored["layout_json"]))),
+            genes=tuple(stored["genes"].tolist()),
+            excluded_genes=json.loads(str(stored["excluded_genes_json"])),
+            n_jk_blocks=int(stored["n_jk_blocks"]),
+            gene_blocks=stored["gene_blocks"],
+            sample_size=float(stored["sample_size"]),
+            gene_annot_names=tuple(stored["gene_annot_names"].tolist()),
+            kernel_options=json.loads(str(stored["kernel_options_json"])),
+            total_het=stored["total_het"],
+            burden_extensions=_load_extensions(stored, "burden"),
+            covar_extensions=_load_extensions(stored, "covar"),
+            **_load_maf(stored),
+        )
         loaded.validate_jk_shape(exclude_genes=exclude_genes, n_jk_blocks=n_jk_blocks)
         return loaded
 
