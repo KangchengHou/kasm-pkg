@@ -332,6 +332,24 @@ double row_square(const Grouping& p, int v) {
 // Gene g's window members and each one's ranges: the members of a group
 // form a run, and as position, start and reach do not decrease along it,
 // every range end moves forward with the member.
+// The first index from `at` on, below `end`, whose value fails `below`,
+// for values along which `below` holds on a prefix. A pointer that follows
+// a member usually moves a few steps, so it looks four ahead at once, with
+// loads that do not wait on each other and no branch on their values.
+template <class Below>
+inline int advance(const double* value, int at, int end, Below below) {
+  for (;;) {
+    if (at >= end) return at;
+    int steps = 0;
+    for (int k = 0; k < 4; ++k) {
+      const int i = std::min(at + k, end - 1);
+      steps += static_cast<int>((at + k < end) & below(value[i]));
+    }
+    at += steps;
+    if (steps < 4) return at;
+  }
+}
+
 void load_window(const CovarKernel& k, int64_t off, int n, Window& win) {
   win.rank.assign(n, -1);
   win.member.clear();
@@ -357,19 +375,20 @@ void load_window(const CovarKernel& k, int64_t off, int n, Window& win) {
     for (g1 = g0; g1 < m && win.group[g1] == win.group[g0];) ++g1;
     // Before a: the members whose reach passes a's position and whose
     // start does not; after it, those from its start up to its reach.
+    const double* position = win.position.data();
+    const double* start = win.start.data();
+    const double* reach = win.reach.data();
     int before = g0, upto = g0, from = g0, to = g0;
     for (int a = g0; a < g1; ++a) {
-      const double p = win.position[a];
-      while (before < a && win.reach[before] <= p) ++before;
-      while (upto < a && win.start[upto] <= p) ++upto;
-      from = std::max(from, a + 1);
-      while (from < g1 && win.position[from] < win.start[a]) ++from;
-      to = std::max(to, from);
-      while (to < g1 && win.position[to] < win.reach[a]) ++to;
+      const double p = position[a], s = start[a], r = reach[a];
+      before = advance(reach, before, a, [p](double x) { return x <= p; });
+      upto = advance(start, upto, a, [p](double x) { return x <= p; });
+      from = advance(position, std::max(from, a + 1), g1, [s](double x) { return x < s; });
+      to = advance(position, to, g1, [r](double x) { return x < r; });
       win.l0[a] = before;
       win.l1[a] = std::max(before, upto);
       win.r0[a] = from;
-      win.r1[a] = to;
+      win.r1[a] = std::max(from, to);
     }
   }
 }
