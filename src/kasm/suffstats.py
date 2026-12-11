@@ -181,39 +181,76 @@ def _aggregate_pair_rows(base, extension, kept, weights, blocks, n_blocks):
     if np.any((rank[p1] < 0) & (rank[q1] < 0)):
         raise ValueError("an added kernel must use an added burden column")
     n_burden = layout.n_burden
-    added_rows = extension.payload.burden_cov[kept]
-    whole = _extend_packed(base.burden_cov_upper[kept], added_rows, old, new, n_burden)
-    added_rows = added_rows.reshape(len(added_rows), -1)
-    n_channels = weights.shape[1]
-    moments = np.zeros((n_blocks, n_channels, added_rows.shape[1], whole.shape[1]))
-    nonzero = weights != 0
-    for block in range(n_blocks):
-        genes = np.flatnonzero(blocks == block)
-        for channel in range(n_channels):
-            rows = genes[nonzero[genes, channel]]
-            if rows.size:
-                moments[block, channel] = (
-                    added_rows[rows] * weights[rows, channel, None]
-                ).T @ whole[rows]
+    # The kept genes in block order, each block a run of rows in gene order,
+    # and the whole gram's packed columns as the base gram's then the added
+    # rows' with every column, added pairs once.
+    order = np.argsort(blocks, kind="stable")
+    bounds = np.searchsorted(blocks[order], np.arange(n_blocks + 1))
+    genes = np.flatnonzero(kept)[order]
+    added_grams = extension.payload.burden_cov[genes]
+    added_rows = added_grams.reshape(len(genes), -1)
+    base_rows = base.burden_cov_upper[genes]
+    row, column = (
+        np.repeat(np.arange(len(new)), n_burden),
+        np.tile(np.arange(n_burden), len(new)),
+    )
+    once = (rank[column] < 0) | (column >= new[row])
+    new_rows = added_grams[:, row[once], column[once]]
+    base_row, base_column = np.triu_indices(len(old))
+    columns = np.empty(packed_size(n_burden), dtype=np.intp)
+    columns[
+        np.r_[
+            _packed_positions(old[base_row], old[base_column], n_burden),
+            _packed_positions(new[row[once]], column[once], n_burden),
+        ]
+    ] = np.arange(len(columns))
 
-    def term(a, b, c, d):
-        # sum_g w_g G_ab G_cd with a or c an added column.
+    def entry(a, b, c, d):
+        # Where sum_g w_g G_ab G_cd, with a or c an added column, is among a
+        # block's moments of the added rows with the whole gram.
         swap = rank[a] < 0
         first, second = np.where(swap, c, a), np.where(swap, a, c)
         firsts, seconds = np.where(swap, d, b), np.where(swap, b, d)
-        return moments[
-            :,
-            :,
-            rank[first] * n_burden + firsts,
-            _packed_positions(second, seconds, n_burden),
+        return (rank[first] * n_burden + firsts) * len(columns) + columns[
+            _packed_positions(second, seconds, n_burden)
         ]
 
     shape = (len(added), len(kernels))
     p1, q1 = np.broadcast_to(p1[:, None], shape), np.broadcast_to(q1[:, None], shape)
     p2, q2 = np.broadcast_to(left, shape), np.broadcast_to(right, shape)
-    low = c1[:, None] * multiplier / 2 * (term(p1, p2, q1, q2) + term(p1, q2, q1, p2))
+    straight, crossed = entry(p1, p2, q1, q2), entry(p1, q2, q1, p2)
+    scale = (c1[:, None] * multiplier / 2)[:, :, None]
+    n_channels = weights.shape[1]
+    weights = weights[order]
+    nonzero = weights != 0
+    unit = bool(np.all(weights[nonzero] == 1.0))
+    # One block's moments at a time, channels last as in the pair rows.
+    moments = np.empty((added_rows.shape[1], len(columns), n_channels))
+    flat = moments.reshape(-1, n_channels)
+    low, other = np.empty((2, *shape, n_channels))
+    split = base_rows.shape[1]
     pair = np.zeros((n_blocks, len(added), layout.n_kernels, n_channels))
-    pair[:, :, kernels] = np.moveaxis(low, 1, -1)
+    for block in range(n_blocks):
+        start, stop = bounds[block], bounds[block + 1]
+        moments.fill(0.0)
+        for channel in range(n_channels):
+            selected = nonzero[start:stop, channel]
+            rows = (
+                slice(start, stop)
+                if selected.all()
+                else start + np.flatnonzero(selected)
+            )
+            if stop > start and selected.any():
+                factor = added_rows[rows]
+                if not unit:
+                    factor = factor * weights[rows, channel, None]
+                moments[:, :split, channel] = factor.T @ base_rows[rows]
+                moments[:, split:, channel] = factor.T @ new_rows[rows]
+        np.take(flat, straight, axis=0, out=low)
+        np.take(flat, crossed, axis=0, out=other)
+        np.add(low, other, out=low)
+        np.multiply(scale, low, out=low)
+        pair[block][:, kernels] = low
     return pair
 
 
@@ -1677,7 +1714,7 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                 groups[list(ext.layout.diagonal_indices)] if from_grams else groups
             )
             new_mask = gene_group_mask[:, new_groups]
-            enrich_ext = fitting.annotation_block_sums(
+            sums = fitting.annotation_block_sums(
                 pair_rows,
                 ext.trace * new_mask,
                 ext.quadform * new_mask,
@@ -1691,6 +1728,17 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                     retained_pairs,
                 ),
             )
+            # Block moments with the unweighted then the annotation sums last.
+            moments = {
+                field: np.concatenate(
+                    (sums[key + "0"][..., None], sums[key + "1"]), axis=-1
+                )
+                for field, key in (
+                    ("trace", "tr"),
+                    ("quadform", "qf"),
+                    ("pair_trace", "pt"),
+                )
+            }
             if from_grams:
                 weights = (
                     np.column_stack((np.ones(len(annot)), annot)) * support[:, None]
@@ -1703,10 +1751,8 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                     selected_blocks,
                     base.n_jk_blocks,
                 )
-                diagonal = list(ext.layout.diagonal_indices)
-                pair[:, :, diagonal, 0] = enrich_ext["pt0"]
-                pair[:, :, diagonal, 1:] = enrich_ext["pt1"]
-                enrich_ext["pt0"], enrich_ext["pt1"] = pair[..., 0], pair[..., 1:]
+                pair[:, :, list(ext.layout.diagonal_indices)] = moments["pair_trace"]
+                moments["pair_trace"] = pair
             keys = (
                 ("total_hsq_weights", "annot_hsq_weights")
                 if namespace == "burden"
@@ -1746,17 +1792,7 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                 )
             )
             result[namespace + "_extensions"][name] = ExtSuffStats(
-                **{
-                    field: np.concatenate(
-                        (enrich_ext[key + "0"][..., None], enrich_ext[key + "1"]),
-                        axis=-1,
-                    )
-                    for field, key in (
-                        ("trace", "tr"),
-                        ("quadform", "qf"),
-                        ("pair_trace", "pt"),
-                    )
-                },
+                **moments,
                 layout=ext.layout,
                 base_to_extended=ext.base_to_extended.copy(),
                 payload=payload,
