@@ -522,6 +522,43 @@ def test_save_load_round_trip_is_exact(synthetic_dataset, tmp_path):
     assert loaded.burden_labels == suffstats.burden_labels
 
 
+def test_save_load_keeps_burden_extension_pair_rows_compact(
+    synthetic_dataset, tmp_path
+):
+    from kasm.suffstats import _GramPairRows, _pair_rows
+
+    model = Model(synthetic_dataset, small_options())
+    model.compute_suffstats(extra_enrich_cols=["buried"])
+    original = model.suffstats
+    blocks = np.arange(original.n_genes) % 3
+    fresh = model.compute_jk_suffstats(
+        exclude_genes=[], gene_blocks=blocks, n_jk_blocks=3
+    )
+    path = tmp_path / "gene.npz"
+    original.save(path)
+    with np.load(path, allow_pickle=False) as stored:
+        assert "burden_extension_0_pair_trace" not in stored
+        assert "burden_extension_0_pair_trace_diagonal" in stored
+    model.suffstats = loaded = SuffStats.load(path)
+    extension = loaded.burden_extensions["buried"]
+    assert isinstance(extension.__dict__["_pair_rows"], _GramPairRows)
+    np.testing.assert_array_equal(
+        _pair_rows(extension), _pair_rows(original.burden_extensions["buried"])
+    )
+    restored = model.compute_jk_suffstats(
+        exclude_genes=[], gene_blocks=blocks, n_jk_blocks=3
+    )
+    expected, actual = (
+        fresh.burden_extensions["buried"],
+        restored.burden_extensions["buried"],
+    )
+    for key in ("pair_trace", "trace", "quadform"):
+        np.testing.assert_array_equal(getattr(actual, key), getattr(expected, key))
+    for key, value in vars(expected.payload).items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(getattr(actual.payload, key), value)
+
+
 def test_extension_assembly_scatter_supports_noncontiguous_mapping_and_no_genes():
     base = SuffStats(
         pair_trace_upper=np.array([[1.0, 2.0, 3.0]]),

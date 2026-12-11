@@ -597,17 +597,25 @@ def _save_extensions(stored, parent):
             prefix = f"{namespace}_extension_{position}_"
             for key in ("trace", "quadform", "base_to_extended"):
                 stored[prefix + key] = getattr(ext, key)
-            stored[prefix + "pair_trace"] = _pair_rows(ext)
+            rows = ext.__dict__["_pair_rows"]
+            if isinstance(rows, _GramPairRows):
+                # Only the diagonal columns: loading rebuilds the rest from grams.
+                stored[prefix + "pair_trace_diagonal"] = rows.diagonal
+            else:
+                stored[prefix + "pair_trace"] = rows
             stored[prefix + "layout_json"] = np.array(json.dumps(asdict(ext.layout)))
             for key, value in vars(ext.payload).items():
                 if value is not None:
                     stored[prefix + key] = np.asarray(value)
 
 
-def _load_extensions(stored, namespace):
+def _load_extensions(stored, namespace, grams=None):
+    """Read extensions; pair rows stored as diagonal columns are rebuilt from
+    the burden grams of ``grams``, the per-gene parent."""
     extensions = {}
     for position, name in enumerate(stored[namespace + "_extension_names"].tolist()):
         prefix = f"{namespace}_extension_{position}_"
+        diagonal = prefix + "pair_trace_diagonal"
         if namespace == "burden":
             payload = ExtraEnrichCols(
                 **{
@@ -629,8 +637,11 @@ def _load_extensions(stored, namespace):
         extensions[name] = ExtSuffStats(
             **{
                 key: stored[prefix + key]
-                for key in ("trace", "quadform", "pair_trace", "base_to_extended")
+                for key in ("trace", "quadform", "base_to_extended")
             },
+            pair_trace=_GramPairRows(stored[diagonal], grams)
+            if diagonal in stored
+            else stored[prefix + "pair_trace"],
             layout=_layout_from_dict(json.loads(str(stored[prefix + "layout_json"]))),
             payload=payload,
         )
@@ -777,7 +788,7 @@ class SuffStats:
         )
 
     def save(self, path) -> None:
-        """Write the base and all compact extensions to one compressed ``.npz``."""
+        """Write the base and all compact extensions to one ``.npz``."""
         payload = dict(
             pair_trace_upper=self.pair_trace_upper,
             trace=self.trace,
@@ -798,7 +809,7 @@ class SuffStats:
     def load(cls, path) -> SuffStats:
         """Read the base and all compact extensions from one ``.npz``."""
         with np.load(path, allow_pickle=False) as stored:
-            return cls(
+            base = cls(
                 pair_trace_upper=stored["pair_trace_upper"],
                 trace=stored["trace"],
                 quadform=stored["quadform"],
@@ -809,9 +820,12 @@ class SuffStats:
                 genes=tuple(stored["genes"].tolist()),
                 kernel_labels=tuple(stored["kernel_labels"].tolist()),
                 burden_labels=tuple(stored["burden_labels"].tolist()),
-                burden_extensions=_load_extensions(stored, "burden"),
-                covar_extensions=_load_extensions(stored, "covar"),
                 **_load_maf(stored),
+            )
+            return replace(
+                base,
+                burden_extensions=_load_extensions(stored, "burden", base),
+                covar_extensions=_load_extensions(stored, "covar", base),
             )
 
 
