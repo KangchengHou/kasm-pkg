@@ -547,7 +547,7 @@ def _group_projection(model, group_col, group_col2):
     """Compute selected additive moments directly, without pair matrices.
 
     Every gene's moments come from per-gene sums over its indicated variants,
-    formed for all genes at once.
+    formed for all genes at once from those variants' rows alone.
     """
     is_self = group_col == group_col2
     layout = model.layout
@@ -571,17 +571,34 @@ def _group_projection(model, group_col, group_col2):
     )
     starts = np.cumsum(sizes) - sizes
 
-    def per_gene(values):
-        return np.add.reduceat(values, starts, axis=0)
+    def indicated(mask):
+        """The indicated rows, each gene's count of them, and a function
+        summing values on those rows by gene."""
+        rows = np.flatnonzero(mask)
+        first = np.searchsorted(rows, starts)
+        counts = np.diff(first, append=len(rows))
+        occupied = counts > 0
 
-    na = per_gene(ma.astype(np.int64))
-    nb = per_gene(mb.astype(np.int64))
+        def per_gene(values):
+            sums = np.zeros((len(starts), *values.shape[1:]))
+            if rows.size:
+                sums[occupied] = np.add.reduceat(values, first[occupied], axis=0)
+            return sums
+
+        return rows, counts, per_gene
+
+    rows_a, na, per_gene = indicated(ma)
+    rows_b, nb, per_gene_b = (rows_a, na, per_gene) if is_self else indicated(mb)
     pairs = na * (na - 1) // 2 if is_self else na * nb
     has_pairs = pairs > 0
     table = np.zeros((len(starts), layout.n_kernels, 2 if is_self else 1))
-    burden = model.burden_wgts()
-    sum_a = per_gene(burden * ma[:, None])
-    sum_b = sum_a if is_self else per_gene(burden * mb[:, None])
+    burden = model._design(layout.burden_indices, None, rows_a)
+    sum_a = per_gene(burden)
+    sum_b = (
+        sum_a
+        if is_self
+        else per_gene_b(model._design(layout.burden_indices, None, rows_b))
+    )
     if is_self:
         cov_denominator = (na * (na - 1)).astype(float)
     else:
@@ -595,7 +612,7 @@ def _group_projection(model, group_col, group_col2):
     ):
         factor = 2.0 if kernel in layout.cross_indices else 1.0
         if is_self:
-            product = per_gene(burden[:, left] * burden[:, right] * ma)
+            product = per_gene(burden[:, left] * burden[:, right])
             covariance = sum_a[:, left] * sum_a[:, right] - product
             np.divide(product, na, out=table[:, kernel, 1], where=has_pairs)
             table[:, kernel, 1] *= factor
@@ -606,14 +623,13 @@ def _group_projection(model, group_col, group_col2):
         np.divide(covariance, cov_denominator, out=table[:, kernel, 0], where=has_pairs)
         table[:, kernel, 0] *= factor
     if is_self:
-        diagonal = model.diag_kernel_weights()
-        diagonal_position = {
-            index: position for position, index in enumerate(layout.diagonal_indices)
-        }
-        for index in layout.independent_indices:
-            column = diagonal[:, diagonal_position[index]]
+        independent = model._design(layout.independent_indices, None, rows_a)
+        for position, index in enumerate(layout.independent_indices):
             np.divide(
-                per_gene(column * ma), na, out=table[:, index, 1], where=has_pairs
+                per_gene(independent[:, position]),
+                na,
+                out=table[:, index, 1],
+                where=has_pairs,
             )
     return table, pairs.astype(np.int64)
 

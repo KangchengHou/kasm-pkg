@@ -367,14 +367,19 @@ class Model:
     ):
         """Stack each kernel's annotation column, masked to its MAF bin.
 
-        Rows are one gene's, the given slice, or every variant. Callers that
-        walk every gene should build the design over many genes at once
-        rather than one gene at a time. The result is column-major: the
-        transpose of a (kernels, m) array, ``out`` when given.
+        Rows are one gene's, the given slice or row indices, or every
+        variant. Callers that walk every gene should build the design over
+        many genes at once rather than one gene at a time. The result is
+        column-major: the transpose of a (kernels, m) array, ``out`` when
+        given.
         """
         if rows is None:
             rows = slice(None) if gene is None else self.dataset.gene_slice(gene)
-        m = len(range(*rows.indices(self.dataset.n_variants)))
+        m = (
+            len(range(*rows.indices(self.dataset.n_variants)))
+            if isinstance(rows, slice)
+            else len(rows)
+        )
 
         # Filled column by column into a column-major array: each copy is
         # contiguous, and the transpose is a free row-major (kernels, m) view.

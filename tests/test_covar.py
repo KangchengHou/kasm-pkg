@@ -1850,13 +1850,18 @@ def test_group_projection_matches_dense_kernel_oracle():
         ),
         variants_per_gene={"g": len(mask)},
     )
+
+    def design(indices, gene, rows):
+        if indices == layout.burden_indices:
+            return burden_wgts[rows]
+        return diagonal[rows][:, [layout.diagonal_indices.index(i) for i in indices]]
+
     model = SimpleNamespace(
         layout=layout,
         dataset=dataset,
         genes=("g",),
         options=SimpleNamespace(kernel_groups=_CLASS_GROUPS),
-        burden_wgts=lambda gene=None: burden_wgts,
-        diag_kernel_weights=lambda gene=None: diagonal,
+        _design=design,
     )
     kernels = [
         np.outer(burden_wgts[:, 0], burden_wgts[:, 0]),
