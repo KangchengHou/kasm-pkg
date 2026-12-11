@@ -232,7 +232,7 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   // one: C = A A' - A2 A2'. Every moment of C costs a pass over the LD.
   Grouping& outer = w.outer;
   Grouping& inner = w.inner;
-  const bool grouped = kernel.minus != nullptr && kernel.minus[g];
+  const bool grouped = kernel.grouped != nullptr && kernel.grouped[g];
   bool split = false;
   w.degree.assign(n, 0);
   if (grouped) {
@@ -595,27 +595,36 @@ void covar_moments(const CovarData& data) {
   }
 }
 
-KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
-                                 const KernelRows* kernels, const uint8_t* support,
-                                 const uint8_t* minus, const int32_t* group,
+KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const KernelRows& pairs,
+                                 const KernelRows* minus, const uint8_t* support,
+                                 const uint8_t* grouped, const int32_t* group,
                                  const int32_t* subgroup, std::vector<int64_t>& out_indptr,
                                  std::vector<int32_t>& out_indices) {
   const int64_t rows = gene_offset[n_genes];
-  int64_t stored = 0;
-  for (int g = 0; g < n_genes; ++g)
-    stored += kernels[g].offset(gene_offset[g + 1] - gene_offset[g]);
+  int64_t stored = pairs.offset(rows) - pairs.offset(0);
+  if (minus != nullptr) stored += minus->offset(rows) - minus->offset(0);
   out_indptr.assign(static_cast<std::size_t>(rows) + 1, 0);
   out_indices.clear();
   out_indices.reserve(static_cast<std::size_t>(stored));
   std::vector<std::pair<int64_t, double>> entries;
   std::vector<int64_t> cursor;
   for (int g = 0; g < n_genes; ++g) {
-    const KernelRows& kernel = kernels[g];
     const int64_t off = gene_offset[g], n = gene_offset[g + 1] - off;
-    const bool grouped = minus != nullptr && minus[g];
+    const bool is_grouped = grouped != nullptr && grouped[g];
+    // The gene's stored rows, and the rows it must leave empty.
+    const KernelRows& kernel = is_grouped ? *minus : pairs;
+    const KernelRows* empty = is_grouped ? &pairs : minus;
+    const int misplaced = is_grouped ? kPairsInGroups : kOutsideGroups;
     for (int64_t i = 0; i < n; ++i) {
-      const int64_t r = off + i, begin = kernel.offset(i), end = kernel.offset(i + 1);
-      if (grouped && group[r] >= 0 && !support[r]) return {kOutsideSupport, r};
+      const int64_t r = off + i, begin = kernel.offset(r), end = kernel.offset(r + 1);
+      if (is_grouped && group[r] >= 0 && !support[r]) return {kOutsideSupport, r};
+      if (empty != nullptr) {
+        for (int64_t t = empty->offset(r); t < empty->offset(r + 1); ++t) {
+          const int64_t j = empty->column(t) - off;
+          if (j < 0 || j >= n) return {kOutsideGene, r};
+          if (empty->data[t] != 0.0) return {misplaced, r};
+        }
+      }
       auto accept = [&](int64_t column, double value) {
         if (value == 0.0) return int{kKernelValid};
         if (!std::isfinite(value)) return int{kNotFinite};
@@ -623,9 +632,9 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
         if (value != 1.0) return int{kNotBinary};
         if (column == i) return int{kOnDiagonal};
         if (!support[r]) return int{kOutsideSupport};
-        if (grouped && (group[r] < 0 || group[off + column] != group[r] ||
-                        (subgroup != nullptr && subgroup[r] >= 0 &&
-                         subgroup[off + column] == subgroup[r])))
+        if (is_grouped && (group[r] < 0 || group[off + column] != group[r] ||
+                           (subgroup != nullptr && subgroup[r] >= 0 &&
+                            subgroup[off + column] == subgroup[r])))
           return int{kOutsideGroups};
         out_indices.push_back(static_cast<int32_t>(column));
         return int{kKernelValid};
@@ -634,17 +643,17 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
       // and their duplicates summed first.
       bool canonical = true;
       for (int64_t t = begin, previous = -1; t < end; ++t) {
-        const int64_t column = kernel.column(t);
-        if (column < 0 || column >= n) return {kOutsideGene, r};
-        canonical = canonical && column > previous;
-        previous = column;
+        const int64_t j = kernel.column(t) - off;
+        if (j < 0 || j >= n) return {kOutsideGene, r};
+        canonical = canonical && j > previous;
+        previous = j;
       }
       if (canonical) {
         for (int64_t t = begin; t < end; ++t)
-          if (const int failure = accept(kernel.column(t), kernel.data[t])) return {failure, r};
+          if (const int failure = accept(kernel.column(t) - off, kernel.data[t])) return {failure, r};
       } else {
         entries.clear();
-        for (int64_t t = begin; t < end; ++t) entries.emplace_back(kernel.column(t), kernel.data[t]);
+        for (int64_t t = begin; t < end; ++t) entries.emplace_back(kernel.column(t) - off, kernel.data[t]);
         std::stable_sort(entries.begin(), entries.end(),
                          [](const auto& a, const auto& b) { return a.first < b.first; });
         for (std::size_t e = 0; e < entries.size();) {

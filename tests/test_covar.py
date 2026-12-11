@@ -393,6 +393,8 @@ def grouped_covar_kernels(frame, *, explicit):
         "exon": kasm.GroupPairs(pl.Series(exon)),
         "nobody": kasm.GroupPairs(np.zeros(n, dtype=bool)),
         "high_other": kasm.GroupPairs(missense, across=high),
+        # Split in some genes only.
+        "high_other_or_any": kasm.GroupPairs(missense, across=high if n % 3 else None),
         "exon_far_apart": kasm.GroupPairs(
             exon, minus=sparse.csr_matrix(close & apart, dtype=float), across=phase
         ),
@@ -542,6 +544,230 @@ def test_covar_kernel_names_must_not_change_between_genes(synthetic_dataset_no_l
     )
     with pytest.raises(ValueError, match="same kernel names in the same order"):
         model.compute_suffstats()
+
+
+def _stacked(kernels):
+    """One name's per-gene kernels as one kernel over all their variants: a
+    gene's explicit pairs become GroupPairs.pairs in a gene without
+    members."""
+    if not any(isinstance(kernel, kasm.GroupPairs) for kernel in kernels):
+        return sparse.block_diag(kernels, format="csr")
+    groups, across, minus, pairs = [], [], [], []
+    with_across = any(
+        isinstance(kernel, kasm.GroupPairs) and kernel.across is not None
+        for kernel in kernels
+    )
+    for kernel in kernels:
+        if isinstance(kernel, kasm.GroupPairs):
+            codes = np.asarray(kernel.groups)
+            size = len(codes)
+            groups.append(np.where(codes, 0, -1) if codes.dtype == bool else codes)
+            across.append(
+                np.asarray(kernel.across if with_across else codes, dtype=int)
+            )
+            minus.append(
+                sparse.csr_matrix((size, size))
+                if kernel.minus is None
+                else kernel.minus
+            )
+            pairs.append(sparse.csr_matrix((size, size)))
+        else:
+            size = kernel.shape[0]
+            groups.append(np.full(size, -1))
+            across.append(np.zeros(size, dtype=int))
+            minus.append(sparse.csr_matrix((size, size)))
+            pairs.append(kernel)
+    return kasm.GroupPairs(
+        np.concatenate(groups),
+        minus=sparse.block_diag(minus, format="csr"),
+        across=np.concatenate(across) if with_across else None,
+        pairs=sparse.block_diag(pairs, format="csr"),
+    )
+
+
+def stacked_grouped_covar_kernels(frame):
+    """grouped_covar_kernels for every gene at once, but for the kernel split
+    in some genes only, which one GroupPairs cannot state."""
+    genes = [
+        grouped_covar_kernels(gene_frame, explicit=False)
+        for gene_frame in frame.partition_by("gene", maintain_order=True)
+    ]
+    return {
+        name: _stacked([gene[name] for gene in genes])
+        for name in genes[0]
+        if name != "high_other_or_any"
+    }
+
+
+@pytest.mark.parametrize("with_indep", [False, True])
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 2000])
+def test_dataset_kernel_functions_give_the_per_gene_statistics(
+    test_dataset, monkeypatch, with_indep, sweep_variants
+):
+    from kasm import suffstats
+
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    payloads = []
+    for option, function in (
+        (
+            "extra_covar_kernel_fun",
+            functools.partial(grouped_covar_kernels, explicit=False),
+        ),
+        ("extra_covar_dataset_kernel_fun", stacked_grouped_covar_kernels),
+    ):
+        model = kasm.Model(
+            test_dataset,
+            kasm.KernelOptions(
+                maf_col="AF",
+                burden_by_maf=False,
+                kernel_groups={
+                    "all": {
+                        "burden_cols": ["constant", "am.pathogenicity"],
+                        "independent_col": "constant",
+                        option: function,
+                        "extra_covar_with_indep": with_indep,
+                    }
+                },
+            ),
+        )
+        model.compute_suffstats()
+        payloads.append(_covar_payload(model))
+    expected, actual = payloads
+    assert actual.keys() == expected.keys() - {"all:high_other_or_any"}
+    for name, arrays in actual.items():
+        for value, reference in zip(arrays, expected[name], strict=True):
+            np.testing.assert_array_equal(value, reference)
+
+
+def gene_d_dataset_defect_kernels(frame, *, defect):
+    gene = frame["gene"].to_numpy()
+    n = len(gene)
+    on_d = gene == "GENE_D"
+    rows = np.flatnonzero(on_d)
+    everyone = np.ones(n, dtype=bool)
+
+    def pairs(left, right):
+        return sparse.csr_matrix(
+            (np.ones(2 * len(left)), (np.r_[left, right], np.r_[right, left])),
+            shape=(n, n),
+        )
+
+    within_d = pairs(rows[:-1], rows[1:])
+    defects = {
+        "shape": lambda: sparse.csr_matrix((n + 1, n + 1)),
+        "groups_shape": lambda: kasm.GroupPairs(np.ones(n + 1, dtype=bool)),
+        "across_genes": lambda: sparse.csr_matrix(
+            (np.ones(1), (rows[:1], np.flatnonzero(~on_d)[:1])), shape=(n, n)
+        ),
+        "pairs_with_members": lambda: kasm.GroupPairs(everyone, pairs=within_d),
+        "minus_without_members": lambda: kasm.GroupPairs(~on_d, minus=within_d),
+        "weighted_pairs": lambda: kasm.GroupPairs(~on_d, pairs=0.5 * within_d),
+        "split": lambda: kasm.GroupPairs(np.arange(n), minus=within_d),
+    }
+    return {"k": defects[defect]()}
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("shape", "covar kernel 'all:k' has shape"),
+        ("groups_shape", "covar kernel 'all:k' has groups of shape"),
+        ("across_genes", "covar kernel 'all:k' for 'GENE_D' has columns outside"),
+        ("pairs_with_members", "for 'GENE_D' has pairs in a gene with group members"),
+        (
+            "minus_without_members",
+            "for 'GENE_D' has minus pairs that its groups do not pair",
+        ),
+        ("weighted_pairs", "for 'GENE_D' must be binary"),
+        ("split", "for 'GENE_D' has minus pairs that its groups do not pair"),
+    ],
+)
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 7])
+def test_dataset_kernel_checks_name_the_offending_gene(
+    synthetic_dataset_no_ld, monkeypatch, defect, message, sweep_variants
+):
+    from kasm import suffstats
+
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_dataset_kernel_fun": functools.partial(
+                        gene_d_dataset_defect_kernels, defect=defect
+                    ),
+                }
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match=message):
+        model.compute_suffstats()
+
+
+def no_dataset_kernels(frame):
+    return {}
+
+
+def test_dataset_kernel_function_must_name_kernels(synthetic_dataset_no_ld):
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_dataset_kernel_fun": no_dataset_kernels,
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="extra_covar_dataset_kernel_fun must return a non-empty"
+    ):
+        model.compute_suffstats()
+
+
+def test_kernel_group_takes_one_covar_kernel_function():
+    with pytest.raises(ValueError, match="takes one of extra_covar_kernel_fun and"):
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": all_pairs_kernels,
+                    "extra_covar_dataset_kernel_fun": all_pairs_kernels,
+                }
+            }
+        )
+    with pytest.raises(
+        ValueError, match="extra_covar_dataset_kernel_fun must be a named module-level"
+    ):
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_dataset_kernel_fun": lambda frame: {},
+                }
+            }
+        )
+    options = kasm.KernelOptions(
+        kernel_groups={
+            "all": {
+                "burden_cols": ["constant"],
+                "independent_col": "constant",
+                "extra_covar_dataset_kernel_fun": all_pairs_kernels,
+            }
+        }
+    )
+    recorded = options.to_dict()
+    assert recorded["kernel_groups"]["all"]["extra_covar_dataset_kernel_fun"] == (
+        f"{__name__}.all_pairs_kernels"
+    )
+    assert kasm.KernelOptions.from_recorded(recorded).layout == options.layout
 
 
 def test_grouped_random_covar_has_aligned_additive_moments(

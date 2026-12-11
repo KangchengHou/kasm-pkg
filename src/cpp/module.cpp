@@ -422,14 +422,14 @@ kasm::CovarKernel covar_kernel(const nb::dict& k, const kasm::CovarData& data) {
   kernel.eligible = sized<OutBytes>(k, "eligible", genes, false);
   // Grouped genes: every member's group indexes within its gene and, in a
   // split gene, so does its subgroup, which sits inside one group.
-  kernel.minus = sized<Bytes>(k, "kernel_minus", genes, true);
-  kernel.group = sized<Int32s>(k, "kernel_group", rows, kernel.minus == nullptr);
+  kernel.grouped = sized<Bytes>(k, "kernel_grouped", genes, true);
+  kernel.group = sized<Int32s>(k, "kernel_group", rows, kernel.grouped == nullptr);
   kernel.subgroup = sized<Int32s>(k, "kernel_subgroup", rows, true);
-  if (kernel.subgroup != nullptr && kernel.minus == nullptr)
+  if (kernel.subgroup != nullptr && kernel.grouped == nullptr)
     throw std::invalid_argument("covar kernel subgroups need groups");
   std::vector<std::int32_t> owner;
-  for (std::size_t g = 0; kernel.minus != nullptr && g < genes; ++g) {
-    if (!kernel.minus[g]) continue;
+  for (std::size_t g = 0; kernel.grouped != nullptr && g < genes; ++g) {
+    if (!kernel.grouped[g]) continue;
     const std::int64_t off = data.gene_offset[g], n = data.gene_offset[g + 1] - off;
     const std::int32_t* group = kernel.group + off;
     for (std::int64_t i = 0; i < n; ++i)
@@ -532,9 +532,59 @@ void dense_ldm(nb::dict d, Writable out) {
 // indices, failure, row), where failure is 0 or the first check a row fails.
 // minus (genes) and group (rows), both or neither, mark grouped genes, and
 // subgroup (rows) splits some of them.
-nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts, Bytes support,
-                               std::optional<Bytes> minus, std::optional<Int32s> group,
-                               std::optional<Int32s> subgroup) {
+// A CSR triple (indptr, indices, data) over `rows` rows: 32- or 64-bit
+// offsets into 32- or 64-bit columns counted from first_column, and the
+// values. views holds the arrays the rows point into.
+struct CsrViews {
+  Int32s narrow_indptr, narrow_indices;
+  Ints wide_indptr, wide_indices;
+  Doubles data;
+};
+
+kasm::KernelRows kernel_rows(nb::handle csr, std::size_t rows, std::int64_t first_column,
+                             CsrViews& views) {
+  nb::tuple triple = nb::cast<nb::tuple>(csr);
+  if (triple.size() != 3) throw std::invalid_argument("covar kernel rows are CSR triples");
+  kasm::KernelRows kernel;
+  kernel.first_column = first_column;
+  std::size_t n_offsets = 0, n_indices = 0;
+  if (nb::try_cast<Int32s>(triple[0], views.narrow_indptr, false)) {
+    kernel.indptr = views.narrow_indptr.data();
+    n_offsets = views.narrow_indptr.size();
+  } else {
+    views.wide_indptr = exact<Ints>(triple[0], "indptr");
+    kernel.indptr = views.wide_indptr.data();
+    kernel.wide_indptr = true;
+    n_offsets = views.wide_indptr.size();
+  }
+  if (nb::try_cast<Int32s>(triple[1], views.narrow_indices, false)) {
+    kernel.indices = views.narrow_indices.data();
+    n_indices = views.narrow_indices.size();
+  } else {
+    views.wide_indices = exact<Ints>(triple[1], "indices");
+    kernel.indices = views.wide_indices.data();
+    kernel.wide_indices = true;
+    n_indices = views.wide_indices.size();
+  }
+  views.data = exact<Doubles>(triple[2], "data");
+  kernel.data = views.data.data();
+  const auto last = static_cast<std::int64_t>(rows);
+  if (n_offsets != rows + 1 || views.data.size() != n_indices || kernel.offset(0) < 0 ||
+      kernel.offset(last) > static_cast<std::int64_t>(n_indices))
+    throw std::invalid_argument("covar kernel CSR arrays are inconsistent");
+  for (std::int64_t i = 0; i < last; ++i)
+    if (kernel.offset(i + 1) < kernel.offset(i))
+      throw std::invalid_argument("covar kernel row offsets must not decrease");
+  return kernel;
+}
+
+// One covar kernel over consecutive genes: its pairs and, for a grouped
+// kernel, its minus pairs, both CSR triples over the genes' rows with
+// columns counted from first_column; grouped (genes) and group (rows) mark
+// a grouped kernel, and subgroup (rows) splits it.
+nb::tuple covar_kernel_pattern(Ints gene_offset, nb::handle pairs, std::int64_t first_column,
+                               Bytes support, nb::handle minus, std::optional<Bytes> grouped,
+                               std::optional<Int32s> group, std::optional<Int32s> subgroup) {
   if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
     throw std::invalid_argument("invalid gene offsets");
   const std::size_t genes = gene_offset.size() - 1;
@@ -542,59 +592,26 @@ nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts, Bytes support,
     if (gene_offset.data()[g + 1] < gene_offset.data()[g])
       throw std::invalid_argument("gene offsets must not decrease");
   const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
-  if (parts.size() != genes || support.size() != rows)
-    throw std::invalid_argument("covar kernel parts must cover every gene");
-  if (minus.has_value() != group.has_value() || (subgroup && !minus) ||
-      (minus && (minus->size() != genes || group->size() != rows)) ||
+  if (support.size() != rows)
+    throw std::invalid_argument("covar kernel support must cover every row");
+  if (grouped.has_value() != group.has_value() || grouped.has_value() == minus.is_none() ||
+      (subgroup && !grouped) || (grouped && (grouped->size() != genes || group->size() != rows)) ||
       (subgroup && subgroup->size() != rows))
     throw std::invalid_argument("covar kernel groups must cover every gene");
-  // Views on the caller's arrays, which parts keeps alive.
-  std::vector<kasm::KernelRows> kernels(genes);
-  for (std::size_t g = 0; g < genes; ++g) {
-    nb::tuple part = nb::borrow<nb::tuple>(parts[g]);
-    if (part.size() != 3) throw std::invalid_argument("covar kernel parts are CSR triples");
-    kasm::KernelRows& kernel = kernels[g];
-    std::size_t n_offsets = 0, n_indices = 0;
-    Int32s narrow;
-    Ints wide;
-    if (nb::try_cast<Int32s>(part[0], narrow, false)) {
-      kernel.indptr = narrow.data();
-      n_offsets = narrow.size();
-    } else {
-      wide = exact<Ints>(part[0], "indptr");
-      kernel.indptr = wide.data();
-      kernel.wide_indptr = true;
-      n_offsets = wide.size();
-    }
-    if (nb::try_cast<Int32s>(part[1], narrow, false)) {
-      kernel.indices = narrow.data();
-      n_indices = narrow.size();
-    } else {
-      wide = exact<Ints>(part[1], "indices");
-      kernel.indices = wide.data();
-      kernel.wide_indices = true;
-      n_indices = wide.size();
-    }
-    Doubles data = exact<Doubles>(part[2], "data");
-    kernel.data = data.data();
-    const std::int64_t n = gene_offset.data()[g + 1] - gene_offset.data()[g];
-    if (n_offsets != static_cast<std::size_t>(n) + 1 || kernel.offset(0) != 0 ||
-        kernel.offset(n) != static_cast<std::int64_t>(n_indices) || data.size() != n_indices)
-      throw std::invalid_argument("covar kernel CSR arrays are inconsistent");
-    for (std::int64_t i = 0; i < n; ++i)
-      if (kernel.offset(i + 1) < kernel.offset(i))
-        throw std::invalid_argument("covar kernel row offsets must not decrease");
-  }
+  CsrViews pair_views, minus_views;
+  const kasm::KernelRows pair_rows = kernel_rows(pairs, rows, first_column, pair_views);
+  std::optional<kasm::KernelRows> minus_rows;
+  if (!minus.is_none()) minus_rows = kernel_rows(minus, rows, first_column, minus_views);
   std::vector<std::int64_t> out_indptr;
   std::vector<std::int32_t> out_indices;
   kasm::KernelCheck check;
   {
     nb::gil_scoped_release release;
-    check = kasm::covar_kernel_pattern(static_cast<int>(genes), gene_offset.data(), kernels.data(),
-                                       support.data(), minus ? minus->data() : nullptr,
-                                       group ? group->data() : nullptr,
-                                       subgroup ? subgroup->data() : nullptr, out_indptr,
-                                       out_indices);
+    check = kasm::covar_kernel_pattern(
+        static_cast<int>(genes), gene_offset.data(), pair_rows,
+        minus_rows ? &*minus_rows : nullptr, support.data(), grouped ? grouped->data() : nullptr,
+        group ? group->data() : nullptr, subgroup ? subgroup->data() : nullptr, out_indptr,
+        out_indices);
   }
   return nb::make_tuple(owned_vector(std::move(out_indptr)), owned_vector(std::move(out_indices)),
                         check.failure, check.row);
@@ -859,8 +876,9 @@ NB_MODULE(_core, m) {
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("covar_moments", &covar_moments, nb::arg("data"),
         "Per-gene moments of sparse covar kernels against each gene's LD.");
-  m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("parts"),
-        nb::arg("support"), nb::arg("minus") = nb::none(), nb::arg("group") = nb::none(),
+  m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("pairs"),
+        nb::arg("first_column"), nb::arg("support"), nb::arg("minus") = nb::none(),
+        nb::arg("grouped") = nb::none(), nb::arg("group") = nb::none(),
         nb::arg("subgroup") = nb::none(),
         "One covar kernel's canonical pattern over consecutive genes, with its first failure.");
   m.def("rank_one_pinv_quadforms", &rank_one_pinv_quadforms, nb::arg("d"), nb::arg("z"),

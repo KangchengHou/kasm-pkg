@@ -87,7 +87,8 @@ non-biological contributions that overdispersion kernels are meant to absorb.
 6. **Covar kernel** is a binary, zero-diagonal matrix that selects pairs of
    variants, such as variants within 15 residues of each other. It measures
    whether selected pairs share effects. Configured with
-   `extra_covar_kernel_fun` inside a kernel group.
+   `extra_covar_kernel_fun` or `extra_covar_dataset_kernel_fun` inside a
+   kernel group.
 7. **Overdispersion kernel** $\mathrm{diag}(f_k)$, usually one per MAF bin.
    Configured with `overdispersion_cols` and `overdispersion_by_maf=True`.
 
@@ -345,8 +346,8 @@ The options are:
    units, and LD between groups is kept.
 8. `kernel_groups`: several named heritable groups in one model, each a
    dictionary with `burden_cols` and optional `independent_col`,
-   `overdispersion_cols`, `extra_covar_kernel_fun`, and
-   `extra_covar_with_indep`. Each group has its own gene coefficients. Burden
+   `overdispersion_cols`, `extra_covar_kernel_fun` or
+   `extra_covar_dataset_kernel_fun`, and `extra_covar_with_indep`. Each group has its own gene coefficients. Burden
    columns must be zero outside the support of the group's `independent_col`.
 9. `covariance_between_kernel_groups`: maps a derived group name to two base
    groups and adds every cross-burden kernel between them, with its own gene
@@ -641,12 +642,13 @@ replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
 
 A covar kernel selects variant pairs; fitting it measures whether those pairs
 share effects. Define covar kernels inside a kernel group with a module-level
-function that takes one gene's variant table and returns a mapping of names to
-binary, symmetric, zero-diagonal sparse matrices, or to `kasm.GroupPairs`
-(below). CSR matrices with float64
-values are read as they are; any other SciPy sparse format or dense array is
-converted once per gene, and duplicate entries are summed. A kernel that fails
-a check raises an error naming its gene.
+function, `extra_covar_kernel_fun`, that takes one gene's variant table and
+returns a mapping of names to binary, symmetric, zero-diagonal sparse
+matrices, or to `kasm.GroupPairs` (below). With many genes, give every gene's
+kernels in one call instead (below). CSR matrices with float64 values are read
+as they are; any other SciPy sparse format or dense array is converted once,
+and duplicate entries are summed. A kernel that fails a check raises an error
+naming its gene.
 
 ```python
 from scipy import sparse
@@ -702,13 +704,15 @@ concordance = covar.point[0] / covar.point[1]
 ### Kernels of most pairs
 
 A kernel that pairs most of a gene's variants has too many pairs to list.
-Return `kasm.GroupPairs(groups, minus=None, across=None)` for it instead: it
-pairs every two variants of the gene that share a group and, with `across`,
-differ in it, less the pairs in `minus`. `groups` holds one integer code per
-variant, negative for none, or a boolean mask for a single group; `across`
-holds one integer or boolean per variant; `minus` is a binary, symmetric,
-zero-diagonal sparse matrix of pairs that the groups pair. Its moments cost
-one pass over the gene's LD and `minus`, however many pairs the groups hold.
+Return `kasm.GroupPairs(groups, minus=None, across=None, pairs=None)` for it
+instead: it pairs every two variants of the gene that share a group and, with
+`across`, differ in it, less the pairs in `minus`. `groups` holds one integer
+code per variant, negative for none, or a boolean mask for a single group;
+`across` holds one integer or boolean per variant; `minus` is a binary,
+symmetric, zero-diagonal sparse matrix of pairs that the groups pair. A gene
+in which no variant has a group pairs the variants that `pairs`, a matrix
+like `minus`, pairs instead. Its moments cost one pass over the gene's LD and
+its listed pairs, however many pairs the groups hold.
 A kernel that pairs every variant of its group makes `extra_covar_with_indep`
 repeat the group's independent kernel, so fit it without that term.
 
@@ -727,6 +731,44 @@ def missense_class_pairs(gene_variant_df):
         "other_other": kasm.GroupPairs(missense & ~high),
         "high_other": kasm.GroupPairs(missense, across=high),
     }
+```
+
+### All genes in one call
+
+With many genes, set `extra_covar_dataset_kernel_fun` instead: a module-level
+function that takes the variant table of the whole dataset, genes in dataset
+order, and returns the same mapping with every kernel over all its variants.
+It is called once rather than once per gene. A kernel may pair only variants
+of the same gene, and a `kasm.GroupPairs` holds one value per variant of the
+dataset, so a gene whose pairs no groups describe lists them in `pairs`.
+Kernels built from variant columns alone, like `missense_class_pairs` above,
+work on the whole table as they are.
+
+```python
+def near_and_class_pairs(variant_df):
+    near = sparse.block_diag(
+        [
+            near_pairs(gene_variant_df)["near"]
+            for gene_variant_df in variant_df.partition_by("gene", maintain_order=True)
+        ],
+        format="csr",
+    )
+    return {"near": near, **missense_class_pairs(variant_df)}
+
+
+dataset_covar_model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        gene_annot_cols=OEBINS,
+        kernel_groups={
+            "missense": {
+                "burden_cols": ["constant", "am.pathogenicity"],
+                "independent_col": "constant",
+                "extra_covar_dataset_kernel_fun": near_and_class_pairs,
+            }
+        },
+    ),
+).compute_suffstats()
 ```
 
 ### Concordance from a baseline fit

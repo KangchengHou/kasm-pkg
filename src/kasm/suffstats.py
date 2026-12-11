@@ -1309,17 +1309,17 @@ def _target_slice(target, g0, g1):
 
 
 def _covar_suffstats(model, beta_tilde):
-    """Covar extensions: each gene's kernels from the caller's function, then
-    a chunk of genes at a time, every kernel's checks and their moments
-    against the genes' scaled LD in one compiled pass, which aligns each
-    gene's LD and designs once for all its kernels."""
+    """Covar extensions: every kernel over all variants from the caller's
+    functions, then a chunk of genes at a time, every kernel's checks and
+    their moments against the genes' scaled LD in one compiled pass, which
+    aligns each gene's LD and designs once for all its kernels."""
     if not model.options.extra_covar_kernel_functions():
         return {}, {}
     from kasm import _core
-    from kasm.covar import _checked_covar_kernels, _gene_covar_kernels
+    from kasm.covar import _checked_covar_kernels, _covar_kernels
 
     dataset, layout = model.dataset, model.layout
-    names, groups, parts, codes = _gene_covar_kernels(model)
+    names, groups, covar_kernels = _covar_kernels(model)
     index = KernelIndex.from_layout(layout)
     diagonal_position = {k: p for p, k in enumerate(layout.diagonal_indices)}
     independent = layout.independent_indices
@@ -1375,24 +1375,17 @@ def _covar_suffstats(model, beta_tilde):
             n_base=n_base,
         )
         kernels = []
-        for name, group, name_parts, name_codes in zip(
-            names, groups, parts, codes, strict=True
-        ):
-            kernel_indptr, kernel_indices, kernel_minus, kernel_group, subgroup = (
+        for name, group, covar_kernel in zip(names, groups, covar_kernels, strict=True):
+            kernel_indptr, kernel_indices, grouped, kernel_group, subgroup = (
                 _checked_covar_kernels(
-                    name,
-                    name_parts[g0:g1],
-                    name_codes[g0:g1],
-                    chunk_offset,
-                    genes[g0:g1],
-                    support[group][rows],
+                    name, covar_kernel, gene_offset, g0, g1, genes, support[group]
                 )
             )
             kernels.append(
                 dict(
                     kernel_indptr=kernel_indptr,
                     kernel_indices=kernel_indices,
-                    kernel_minus=kernel_minus,
+                    kernel_grouped=grouped,
                     kernel_group=kernel_group,
                     kernel_subgroup=subgroup,
                     with_indep=model.options.kernel_groups[group][

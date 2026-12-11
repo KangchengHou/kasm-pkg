@@ -194,7 +194,9 @@ class KernelOptions:
         Annotation columns given rank-one burden kernels.
     kernel_groups : dict or None
         Named kernel groups. Each value contains ``burden_cols`` and optional
-        ``independent_col``, ``overdispersion_cols``, and ``extra_covar_kernel_fun``. A
+        ``independent_col``, ``overdispersion_cols``, and one of
+        ``extra_covar_kernel_fun`` (called per gene) or
+        ``extra_covar_dataset_kernel_fun`` (called once for all genes). A
         group's extra covariance kernel names are qualified as ``group:name``.
         This form cannot be combined with top-level burden or independent
         options.
@@ -283,6 +285,7 @@ class KernelOptions:
                     "independent_col",
                     "overdispersion_cols",
                     "extra_covar_kernel_fun",
+                    "extra_covar_dataset_kernel_fun",
                     "extra_covar_with_indep",
                 }
                 if unexpected:
@@ -292,25 +295,42 @@ class KernelOptions:
                     )
                 columns = tuple(raw.get("burden_cols") or ())
                 independent_col = raw.get("independent_col")
-                extra_covar_kernel_fun = raw.get("extra_covar_kernel_fun")
+                functions = {
+                    option: raw.get(option)
+                    for option in (
+                        "extra_covar_kernel_fun",
+                        "extra_covar_dataset_kernel_fun",
+                    )
+                }
+                configured = [
+                    option
+                    for option, function in functions.items()
+                    if function is not None
+                ]
                 with_indep = raw.get("extra_covar_with_indep", False)
                 if type(with_indep) is not bool:
                     raise TypeError("extra_covar_with_indep must be Boolean")
-                if with_indep and extra_covar_kernel_fun is None:
+                if len(configured) > 1:
                     raise ValueError(
-                        "extra_covar_with_indep requires extra_covar_kernel_fun"
+                        f"kernel group {kernel_group!r} takes one of "
+                        "extra_covar_kernel_fun and extra_covar_dataset_kernel_fun"
+                    )
+                if with_indep and not configured:
+                    raise ValueError(
+                        "extra_covar_with_indep requires extra_covar_kernel_fun or "
+                        "extra_covar_dataset_kernel_fun"
                     )
                 if independent_col is not None and not isinstance(independent_col, str):
                     raise TypeError(
                         f"kernel group {kernel_group!r} independent_col must be a string"
                     )
-                if extra_covar_kernel_fun is not None:
+                for option in configured:
                     if independent_col is None:
                         raise ValueError(
                             f"kernel group {kernel_group!r} requires independent_col when "
-                            "extra_covar_kernel_fun is configured"
+                            f"{option} is configured"
                         )
-                    _validate_extra_covar_kernel_fun(extra_covar_kernel_fun)
+                    _validate_extra_covar_kernel_fun(functions[option], option)
                 if not columns:
                     raise ValueError(
                         f"kernel group {kernel_group!r} requires at least one burden column"
@@ -319,7 +339,7 @@ class KernelOptions:
                     "burden_cols": columns,
                     "independent_col": independent_col,
                     "overdispersion_cols": tuple(raw.get("overdispersion_cols") or ()),
-                    "extra_covar_kernel_fun": extra_covar_kernel_fun,
+                    **functions,
                     "extra_covar_with_indep": with_indep,
                 }
                 burden_cols.extend(columns)
@@ -390,13 +410,18 @@ class KernelOptions:
             if options["independent_col"] is not None
         )
 
-    def extra_covar_kernel_functions(self) -> tuple[tuple[str, object], ...]:
-        """Return configured kernel-group covariance builders."""
-        return tuple(
-            (kernel_group, options["extra_covar_kernel_fun"])
-            for kernel_group, options in (self.kernel_groups or {}).items()
-            if options["extra_covar_kernel_fun"] is not None
-        )
+    def extra_covar_kernel_functions(self) -> tuple[tuple[str, object, bool], ...]:
+        """Configured kernel-group covariance builders: each group's
+        function and whether it is called per gene."""
+        builders = []
+        for kernel_group, options in (self.kernel_groups or {}).items():
+            if options["extra_covar_kernel_fun"] is not None:
+                builders.append((kernel_group, options["extra_covar_kernel_fun"], True))
+            elif options["extra_covar_dataset_kernel_fun"] is not None:
+                builders.append(
+                    (kernel_group, options["extra_covar_dataset_kernel_fun"], False)
+                )
+        return tuple(builders)
 
     def _build_layout(self) -> KernelLayout:
         kernel_ids: list[KernelId] = []
@@ -521,7 +546,12 @@ class KernelOptions:
                 name: {
                     key: value
                     for key, value in group.items()
-                    if key not in ("extra_covar_kernel_fun", "extra_covar_with_indep")
+                    if key
+                    not in (
+                        "extra_covar_kernel_fun",
+                        "extra_covar_dataset_kernel_fun",
+                        "extra_covar_with_indep",
+                    )
                 }
                 for name, group in recorded["kernel_groups"].items()
             }
@@ -555,6 +585,9 @@ class KernelOptions:
                         "extra_covar_kernel_fun": _function_name(
                             options["extra_covar_kernel_fun"]
                         ),
+                        "extra_covar_dataset_kernel_fun": _function_name(
+                            options["extra_covar_dataset_kernel_fun"]
+                        ),
                     }
                     for kernel_group, options in self.kernel_groups.items()
                 }
@@ -579,29 +612,27 @@ class KernelOptions:
         }
 
 
-def _validate_extra_covar_kernel_fun(function) -> None:
+def _validate_extra_covar_kernel_fun(function, option) -> None:
     if isinstance(function, functools.partial):
         if function.args:
-            raise ValueError(
-                "an extra_covar_kernel_fun partial must bind keyword arguments only"
-            )
+            raise ValueError(f"an {option} partial must bind keyword arguments only")
         for keyword, value in function.keywords.items():
             if not isinstance(value, (str, int, float, bool, type(None))):
                 raise TypeError(
-                    f"extra_covar_kernel_fun partial keyword {keyword!r} must be a "
+                    f"{option} partial keyword {keyword!r} must be a "
                     "JSON scalar so it can be recorded"
                 )
-        _validate_extra_covar_kernel_fun(function.func)
+        _validate_extra_covar_kernel_fun(function.func, option)
         return
     if not callable(function):
-        raise TypeError("extra_covar_kernel_fun must be callable")
+        raise TypeError(f"{option} must be callable")
     if (
         not inspect.isfunction(function)
         or function.__name__ == "<lambda>"
         or "<locals>" in function.__qualname__
     ):
         raise ValueError(
-            "extra_covar_kernel_fun must be a named module-level function, or a "
+            f"{option} must be a named module-level function, or a "
             "functools.partial of one, so it can be recorded"
         )
 
