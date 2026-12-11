@@ -1797,8 +1797,16 @@ def _assemble_jk_blocks(base, rows, old, n_kernels):
     blocks = fitting.empty_annotation_blocks(
         len(base["ng"]), n_kernels, base["ga1"].shape[1]
     )
+    # Old kernels in runs of consecutive positions, each pair of runs one
+    # slice copy.
+    runs = [
+        (run[0], run[-1] + 1, old[run[0]], old[run[-1]] + 1)
+        for run in np.split(np.arange(len(old)), np.flatnonzero(np.diff(old) != 1) + 1)
+    ]
     for key in ("pt0", "pt1"):
-        blocks[key][:, old[:, None], old] = base[key]
+        for a0, a1, i0, i1 in runs:
+            for b0, b1, j0, j1 in runs:
+                blocks[key][:, i0:i1, j0:j1] = base[key][:, a0:a1, b0:b1]
         blocks[key][:, new, :] = rows[key]
         blocks[key][:, :, new] = rows[key].swapaxes(1, 2)
     for key in ("tr0", "tr1", "qf0", "qf1"):
