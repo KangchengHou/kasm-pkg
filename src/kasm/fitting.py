@@ -532,30 +532,36 @@ def moment_solve(
     return theta, float(1.0 - trace @ theta)
 
 
-def annotation_weighted_sums(values, gene_annot, block_of_gene, n_blocks):
+def annotation_weighted_sums(
+    values, gene_annot, block_of_gene, n_blocks, column_class=None, keep=None
+):
     """Sum gene-major arrays and their binary-annotation contractions by block.
 
-    Genes of a negative block are left out. Every block and channel sums its
-    genes in gene order, in one sparse product that reads each gene's values
-    once per nonzero channel.
+    Genes of a negative block are left out, and so is each of a gene's values
+    whose class in ``column_class``, over the values' trailing axes, the
+    gene's row of ``keep`` leaves out. Every block and channel sums its genes
+    in gene order, in one compiled pass that reads each gene's values once.
     """
+    from kasm import _core
+
     shape = values.shape[1:]
-    width = 1 + gene_annot.shape[1]
-    channels = np.column_stack((np.ones(len(gene_annot)), gene_annot))
-    gene, channel = np.nonzero(channels * (block_of_gene >= 0)[:, None])
-    spread = sps.csr_array(
-        (channels[gene, channel], (block_of_gene[gene] * width + channel, gene)),
-        shape=(n_blocks * width, len(values)),
-    )
     size = int(np.prod(shape))
-    sums = (spread @ values.reshape(len(values), size)).reshape(n_blocks, width, size)
+    channels = np.column_stack((np.ones(len(gene_annot)), gene_annot))
+    sums = _core.block_sums(
+        np.ascontiguousarray(values, dtype=float).reshape(len(values), size),
+        np.ascontiguousarray(channels, dtype=float),
+        np.ascontiguousarray(block_of_gene, dtype=np.int64),
+        n_blocks,
+        column_class,
+        keep,
+    )
     plain = np.ascontiguousarray(sums[:, 0]).reshape(n_blocks, *shape)
     weighted = np.ascontiguousarray(np.moveaxis(sums[:, 1:], 1, -1))
-    return plain, weighted.reshape(n_blocks, *shape, width - 1)
+    return plain, weighted.reshape(n_blocks, *shape, channels.shape[1] - 1)
 
 
 def annotation_block_sums(
-    pair_trace, trace, quadform, gene_annot, block_of_gene, n_blocks
+    pair_trace, trace, quadform, gene_annot, block_of_gene, n_blocks, pair_classes=None
 ):
     """Sum gene-major pt/tr/qf moments without changing their trailing shapes.
 
@@ -563,15 +569,21 @@ def annotation_block_sums(
     contractions. No packing, unpacking, support counting or totals belong here.
     Binary, mutually exclusive annotations need only the zero- and one-power
     sums: their two-power sums are identical. Explicit n_blocks preserves empty
-    canonical blocks after exclusion.
+    canonical blocks after exclusion. ``pair_classes``, a pair of each pair
+    moment's class and each gene's kept classes, leaves out a gene's pairs of
+    the classes it does not keep.
     """
     gene_annot = validate_gene_annotations(gene_annot)
     if gene_annot.ndim != 2:
         raise ValueError("gene annotations must be a matrix")
     blocks = {}
-    for prefix, values in (("pt", pair_trace), ("tr", trace), ("qf", quadform)):
+    for prefix, values, classes in (
+        ("pt", pair_trace, pair_classes or (None, None)),
+        ("tr", trace, (None, None)),
+        ("qf", quadform, (None, None)),
+    ):
         blocks[prefix + "0"], blocks[prefix + "1"] = annotation_weighted_sums(
-            values, gene_annot, block_of_gene, n_blocks
+            values, gene_annot, block_of_gene, n_blocks, *classes
         )
     return blocks
 

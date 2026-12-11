@@ -1475,6 +1475,24 @@ def _get_gene_group_mask(genes, excluded_genes, group_names, covariance_groups):
     return np.column_stack([columns[name] for name in group_names])
 
 
+def _group_pair_classes(row_groups, column_groups, gene_group_mask):
+    """The class of each pair moment, over the broadcast row and column kernel
+    groups: its pair of groups, a column of ``_retained_group_pairs``."""
+    return (
+        (row_groups * gene_group_mask.shape[1] + column_groups).ravel().astype(np.int32)
+    )
+
+
+def _retained_group_pairs(gene_group_mask):
+    """Gene × pair of groups mask, as bytes: a gene retains a pair of kernel
+    groups where it retains both."""
+    return (
+        (gene_group_mask[:, :, None] & gene_group_mask[:, None, :])
+        .reshape(len(gene_group_mask), -1)
+        .astype(np.uint8)
+    )
+
+
 def compute_jk_suffstats(
     suffstats: SuffStats,
     *,
@@ -1532,36 +1550,24 @@ def compute_jk_suffstats(
     keep = np.ones(suffstats.n_genes, dtype=bool) if grouped else gene_group_mask[:, 0]
     selected_blocks, annot = block_of[keep], gene_annot[keep]
     gene_kernel_mask = gene_group_mask[:, layout.kernel_groups]
-    kept_mask = gene_kernel_mask[keep]
-    if kept_mask.all():
-        # Every kernel of a kept gene is retained: sum the stored moments in
-        # place, with excluded genes in no block.
-        blocks = fitting.annotation_block_sums(
-            suffstats.pair_trace_upper,
-            suffstats.trace,
-            suffstats.quadform,
-            gene_annot,
-            np.where(keep, block_of, -1),
-            n_blocks=n_jk_blocks,
-        )
-    else:
-        # A pair is retained where the groups of both its kernels are: mask
-        # one copy of the kept genes' pairs by their pair of groups.
-        groups = gene_group_mask[keep]
-        kernel_groups = np.asarray(layout.kernel_groups, dtype=np.intp)
-        upper = np.triu_indices(suffstats.n_kernels)
-        pair_trace = suffstats.pair_trace_upper[keep]
-        pair_trace *= (groups[:, :, None] & groups[:, None, :]).reshape(
-            len(groups), -1
-        )[:, kernel_groups[upper[0]] * groups.shape[1] + kernel_groups[upper[1]]]
-        blocks = fitting.annotation_block_sums(
-            pair_trace,
-            suffstats.trace[keep] * kept_mask,
-            suffstats.quadform[keep] * kept_mask,
-            annot,
-            selected_blocks,
-            n_blocks=n_jk_blocks,
-        )
+    # Sum the stored moments in place, with excluded genes in no block and
+    # each pair moment where its gene retains the groups of both kernels.
+    kernel_groups = np.asarray(layout.kernel_groups, dtype=np.intp)
+    upper = np.triu_indices(suffstats.n_kernels)
+    blocks = fitting.annotation_block_sums(
+        suffstats.pair_trace_upper,
+        suffstats.trace * gene_kernel_mask,
+        suffstats.quadform * gene_kernel_mask,
+        gene_annot,
+        np.where(keep, block_of, -1),
+        n_blocks=n_jk_blocks,
+        pair_classes=(
+            _group_pair_classes(
+                kernel_groups[upper[0]], kernel_groups[upper[1]], gene_group_mask
+            ),
+            _retained_group_pairs(gene_group_mask),
+        ),
+    )
     # Only block-level base triangles are expanded for the numerical solver.
     blocks["pt0"] = unpack_symmetric(blocks["pt0"], suffstats.n_kernels)
     blocks["pt1"] = np.moveaxis(
@@ -1641,6 +1647,10 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
         else gene_group_mask[:, 0]
     )
     selected_blocks, annot = base.gene_blocks[keep], gene_annot[keep]
+    # Whole-gene moments are summed in place, with excluded genes in no block.
+    gene_blocks = np.where(keep, base.gene_blocks, -1)
+    retained_groups = gene_group_mask.astype(np.uint8)
+    retained_pairs = _retained_group_pairs(gene_group_mask)
     result = {"burden_extensions": {}, "covar_extensions": {}}
     for namespace in ("burden", "covar"):
         for name, ext in getattr(suffstats, namespace + "_extensions").items():
@@ -1656,36 +1666,31 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                 and _compact_rows(ext)
                 and np.all(gene_kernel_mask == support[:, None])
             )
-            columns = (
-                gene_kernel_mask[:, list(ext.layout.diagonal_indices)]
-                if from_grams
-                else gene_kernel_mask
-            )
             pair_rows = (
                 ext.pair_trace if from_grams else _full_pair_rows(suffstats, ext)
             )
-            if gene_kernel_mask.all():
-                # Nothing is masked: sum the stored moments in place, with
-                # excluded genes in no block.
-                enrich_ext = fitting.annotation_block_sums(
-                    pair_rows,
-                    ext.trace,
-                    ext.quadform,
-                    gene_annot,
-                    np.where(keep, base.gene_blocks, -1),
-                    base.n_jk_blocks,
-                )
-            else:
-                pair_rows = pair_rows[keep]
-                pair_rows *= new_gene_kernel_mask[:, :, None] & columns[:, None, :]
-                enrich_ext = fitting.annotation_block_sums(
-                    pair_rows,
-                    ext.trace[keep] * new_gene_kernel_mask,
-                    ext.quadform[keep] * new_gene_kernel_mask,
-                    annot,
-                    selected_blocks,
-                    base.n_jk_blocks,
-                )
+            # Each pair row entry counts where its gene retains the groups of
+            # its added and column kernels.
+            groups = np.asarray(ext.layout.kernel_groups, dtype=np.intp)
+            new_groups = groups[list(ext.new_indices)]
+            column_groups = (
+                groups[list(ext.layout.diagonal_indices)] if from_grams else groups
+            )
+            new_mask = gene_group_mask[:, new_groups]
+            enrich_ext = fitting.annotation_block_sums(
+                pair_rows,
+                ext.trace * new_mask,
+                ext.quadform * new_mask,
+                gene_annot,
+                gene_blocks,
+                base.n_jk_blocks,
+                pair_classes=(
+                    _group_pair_classes(
+                        new_groups[:, None], column_groups[None, :], gene_group_mask
+                    ),
+                    retained_pairs,
+                ),
+            )
             if from_grams:
                 weights = (
                     np.column_stack((np.ones(len(annot)), annot)) * support[:, None]
@@ -1709,10 +1714,12 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
             )
             weights = {
                 key: fitting.annotation_weighted_sums(
-                    getattr(ext.payload, key)[keep] * gene_kernel_mask,
-                    annot,
-                    selected_blocks,
+                    getattr(ext.payload, key),
+                    gene_annot,
+                    gene_blocks,
                     base.n_jk_blocks,
+                    groups.astype(np.int32),
+                    retained_groups,
                 )[1]
                 for key in keys
             }

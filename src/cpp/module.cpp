@@ -850,6 +850,40 @@ nb::tuple gram_solve_step(Doubles system, Doubles right) {
   return nb::make_tuple(to_array(std::move(solution), {n}), rank, near_singular);
 }
 
+// Jackknife block sums of gene-major rows, (n_blocks, channels, width).
+OutDoubles block_sums(Doubles values, Doubles weight, Ints block, std::int64_t n_blocks,
+                      std::optional<Int32s> column_class, std::optional<Bytes> keep) {
+  if (values.ndim() != 2 || weight.ndim() != 2 || block.ndim() != 1)
+    throw std::invalid_argument("values and weight must be matrices and block a vector");
+  const std::size_t n = values.shape(0), width = values.shape(1), channels = weight.shape(1);
+  if (weight.shape(0) != n || block.shape(0) != n)
+    throw std::invalid_argument("values, weight and block must have one row per gene");
+  if (n_blocks < 0) throw std::invalid_argument("n_blocks must not be negative");
+  for (std::size_t g = 0; g < n; ++g)
+    if (block.data()[g] >= n_blocks) throw std::invalid_argument("block labels exceed n_blocks");
+  if (column_class.has_value() != keep.has_value())
+    throw std::invalid_argument("column_class and keep go together");
+  std::size_t classes = 0;
+  if (column_class) {
+    if (column_class->ndim() != 1 || column_class->shape(0) != width || keep->ndim() != 2 ||
+        keep->shape(0) != n)
+      throw std::invalid_argument("column_class needs one class per column, keep one row per gene");
+    classes = keep->shape(1);
+    for (std::size_t j = 0; j < width; ++j)
+      if (column_class->data()[j] < 0 || static_cast<std::size_t>(column_class->data()[j]) >= classes)
+        throw std::invalid_argument("column classes must index keep's columns");
+  }
+  std::vector<double> out(static_cast<std::size_t>(n_blocks) * channels * width, 0.0);
+  {
+    nb::gil_scoped_release release;
+    kasm::block_sums(static_cast<std::int64_t>(n), static_cast<std::int64_t>(width), values.data(),
+                     static_cast<std::int64_t>(channels), weight.data(), block.data(),
+                     column_class ? column_class->data() : nullptr,
+                     static_cast<std::int64_t>(classes), keep ? keep->data() : nullptr, out.data());
+  }
+  return to_array(std::move(out), {static_cast<std::size_t>(n_blocks), channels, width});
+}
+
 OutDoubles simplex_solve_step(Doubles pair, Doubles right, std::vector<std::vector<int>> groups) {
   const std::size_t n = square(pair, right);
   std::vector<char> seen(n, 0);
@@ -918,6 +952,9 @@ NB_MODULE(_core, m) {
         "The fits' Gram solve alone, for tests: (solution, rank, near-singular conditions).");
   m.def("simplex_solve_step", &simplex_solve_step, nb::arg("pair"), nb::arg("right"),
         nb::arg("groups"), "The fits' constrained gene-coefficient solve alone, for tests.");
+  m.def("block_sums", &block_sums, nb::arg("values"), nb::arg("weight"), nb::arg("block"),
+        nb::arg("n_blocks"), nb::arg("column_class") = nb::none(), nb::arg("keep") = nb::none(),
+        "Sum gene rows times their channel weights by jackknife block, in gene order.");
   m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
         nb::arg("bad").noconvert(), "Flag IDs that are not canonical; returns how many.");
   m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),

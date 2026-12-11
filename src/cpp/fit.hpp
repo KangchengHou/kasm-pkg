@@ -65,4 +65,13 @@ void run_jobs(const std::vector<ModelInput>& models, int n_parameters,
               const std::vector<int>& blocks, const double* starts, std::size_t start_stride,
               const FitOptions& options, std::vector<JobResult>& results);
 
+// Jackknife block sums of gene rows: out[b, c, j] (zeroed by the caller) adds
+// weight[g, c] * values[g, j] over the genes g of block b, in gene order, for
+// each nonzero weight. Genes of a negative block are left out; with
+// column_class, so is each column whose class keep[g] does not keep.
+void block_sums(std::int64_t n_genes, std::int64_t width, const double* values,
+                std::int64_t n_channels, const double* weight, const std::int64_t* block,
+                const std::int32_t* column_class, std::int64_t n_classes,
+                const std::uint8_t* keep, double* out);
+
 }  // namespace kasm

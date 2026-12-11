@@ -623,4 +623,29 @@ void run_jobs(const std::vector<ModelInput>& models, int n_parameters,
         run_job(models, n_parameters, blocks[job], starts + job * start_stride, options));
 }
 
+void block_sums(std::int64_t n_genes, std::int64_t width, const double* values,
+                std::int64_t n_channels, const double* weight, const std::int64_t* block,
+                const std::int32_t* column_class, std::int64_t n_classes,
+                const std::uint8_t* keep, double* out) {
+  for (std::int64_t g = 0; g < n_genes; ++g) {
+    if (block[g] < 0) continue;
+    const double* row = values + g * width;
+    // Most genes keep every class and take the plain sum.
+    const std::uint8_t* kept = column_class == nullptr ? nullptr : keep + g * n_classes;
+    if (kept != nullptr && std::all_of(kept, kept + n_classes, [](std::uint8_t k) { return k; }))
+      kept = nullptr;
+    for (std::int64_t c = 0; c < n_channels; ++c) {
+      const double w = weight[g * n_channels + c];
+      if (w == 0.0) continue;
+      double* sum = out + (block[g] * n_channels + c) * width;
+      if (kept == nullptr) {
+        for (std::int64_t j = 0; j < width; ++j) sum[j] += w * row[j];
+      } else {
+        for (std::int64_t j = 0; j < width; ++j)
+          if (kept[column_class[j]]) sum[j] += w * row[j];
+      }
+    }
+  }
+}
+
 }  // namespace kasm

@@ -30,6 +30,7 @@ from kasm import (
 from kasm.fitting import (
     _constrained_grouped_simplex_solve,
     annotation_block_sums,
+    annotation_weighted_sums,
     assign_jackknife_blocks,
     jackknife_se,
     moment_solve,
@@ -326,6 +327,31 @@ def test_annotation_weighted_sums_match_direct_contraction():
     np.testing.assert_allclose(
         totals["qf1"], np.einsum("gi,ga->ia", quadform, gene_annot), rtol=1e-12
     )
+
+
+def test_annotation_weighted_sums_leave_out_unkept_classes():
+    """Genes of a negative block and a gene's values of a class it does not
+    keep add nothing to any block or channel."""
+    pair_trace, _, _, _, gene_annot, labels = block_inputs(n_genes=30)
+    rng = np.random.default_rng(5)
+    labels = np.where(rng.random(len(labels)) < 0.2, -1, labels)
+    column_class = rng.integers(0, 3, size=pair_trace[0].size).astype(np.int32)
+    keep = rng.random((len(labels), 3)) < 0.6
+    plain, weighted = annotation_weighted_sums(
+        pair_trace, gene_annot, labels, 3, column_class, keep.astype(np.uint8)
+    )
+    masked = pair_trace * keep[:, column_class].reshape(pair_trace.shape)
+    for block in range(3):
+        genes = labels == block
+        np.testing.assert_allclose(
+            plain[block], masked[genes].sum(axis=0), rtol=1e-12, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            weighted[block],
+            np.einsum("gij,ga->ija", masked[genes], gene_annot[genes]),
+            rtol=1e-12,
+            atol=1e-14,
+        )
 
 
 @pytest.mark.parametrize(
