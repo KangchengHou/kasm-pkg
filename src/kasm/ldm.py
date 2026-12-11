@@ -24,8 +24,9 @@ _LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
 _CHUNK_MAGIC = b"KASMLD1\0"
 _I4 = np.dtype("<i4")
 _F8 = np.dtype("<f8")
-# Most dataset rows one compiled pass of PanelBlocks.scaled_ldms aligns.
-_ALIGN_ROWS = 1 << 18
+# Most LD entries one compiled pass of PanelBlocks.scaled_ldms aligns, counted
+# by an upper bound, unless one gene alone has more.
+_ALIGN_ENTRIES = 1 << 22
 
 
 def _variant_id_array(variant_ids) -> np.ndarray:
@@ -283,7 +284,7 @@ class PanelBlocks:
         ``genes`` are dataset gene numbers, ``rows`` their row slices, and
         ``scale`` the diagonal ``d`` over every dataset row. Gene by gene these
         are exactly ``self.ldm(gene, rows).scale(scale[rows])``; a pass aligns
-        at most ``_ALIGN_ROWS`` rows, so memory stays bounded.
+        at most ``_ALIGN_ENTRIES`` entries, so memory stays bounded.
         """
         from kasm import _core
 
@@ -291,11 +292,20 @@ class PanelBlocks:
         starts = np.asarray([r.start for r in rows], dtype=np.int64)
         sizes = np.asarray([r.stop - r.start for r in rows], dtype=np.int64)
         ends = np.cumsum(sizes)
+        # A gene has at most its block's stored entries and one per variant
+        # off the panel.
+        block = self.block[genes]
+        on_panel = block >= 0
+        entries = sizes.copy()
+        entries[on_panel] += np.diff(self.nnz_offset)[block[on_panel]]
+        entry_ends = np.cumsum(entries)
         first = 0
         while first < len(genes):
             done = int(ends[first - 1]) if first else 0
+            spent = int(entry_ends[first - 1]) if first else 0
             last = max(
-                first + 1, int(np.searchsorted(ends, done + _ALIGN_ROWS, "right"))
+                first + 1,
+                int(np.searchsorted(entry_ends, spent + _ALIGN_ENTRIES, "right")),
             )
             offset = np.concatenate(([0], ends[first:last] - done))
             take = np.repeat(starts[first:last] - offset[:-1], sizes[first:last])
@@ -305,7 +315,7 @@ class PanelBlocks:
                 {
                     "located": located,
                     "scale": np.ascontiguousarray(scale[take], dtype=float),
-                    "block": self.block[genes[first:last]],
+                    "block": block[first:last],
                     "gene_offset": offset,
                     "row_offset": self.row_offset,
                     "indptr_offset": self.indptr_offset,

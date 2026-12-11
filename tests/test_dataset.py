@@ -792,7 +792,7 @@ def test_scaled_ldms_match_each_genes_scaled_ldm(monkeypatch):
     )
     scale = rng.uniform(0.5, 2.0, size=8)
     rows = [slice(0, 6), slice(6, 8)]
-    monkeypatch.setattr(ldm_module, "_ALIGN_ROWS", 3)  # one gene per pass
+    monkeypatch.setattr(ldm_module, "_ALIGN_ENTRIES", 3)  # one gene per pass
     for gene, (got, part) in enumerate(
         zip(blocks.scaled_ldms([0, 1], rows, scale), rows)
     ):
