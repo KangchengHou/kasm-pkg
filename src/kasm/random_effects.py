@@ -912,17 +912,19 @@ def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
             }
             for position in range(len(result.kernel_group_names))
         ]
-        for gene_index, gene in enumerate(model.genes):
-            for position in range(len(result.kernel_group_names)):
-                if not gene_group_mask[gene_index, position]:
-                    continue
-                selected = np.column_stack(
-                    [
-                        model.dataset.variant_values(column, gene) != 0
-                        for column in columns[position]
-                    ]
-                ).any(axis=1)
-                counts[position] += (int(selected.any()), int(selected.sum()))
+        sizes = np.fromiter(
+            model.dataset.variants_per_gene.values(),
+            dtype=np.intp,
+            count=len(model.genes),
+        )
+        starts = np.cumsum(sizes) - sizes
+        for position, group_columns in enumerate(columns):
+            selected = np.zeros(int(sizes.sum()), dtype=bool)
+            for column in group_columns:
+                selected |= model.dataset.variant_values(column) != 0
+            per_gene = np.add.reduceat(selected.astype(np.int64), starts)
+            per_gene = per_gene[gene_group_mask[:, position]]
+            counts[position] = (np.count_nonzero(per_gene), per_gene.sum())
         updates["kernel_group_counts"] = counts
     if include_maf and model.options.maf_col is not None and model.options.maf_bins:
         trace_data = _maf_trace_data(model, stats)
