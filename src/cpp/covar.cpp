@@ -71,29 +71,47 @@ struct WindowRows {
   }
 };
 
+// Burden columns of the members' rows, by rank: row a's nonzero entries
+// at [ptr[a], ptr[a + 1]), and the running sums of every column, the first
+// a rows' at a.
+struct SparseRows {
+  std::vector<int> ptr, col;
+  std::vector<double> val, hi, lo;
+};
+
 // A window kernel's members in one gene, in the kernel's order (by group,
 // position and reach), with their positions, starts and reaches, each
 // variant's rank in that order (-1 off the members), and each member's
 // pairs as the ranges [l0, l1) before it and [r0, r1) after it in that
-// order; every range end is nondecreasing in rank. rows lists the ranks of
-// the members with LD off the diagonal to other members, in order. Running
-// sums along the order are kept as hi + lo pairs, so that a range's sum
-// keeps its precision however large the running sum grows.
+// order; every range end is nondecreasing in rank. Running sums along the
+// order are kept as hi + lo pairs, so that a range's sum keeps its
+// precision however large the running sum grows.
 struct Window {
   int m = 0;
-  std::vector<int> member, rank, group, l0, l1, r0, r1, rows;
-  std::vector<double> position, start, reach, values, hi, lo, right;
-  WindowRows ld;
+  std::vector<int> member, rank, group, l0, l1, r0, r1;
+  std::vector<double> position, start, reach, wm, right, z;
   std::vector<double> tree_hi, tree_lo, block_hi, block_lo;
-  // Running sums of P and U along the members of the gene `summed`, in
-  // the order `summed_member`, for the next kernel with the same order.
+  // What depends on the members' order alone, for the gene `summed` and the
+  // order `summed_member`, which the next kernel with the same order
+  // reuses: running sums of m, beta and delta (hi, lo); P0 = (D S D) U and
+  // U as sparse rows; the LD between members; and the ranks of the members
+  // with any (rows).
   int summed = -1;
-  std::vector<int> summed_member;
-  std::vector<double> p_hi, p_lo, u_hi, u_lo;
+  std::vector<int> summed_member, rows;
+  std::vector<double> hi, lo;
+  SparseRows p0, u;
+  WindowRows ld;
 };
 
 // Per-kernel scratch; KP, KU, ks and kd stay zero outside the kernel in use.
+// partners lists each burden column l's crosses c, with the other column
+// r, at [partner_ptr[l], partner_ptr[l + 1]); cross_of[l * B + r] is the
+// cross of columns l and r in either order, or -1; and need holds, in
+// words of `words` bits each, the set of l and its crosses' other columns.
 struct Scratch {
+  std::vector<int> partner_ptr, partner_cross, partner_col, cross_of;
+  int words = 0;
+  std::vector<uint64_t> need, mask;
   std::vector<int> active, sparse_rows, near;
   std::vector<int64_t> degree;
   std::vector<double> KP, KU, kmu, Ak, dpw, ks, kd, member, diag_sums, forms;
@@ -356,25 +374,29 @@ void load_window(const CovarKernel& k, int64_t off, int n, Window& win) {
   }
 }
 
-// Running sums along the window's order of each member's `width` values,
-// rows of `values` by variant: hi + lo after the first a members, at row a.
-void running_sums(const Window& win, const double* values, int width, std::vector<double>& hi,
-                  std::vector<double>& lo) {
+// Row a + 1 of running sums of `width` columns as hi + lo: row a plus x.
+inline void running_row(std::vector<double>& hi, std::vector<double>& lo, int width, int a,
+                        const double* x) {
   const std::size_t w = static_cast<std::size_t>(width);
-  hi.assign((win.m + 1) * w, 0.0);
-  lo.assign((win.m + 1) * w, 0.0);
-  for (int a = 0; a < win.m; ++a) {
-    const double* x = values + static_cast<std::size_t>(win.member[a]) * w;
-    const double* h = hi.data() + a * w;
-    const double* l = lo.data() + a * w;
-    double* h1 = hi.data() + (a + 1) * w;
-    double* l1 = lo.data() + (a + 1) * w;
-    for (std::size_t c = 0; c < w; ++c) {
-      h1[c] = h[c];
-      l1[c] = l[c];
-      add_exact(h1[c], l1[c], x[c]);
-    }
+  const double* h = hi.data() + a * w;
+  const double* l = lo.data() + a * w;
+  double* h1 = hi.data() + (a + 1) * w;
+  double* l1 = lo.data() + (a + 1) * w;
+  for (std::size_t c = 0; c < w; ++c) {
+    h1[c] = h[c];
+    l1[c] = l[c];
+    add_exact(h1[c], l1[c], x[c]);
   }
+}
+
+// Appends x's nonzero columns as the next row of a sparse rows' list.
+inline void sparse_row(SparseRows& rows, int width, const double* x) {
+  for (int c = 0; c < width; ++c)
+    if (x[c] != 0.0) {
+      rows.col.push_back(c);
+      rows.val.push_back(x[c]);
+    }
+  rows.ptr.push_back(static_cast<int>(rows.col.size()));
 }
 
 // Column c's sum over the members in [from, to).
@@ -442,6 +464,76 @@ void load_window_rows(const GeneInputs& in, Window& win) {
   for (int a = 0; a < win.m; ++a) {
     const int k = in.link_id[win.member[a]];
     if (k >= 0 && ld.ptr[k] < ld.ptr[k + 1]) win.rows.push_back(a);
+  }
+}
+
+// What a window's order alone fixes, once per gene and order: running
+// sums of m, beta and delta, P0 = (D S D) U and U as sparse rows with
+// running sums, and the LD between members.
+void sum_window(const CovarData& d, int g, GeneInputs& in, Window& win) {
+  if (win.summed == g && win.summed_member == win.member) return;
+  win.summed = g;
+  win.summed_member = win.member;
+  const int m = win.m, B = d.n_burden;
+  const double* beta = d.beta + in.off;
+  win.hi.assign(3 * static_cast<std::size_t>(m + 1), 0.0);
+  win.lo.assign(3 * static_cast<std::size_t>(m + 1), 0.0);
+  for (SparseRows* rows : {&win.p0, &win.u}) {
+    rows->ptr.assign(1, 0);
+    rows->col.clear();
+    rows->val.clear();
+    rows->hi.assign(static_cast<std::size_t>(m + 1) * B, 0.0);
+    rows->lo.assign(static_cast<std::size_t>(m + 1) * B, 0.0);
+  }
+  win.right.resize(B);
+  double* p0 = win.right.data();
+  for (int a = 0; a < m; ++a) {
+    const int i = win.member[a];
+    const double values[3] = {in.md[i], beta[i], in.delta[i]};
+    running_row(win.hi, win.lo, 3, a, values);
+    std::fill(p0, p0 + B, 0.0);
+    for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
+      const double* u = in.U.data() + static_cast<std::size_t>(in.col[t]) * B;
+      for (int b = 0; b < B; ++b) p0[b] += in.val[t] * u[b];
+    }
+    const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
+    running_row(win.p0.hi, win.p0.lo, B, a, p0);
+    running_row(win.u.hi, win.u.lo, B, a, u);
+    sparse_row(win.p0, B, p0);
+    sparse_row(win.u, B, u);
+  }
+  load_window_rows(in, win);
+}
+
+// The burden and cross forms x'W x of X's columns, from each member a's
+// later partners [r0, r1): x'W y = sum_a x_a (R y)_a + y_a (R x)_a, for R
+// summing over [r0, r1). As X's rows are sparse, a member's nonzero x_al
+// meets (R x)_a only in column l and its crosses' other columns.
+void window_forms(int B, Scratch& w, const SparseRows& x, double* form) {
+  Window& win = w.window;
+  double* right = win.right.data();
+  const int words = w.words;
+  uint64_t* mask = w.mask.data();
+  for (int a = 0; a < win.m; ++a) {
+    const int r0 = win.r0[a], r1 = win.r1[a], t0 = x.ptr[a], t1 = x.ptr[a + 1];
+    if (r0 == r1 || t0 == t1) continue;
+    std::fill(mask, mask + words, uint64_t{0});
+    for (int t = t0; t < t1; ++t) {
+      const uint64_t* need = w.need.data() + static_cast<std::size_t>(x.col[t]) * words;
+      for (int k = 0; k < words; ++k) mask[k] |= need[k];
+    }
+    for (int k = 0; k < words; ++k)
+      for (uint64_t bits = mask[k]; bits != 0; bits &= bits - 1) {
+        const int c = 64 * k + __builtin_ctzll(bits);
+        right[c] = range_sum(x.hi, x.lo, B, c, r0, r1);
+      }
+    for (int t = t0; t < t1; ++t) {
+      const int l = x.col[t];
+      const double v = x.val[t];
+      form[l] += 2.0 * v * right[l];
+      for (int s = w.partner_ptr[l]; s < w.partner_ptr[l + 1]; ++s)
+        form[B + w.partner_cross[s]] += v * right[w.partner_col[s]];
+    }
   }
 }
 
@@ -602,7 +694,7 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   // rows.
   const std::vector<double>& delta = in.delta;
   w.kmu.assign(n, 0.0);
-  double mkm = 0.0, bkb = 0.0, diagonal_pair = 0.0, window_pair = 0.0;
+  double mkm = 0.0, bkb = 0.0, diagonal_pair = 0.0, window_pair = 0.0, mwm = 0.0;
   for (int i : w.sparse_rows) {
     double km = 0.0, kb = 0.0, kd = 0.0;
     for (int64_t t = kp[i]; t < kp[i + 1]; ++t) {
@@ -694,24 +786,19 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   } else if (windowed) {
     // W v for v = m, b and delta from running sums along the window, less
     // the stored rows, and tr(W S) from S's entries off the diagonal.
-    win.values.resize(3 * static_cast<std::size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      win.values[3 * i] = md[i];
-      win.values[3 * i + 1] = beta[i];
-      win.values[3 * i + 2] = delta[i];
-    }
-    running_sums(win, win.values.data(), 3, win.hi, win.lo);
-    double mwm = 0.0, bwb = 0.0, stored_w = 0.0;
+    sum_window(d, g, in, win);
+    double bwb = 0.0, stored_w = 0.0;
+    mwm = 0.0;
     window_pair = 0.0;
+    win.wm.resize(win.m);
     for (int a = 0; a < win.m; ++a) {
       const int i = win.member[a];
-      const double km = window_sum(win, win.hi, win.lo, 3, 0, a);
+      const double km = win.wm[a] = window_sum(win, win.hi, win.lo, 3, 0, a);
       mwm += md[i] * km;
       bwb += beta[i] * window_sum(win, win.hi, win.lo, 3, 1, a);
       window_pair += delta[i] * window_sum(win, win.hi, win.lo, 3, 2, a);
       w.kmu[i] = km - w.kmu[i];
     }
-    load_window_rows(in, win);
     for (const int a : win.rows) stored_w += window_row(win, in.link_id[win.member[a]], a);
     mkm = mwm - mkm;
     bkb = bwb - bkb;
@@ -818,12 +905,15 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     return complete ? w.dpw[v] : w.dpw[v] - 2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
   };
 
-  // P = R U on the rows K pairs, and P'K P for the burden and cross kernels.
-  for (int i : w.active) p_row(d, in, i);
+  // P = R U on the rows K pairs, and P'K P for the burden and cross kernels;
+  // a window kernel takes P'W P from P0 = (D S D) U, and P only on the
+  // stored rows.
+  if (!windowed)
+    for (int i : w.active) p_row(d, in, i);
   auto P = [&](int i) { return in.P.data() + static_cast<std::size_t>(i) * B; };
   for (int i : w.sparse_rows)
     for (int64_t s = kp[i]; s < kp[i + 1]; ++s) {
-      const double* p = P(kc[s]);
+      const double* p = p_row(d, in, kc[s]);
       for (int b = 0; b < B; ++b) {
         w.KP[static_cast<std::size_t>(i) * B + b] += p[b];
         w.KU[static_cast<std::size_t>(i) * B + b] += U(kc[s], b);
@@ -862,37 +952,25 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   double* form_u = form_p + nf;
   double* form_d = form_u + nf;
   if (windowed) {
-    // P'W P and U'W U from running sums along the window, which a kernel
-    // with the same members in the same order reuses, taking each pair once
-    // from its earlier member a, whose later partners are the range [r0,
-    // r1): x'W y = sum_a x_a (R y)_a + y_a (R x)_a. The stored pairs' forms
-    // follow, with the opposite sign.
-    if (win.summed != g || win.summed_member != win.member) {
-      running_sums(win, in.P.data(), B, win.p_hi, win.p_lo);
-      running_sums(win, in.U.data(), B, win.u_hi, win.u_lo);
-      win.summed = g;
-      win.summed_member = win.member;
-    }
-    win.right.resize(B);
-    double* right = win.right.data();
-    for (int pass = 0; pass < 2; ++pass) {
-      const std::vector<double>& hi = pass ? win.u_hi : win.p_hi;
-      const std::vector<double>& lo = pass ? win.u_lo : win.p_lo;
-      const double* values = pass ? in.U.data() : in.P.data();
-      double* form = pass ? form_u : form_p;
-      for (int a = 0; a < win.m; ++a) {
-        if (win.r0[a] == win.r1[a]) continue;
-        const double* x = values + static_cast<std::size_t>(win.member[a]) * B;
-        for (int b = 0; b < B; ++b) right[b] = range_sum(hi, lo, B, b, win.r0[a], win.r1[a]);
-        for (int b = 0; b < B; ++b) form[b] += 2.0 * x[b] * right[b];
-        for (int c = 0; c < nc; ++c) {
-          const int l = d.cross_left[c], r = d.cross_right[c];
-          form[B + c] += x[l] * right[r] + x[r] * right[l];
-        }
-      }
+    // P'W P and U'W U from the order's sparse rows and running sums. With
+    // P = P0 - m aU' for aU = U'm, P'W P = P0'W P0 - aU z' - z aU' +
+    // (m'W m) aU aU' for z = P0'W m. The stored pairs' forms follow, with
+    // the opposite sign.
+    window_forms(B, w, win.p0, form_p);
+    window_forms(B, w, win.u, form_u);
+    std::vector<double>& z = win.z;
+    z.assign(B, 0.0);
+    for (int a = 0; a < win.m; ++a)
+      for (int t = win.p0.ptr[a]; t < win.p0.ptr[a + 1]; ++t)
+        z[win.p0.col[t]] += win.wm[a] * win.p0.val[t];
+    const std::vector<double>& aU = in.aU;
+    for (int b = 0; b < B; ++b) form_p[b] += aU[b] * (aU[b] * mwm - 2.0 * z[b]);
+    for (int c = 0; c < nc; ++c) {
+      const int l = d.cross_left[c], r = d.cross_right[c];
+      form_p[B + c] += aU[l] * (aU[r] * mwm - z[r]) - aU[r] * z[l];
     }
     for (int i : w.sparse_rows) {
-      const double* p = P(i);
+      const double* p = p_row(d, in, i);
       const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
       double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
       double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
@@ -908,12 +986,18 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
       std::fill(kp_i, kp_i + B, 0.0);
       std::fill(ku_i, ku_i + B, 0.0);
     }
-    for (int i : w.active) {
-      const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
-      const double deg = degree(i);
-      for (int b = 0; b < B; ++b) form_d[b] += deg * u[b] * u[b];
-      for (int c = 0; c < nc; ++c)
-        form_d[B + c] += deg * u[d.cross_left[c]] * u[d.cross_right[c]];
+    // U'diag(degree) U from U's nonzero entries.
+    for (int a = 0; a < win.m; ++a) {
+      const double deg = degree(win.member[a]);
+      for (int t = win.u.ptr[a]; t < win.u.ptr[a + 1]; ++t) {
+        const int l = win.u.col[t];
+        const double x = deg * win.u.val[t];
+        form_d[l] += x * win.u.val[t];
+        for (int s = t + 1; s < win.u.ptr[a + 1]; ++s) {
+          const int c = w.cross_of[static_cast<std::size_t>(l) * B + win.u.col[s]];
+          if (c >= 0) form_d[B + c] += x * win.u.val[s];
+        }
+      }
     }
   } else {
     for (int i : w.active) {
@@ -995,7 +1079,7 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     member_mean2 += md[i] * md[i];
     member_dpw += pair_weight(i);
     member_degree += degree(i);
-    const double* p = P(i);
+    const double* p = p_row(d, in, i);
     for (int b = 0; b < B; ++b) indep[d.burden_index[b]] += p[b] * p[b];
     for (std::size_t x = 0; x < d.cross_index.size(); ++x)
       indep[d.cross_index[x]] += 2.0 * p[d.cross_left[x]] * p[d.cross_right[x]];
@@ -1032,6 +1116,38 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
 void covar_moments(const CovarData& data) {
   GeneInputs inputs;
   Scratch scratch;
+  const int B = data.n_burden, nc = static_cast<int>(data.cross_index.size());
+  scratch.cross_of.assign(static_cast<std::size_t>(B) * B, -1);
+  scratch.partner_ptr.assign(B + 1, 0);
+  for (int c = 0; c < nc; ++c) {
+    const int l = data.cross_left[c], r = data.cross_right[c];
+    scratch.cross_of[static_cast<std::size_t>(l) * B + r] = c;
+    scratch.cross_of[static_cast<std::size_t>(r) * B + l] = c;
+    ++scratch.partner_ptr[l + 1];
+    ++scratch.partner_ptr[r + 1];
+  }
+  for (int b = 0; b < B; ++b) scratch.partner_ptr[b + 1] += scratch.partner_ptr[b];
+  scratch.partner_cross.resize(2 * static_cast<std::size_t>(nc));
+  scratch.partner_col.resize(2 * static_cast<std::size_t>(nc));
+  std::vector<int> fill(scratch.partner_ptr.begin(), scratch.partner_ptr.end() - 1);
+  for (int c = 0; c < nc; ++c) {
+    const int l = data.cross_left[c], r = data.cross_right[c];
+    scratch.partner_cross[fill[l]] = c;
+    scratch.partner_col[fill[l]++] = r;
+    scratch.partner_cross[fill[r]] = c;
+    scratch.partner_col[fill[r]++] = l;
+  }
+  const int words = scratch.words = (B + 63) / 64;
+  scratch.mask.resize(words);
+  scratch.need.assign(static_cast<std::size_t>(B) * words, 0);
+  auto add = [&](int l, int c) {
+    scratch.need[static_cast<std::size_t>(l) * words + c / 64] |= uint64_t{1} << (c % 64);
+  };
+  for (int l = 0; l < B; ++l) {
+    add(l, l);
+    for (int s = scratch.partner_ptr[l]; s < scratch.partner_ptr[l + 1]; ++s)
+      add(l, scratch.partner_col[s]);
+  }
   for (int g = 0; g < data.n_genes; ++g) {
     inputs.off = data.gene_offset[g];
     inputs.n = static_cast<int>(data.gene_offset[g + 1] - inputs.off);
