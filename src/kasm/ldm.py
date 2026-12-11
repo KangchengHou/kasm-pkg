@@ -614,8 +614,14 @@ def _block_eigen(sparse: sps.csr_matrix, vectors):
 
 
 def _dense_pinv_quadform(covariance, vector, rtol):
-    """``vector' R+ vector`` and the retained rank from a dense eigensolve."""
-    values, basis = eigh((covariance + covariance.T) / 2, check_finite=False)
+    """``vector' R+ vector`` and the retained rank from a dense eigensolve.
+
+    LAPACK's QR driver defines the reference answer; the default MRRR driver
+    can fail on near-singular LD.
+    """
+    values, basis = eigh(
+        (covariance + covariance.T) / 2, driver="ev", check_finite=False
+    )
     scale = np.max(np.abs(values), initial=0.0)
     support = np.abs(values) > scale * rtol
     if np.any(values[support] < 0):

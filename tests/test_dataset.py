@@ -719,6 +719,21 @@ def test_pinv_quadforms_handle_null_directions_and_fall_back_near_the_cut():
     assert list(ranks) == [1, 1, 1]
 
 
+def test_dense_pinv_quadform_uses_the_qr_eigensolver(monkeypatch):
+    from kasm import ldm
+
+    drivers = []
+    original = ldm.eigh
+
+    def recording(matrix, **kwargs):
+        drivers.append(kwargs.get("driver"))
+        return original(matrix, **kwargs)
+
+    monkeypatch.setattr(ldm, "eigh", recording)
+    assert _dense_pinv_quadform(np.eye(2), np.ones(2), 1e-6) == (2.0, 2)
+    assert drivers == ["ev"]
+
+
 def test_pinv_quadforms_reject_negative_supported_eigenvalues():
     sparse = sps.csr_matrix(np.array([[1.0, 2.0], [2.0, 1.0]]))
     with pytest.raises(np.linalg.LinAlgError, match="negative supported"):
