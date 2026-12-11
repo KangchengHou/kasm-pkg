@@ -1,4 +1,4 @@
-// Per-gene moments of one sparse covar kernel against each gene's LD.
+// Per-gene moments of sparse covar kernels against each gene's LD.
 //
 // A covar kernel K selects variant pairs within a gene: binary, symmetric,
 // zero diagonal. With the gene's LD R = D S D - m m' (aligned.hpp), its
@@ -12,7 +12,7 @@
 // variants that share a group less its stored rows, so that near-complete
 // kernels cost a pass over the LD rather than over their pairs. A split
 // grouped gene pairs only the variants of a group that its subgroups keep
-// apart.
+// apart. Every kernel of a gene shares one alignment of its LD and designs.
 #pragma once
 
 #include <cstdint>
@@ -22,30 +22,19 @@
 
 namespace kasm {
 
-struct CovarData {
-  int n_genes = 0, n_burden = 0, n_diag = 0, n_base = 0;
-  int64_t n_rows = 0;  // variants of all genes
+// One covar kernel over the genes of a CovarData, and its outputs.
+struct CovarKernel {
   bool with_indep = false;
-  const int64_t* gene_offset = nullptr;  // n_genes + 1
-  PanelArrays panel;
-  const double* beta = nullptr;
-  // Column-major: burden (n_burden, n_rows) and diag (n_diag, n_rows).
-  const double* burden = nullptr;
-  const double* diag = nullptr;
   // K's rows for every variant: global offsets (n_rows + 1), gene-local columns.
-  const int64_t* kernel_indptr = nullptr;
-  const int32_t* kernel_indices = nullptr;
-  // Optional: kernel_minus marks grouped genes (n_genes), and kernel_group
-  // holds each variant's group within its gene, 0 .. G - 1, or -1 (n_rows).
-  // kernel_subgroup, also optional, splits a grouped gene whose members all
-  // have a subgroup, each inside one group; other rows hold -1 (n_rows).
-  const uint8_t* kernel_minus = nullptr;
-  const int32_t* kernel_group = nullptr;
-  const int32_t* kernel_subgroup = nullptr;
-  // Base kernel of each burden column, cross pair and diagonal column; the
-  // independent kernels with their diagonal columns.
-  std::vector<int> burden_index, cross_left, cross_right, cross_index, diag_index;
-  std::vector<int> independent_index, independent_column;
+  const int64_t* indptr = nullptr;
+  const int32_t* indices = nullptr;
+  // Optional: minus marks grouped genes (n_genes), and group holds each
+  // variant's group within its gene, 0 .. G - 1, or -1 (n_rows). subgroup,
+  // also optional, splits a grouped gene whose members all have a
+  // subgroup, each inside one group; other rows hold -1 (n_rows).
+  const uint8_t* minus = nullptr;
+  const int32_t* group = nullptr;
+  const int32_t* subgroup = nullptr;
   // Gene-major outputs, n_added = 1 + with_indep rows (the added diagonal
   // kernel first, K last) and width = n_base + n_added columns.
   double* pair_trace = nullptr;   // n_added x width
@@ -55,6 +44,22 @@ struct CovarData {
   double* denominator = nullptr;  // width
   int64_t* pair_counts = nullptr;
   uint8_t* eligible = nullptr;
+};
+
+struct CovarData {
+  int n_genes = 0, n_burden = 0, n_diag = 0, n_base = 0;
+  int64_t n_rows = 0;  // variants of all genes
+  const int64_t* gene_offset = nullptr;  // n_genes + 1
+  PanelArrays panel;
+  const double* beta = nullptr;
+  // Column-major: burden (n_burden, n_rows) and diag (n_diag, n_rows).
+  const double* burden = nullptr;
+  const double* diag = nullptr;
+  // Base kernel of each burden column, cross pair and diagonal column; the
+  // independent kernels with their diagonal columns.
+  std::vector<int> burden_index, cross_left, cross_right, cross_index, diag_index;
+  std::vector<int> independent_index, independent_column;
+  std::vector<CovarKernel> kernels;
 };
 
 void covar_moments(const CovarData& data);

@@ -80,6 +80,7 @@ def _covar_model(
     maf_scaled=False,
     burden_cols=("constant", "score"),
     kernel_fun=distance_covar_kernels,
+    with_indep=False,
 ):
     frame = dataset.variant_df().with_columns(
         (pl.col("gene").cum_count().over("gene") - 1)
@@ -104,6 +105,7 @@ def _covar_model(
                     "burden_cols": list(burden_cols),
                     "independent_col": "constant",
                     "extra_covar_kernel_fun": kernel_fun,
+                    "extra_covar_with_indep": with_indep,
                 }
             },
             variant_variance_from_maf=maf_scaled,
@@ -130,18 +132,24 @@ def _base_dense_kernels(model, gene):
 
 # Three burden columns give several cross kernels, whose positions are
 # strided in the kernel index.
+@pytest.mark.parametrize("with_indep", [False, True])
 @pytest.mark.parametrize(
     "burden_cols",
     [("constant", "score"), ("constant", "score", "position_coordinate")],
 )
-def test_covar_statistics_match_dense_matrix_oracles(synthetic_dataset, burden_cols):
-    model = _covar_model(synthetic_dataset, burden_cols=burden_cols)
+def test_covar_statistics_match_dense_matrix_oracles(
+    synthetic_dataset, burden_cols, with_indep
+):
+    model = _covar_model(
+        synthetic_dataset, burden_cols=burden_cols, with_indep=with_indep
+    )
     model.compute_suffstats()
     covar = model.suffstats.covar_extensions
+    n_base, added = model.n_kernels, 2 if with_indep else 1
 
     assert tuple(covar) == ("all:near", "all:far")
     assert all(
-        extension.pair_trace.shape == (model.dataset.n_genes, 1, model.n_kernels + 1)
+        extension.pair_trace.shape == (model.dataset.n_genes, added, n_base + added)
         for extension in covar.values()
     )
 
@@ -157,27 +165,29 @@ def test_covar_statistics_match_dense_matrix_oracles(synthetic_dataset, burden_c
         covar_kernels = distance_covar_kernels(model.dataset.variant_df()[rows])
         for covar_kernel_index, name in enumerate(covar):
             kernel = covar_kernels[name.removeprefix("all:")].toarray()
-            assert covar[name].trace[gene_index, 0] == pytest.approx(
-                np.trace(kernel @ residual)
-            )
-            assert covar[name].quadform[gene_index, 0] == pytest.approx(
-                beta_tilde @ kernel @ beta_tilde
-            )
-            assert covar[name].pair_trace[gene_index, 0, -1] == pytest.approx(
-                np.trace(kernel @ residual @ kernel @ residual)
-            )
-            expected_cross = np.array(
-                [
-                    np.trace(base_kernel @ residual @ kernel @ residual)
-                    for base_kernel in base
-                ]
-            )
-            np.testing.assert_allclose(
-                covar[name].pair_trace[gene_index, 0, :-1],
-                expected_cross,
-                rtol=1e-9,
-                atol=1e-24,
-            )
+            # The added kernels in order: the paired variants' diagonal, then K.
+            added_kernels = [kernel]
+            if with_indep:
+                added_kernels.insert(0, np.diag((kernel.sum(axis=1) > 0) * 1.0))
+            for row, added_kernel in enumerate(added_kernels):
+                assert covar[name].trace[gene_index, row] == pytest.approx(
+                    np.trace(added_kernel @ residual)
+                )
+                assert covar[name].quadform[gene_index, row] == pytest.approx(
+                    beta_tilde @ added_kernel @ beta_tilde
+                )
+                expected = np.array(
+                    [
+                        np.trace(other @ residual @ added_kernel @ residual)
+                        for other in (*base, *added_kernels)
+                    ]
+                )
+                np.testing.assert_allclose(
+                    covar[name].pair_trace[gene_index, row],
+                    expected,
+                    rtol=1e-9,
+                    atol=1e-24,
+                )
 
 
 def test_random_suffstats_never_materialize_dense_ld(

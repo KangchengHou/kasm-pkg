@@ -1310,8 +1310,9 @@ def _target_slice(target, g0, g1):
 
 def _covar_suffstats(model, beta_tilde):
     """Covar extensions: each gene's kernels from the caller's function, then
-    each kernel's checks and moments against every gene's scaled LD, a chunk
-    of genes at a time, in one compiled pass."""
+    a chunk of genes at a time, every kernel's checks and their moments
+    against the genes' scaled LD in one compiled pass, which aligns each
+    gene's LD and designs once for all its kernels."""
     if not model.options.extra_covar_kernel_functions():
         return {}, {}
     from kasm import _core
@@ -1373,10 +1374,10 @@ def _covar_suffstats(model, beta_tilde):
             diag=model._design(layout.diagonal_indices, None, rows).T,
             n_base=n_base,
         )
+        kernels = []
         for name, group, name_parts, name_codes in zip(
             names, groups, parts, codes, strict=True
         ):
-            out = covar_arrays[name]
             kernel_indptr, kernel_indices, kernel_minus, kernel_group, subgroup = (
                 _checked_covar_kernels(
                     name,
@@ -1387,9 +1388,8 @@ def _covar_suffstats(model, beta_tilde):
                     support[group][rows],
                 )
             )
-            _core.covar_moments(
+            kernels.append(
                 dict(
-                    chunk,
                     kernel_indptr=kernel_indptr,
                     kernel_indices=kernel_indices,
                     kernel_minus=kernel_minus,
@@ -1398,9 +1398,10 @@ def _covar_suffstats(model, beta_tilde):
                     with_indep=model.options.kernel_groups[group][
                         "extra_covar_with_indep"
                     ],
-                    **{key: value[g0:g1] for key, value in out.items()},
+                    **{key: value[g0:g1] for key, value in covar_arrays[name].items()},
                 )
             )
+        _core.covar_moments(dict(chunk, kernels=kernels))
     for out in covar_arrays.values():
         out["eligible"] = out["eligible"].astype(bool)
     return covar_arrays, dict(zip(names, groups, strict=True))

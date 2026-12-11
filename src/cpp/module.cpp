@@ -389,6 +389,68 @@ std::vector<int> int64_vector(const nb::dict& d, const char* key) {
   return to_ints(exact<Ints>(d[key], key));
 }
 
+// One kernel's arrays and outputs over the CovarData's genes, checked.
+kasm::CovarKernel covar_kernel(const nb::dict& k, const kasm::CovarData& data) {
+  const std::size_t genes = static_cast<std::size_t>(data.n_genes);
+  const std::size_t rows = static_cast<std::size_t>(data.n_rows);
+  kasm::CovarKernel kernel;
+  kernel.with_indep = nb::cast<bool>(k["with_indep"]);
+  kernel.indptr = sized<Ints>(k, "kernel_indptr", rows + 1, false);
+  Int32s kernel_indices = exact<Int32s>(k["kernel_indices"], "kernel_indices");
+  kernel.indices = kernel_indices.data();
+  // Each gene's kernel rows stay inside the index buffer and its own columns.
+  if (kernel.indptr[0] != 0 ||
+      kernel.indptr[rows] != static_cast<std::int64_t>(kernel_indices.size()))
+    throw std::invalid_argument("invalid covar kernel offsets");
+  for (std::size_t i = 0; i < rows; ++i)
+    if (kernel.indptr[i + 1] < kernel.indptr[i])
+      throw std::invalid_argument("invalid covar kernel offsets");
+  for (std::size_t g = 0; g < genes; ++g) {
+    const std::int64_t n = data.gene_offset[g + 1] - data.gene_offset[g];
+    for (std::int64_t t = kernel.indptr[data.gene_offset[g]];
+         t < kernel.indptr[data.gene_offset[g + 1]]; ++t)
+      if (kernel.indices[t] < 0 || kernel.indices[t] >= n)
+        throw std::invalid_argument("covar kernel column out of range");
+  }
+  const std::size_t added = kernel.with_indep ? 2 : 1, width = data.n_base + added;
+  kernel.pair_trace = sized<Writable>(k, "pair_trace", genes * added * width, false);
+  kernel.trace = sized<Writable>(k, "trace", genes * added, false);
+  kernel.quadform = sized<Writable>(k, "quadform", genes * added, false);
+  kernel.numerator = sized<Writable>(k, "numerator_weights", genes * width, false);
+  kernel.denominator = sized<Writable>(k, "denominator_weights", genes * width, false);
+  kernel.pair_counts = sized<OutInts>(k, "pair_counts", genes, false);
+  kernel.eligible = sized<OutBytes>(k, "eligible", genes, false);
+  // Grouped genes: every member's group indexes within its gene and, in a
+  // split gene, so does its subgroup, which sits inside one group.
+  kernel.minus = sized<Bytes>(k, "kernel_minus", genes, true);
+  kernel.group = sized<Int32s>(k, "kernel_group", rows, kernel.minus == nullptr);
+  kernel.subgroup = sized<Int32s>(k, "kernel_subgroup", rows, true);
+  if (kernel.subgroup != nullptr && kernel.minus == nullptr)
+    throw std::invalid_argument("covar kernel subgroups need groups");
+  std::vector<std::int32_t> owner;
+  for (std::size_t g = 0; kernel.minus != nullptr && g < genes; ++g) {
+    if (!kernel.minus[g]) continue;
+    const std::int64_t off = data.gene_offset[g], n = data.gene_offset[g + 1] - off;
+    const std::int32_t* group = kernel.group + off;
+    for (std::int64_t i = 0; i < n; ++i)
+      if (group[i] < -1 || group[i] >= n)
+        throw std::invalid_argument("covar kernel group out of range");
+    if (kernel.subgroup == nullptr) continue;
+    const std::int32_t* sub = kernel.subgroup + off;
+    const bool split = std::any_of(sub, sub + n, [](std::int32_t s) { return s >= 0; });
+    owner.assign(n, -1);
+    for (std::int64_t i = 0; i < n; ++i) {
+      if (sub[i] < -1 || sub[i] >= n || (split && (sub[i] >= 0) != (group[i] >= 0)))
+        throw std::invalid_argument("covar kernel subgroup out of range");
+      if (sub[i] < 0) continue;
+      if (owner[sub[i]] >= 0 && owner[sub[i]] != group[i])
+        throw std::invalid_argument("covar kernel subgroups must sit inside groups");
+      owner[sub[i]] = group[i];
+    }
+  }
+  return kernel;
+}
+
 void covar_moments(nb::dict d) {
   kasm::CovarData data;
   Ints gene_offset = exact<Ints>(d["gene_offset"], "gene_offset");
@@ -408,29 +470,11 @@ void covar_moments(nb::dict d) {
   data.n_burden = static_cast<int>(burden.shape(0));
   data.n_diag = static_cast<int>(diag.shape(0));
   data.n_base = nb::cast<int>(d["n_base"]);
-  data.with_indep = nb::cast<bool>(d["with_indep"]);
   data.gene_offset = gene_offset.data();
   data.burden = burden.data();
   data.diag = diag.data();
   data.panel = panel_arrays(d, data.gene_offset, genes, rows);
   data.beta = sized<Doubles>(d, "beta", rows, false);
-  data.kernel_indptr = sized<Ints>(d, "kernel_indptr", rows + 1, false);
-  Int32s kernel_indices = exact<Int32s>(d["kernel_indices"], "kernel_indices");
-  data.kernel_indices = kernel_indices.data();
-  // Each gene's kernel rows stay inside the index buffer and its own columns.
-  if (data.kernel_indptr[0] != 0 ||
-      data.kernel_indptr[rows] != static_cast<std::int64_t>(kernel_indices.size()))
-    throw std::invalid_argument("invalid covar kernel offsets");
-  for (std::size_t i = 0; i < rows; ++i)
-    if (data.kernel_indptr[i + 1] < data.kernel_indptr[i])
-      throw std::invalid_argument("invalid covar kernel offsets");
-  for (std::size_t g = 0; g < genes; ++g) {
-    const std::int64_t n = data.gene_offset[g + 1] - data.gene_offset[g];
-    for (std::int64_t t = data.kernel_indptr[data.gene_offset[g]];
-         t < data.kernel_indptr[data.gene_offset[g + 1]]; ++t)
-      if (data.kernel_indices[t] < 0 || data.kernel_indices[t] >= n)
-        throw std::invalid_argument("covar kernel column out of range");
-  }
   data.burden_index = int64_vector(d, "burden_index");
   data.cross_left = int64_vector(d, "cross_left");
   data.cross_right = int64_vector(d, "cross_right");
@@ -458,42 +502,8 @@ void covar_moments(nb::dict d) {
     if (!in_base(data.independent_index[q]) || data.independent_column[q] < 0 ||
         data.independent_column[q] >= nd)
       throw std::invalid_argument("covar kernel position out of range");
-  const std::size_t added = data.with_indep ? 2 : 1, width = nb_ + added;
-  data.pair_trace = sized<Writable>(d, "pair_trace", genes * added * width, false);
-  data.trace = sized<Writable>(d, "trace", genes * added, false);
-  data.quadform = sized<Writable>(d, "quadform", genes * added, false);
-  data.numerator = sized<Writable>(d, "numerator_weights", genes * width, false);
-  data.denominator = sized<Writable>(d, "denominator_weights", genes * width, false);
-  data.pair_counts = sized<OutInts>(d, "pair_counts", genes, false);
-  data.eligible = sized<OutBytes>(d, "eligible", genes, false);
-  // Grouped genes: every member's group indexes within its gene and, in a
-  // split gene, so does its subgroup, which sits inside one group.
-  data.kernel_minus = sized<Bytes>(d, "kernel_minus", genes, true);
-  data.kernel_group = sized<Int32s>(d, "kernel_group", rows, data.kernel_minus == nullptr);
-  data.kernel_subgroup = sized<Int32s>(d, "kernel_subgroup", rows, true);
-  if (data.kernel_subgroup != nullptr && data.kernel_minus == nullptr)
-    throw std::invalid_argument("covar kernel subgroups need groups");
-  std::vector<std::int32_t> owner;
-  for (std::size_t g = 0; data.kernel_minus != nullptr && g < genes; ++g) {
-    if (!data.kernel_minus[g]) continue;
-    const std::int64_t off = data.gene_offset[g], n = data.gene_offset[g + 1] - off;
-    const std::int32_t* group = data.kernel_group + off;
-    for (std::int64_t i = 0; i < n; ++i)
-      if (group[i] < -1 || group[i] >= n)
-        throw std::invalid_argument("covar kernel group out of range");
-    if (data.kernel_subgroup == nullptr) continue;
-    const std::int32_t* sub = data.kernel_subgroup + off;
-    const bool split = std::any_of(sub, sub + n, [](std::int32_t s) { return s >= 0; });
-    owner.assign(n, -1);
-    for (std::int64_t i = 0; i < n; ++i) {
-      if (sub[i] < -1 || sub[i] >= n || (split && (sub[i] >= 0) != (group[i] >= 0)))
-        throw std::invalid_argument("covar kernel subgroup out of range");
-      if (sub[i] < 0) continue;
-      if (owner[sub[i]] >= 0 && owner[sub[i]] != group[i])
-        throw std::invalid_argument("covar kernel subgroups must sit inside groups");
-      owner[sub[i]] = group[i];
-    }
-  }
+  for (nb::handle kernel : nb::cast<nb::list>(d["kernels"]))
+    data.kernels.push_back(covar_kernel(nb::cast<nb::dict>(kernel), data));
   nb::gil_scoped_release release;
   kasm::covar_moments(data);
 }
@@ -848,7 +858,7 @@ NB_MODULE(_core, m) {
         nb::arg("rtol"),
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("covar_moments", &covar_moments, nb::arg("data"),
-        "Per-gene moments of one sparse covar kernel against each gene's LD.");
+        "Per-gene moments of sparse covar kernels against each gene's LD.");
   m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("parts"),
         nb::arg("support"), nb::arg("minus") = nb::none(), nb::arg("group") = nb::none(),
         nb::arg("subgroup") = nb::none(),

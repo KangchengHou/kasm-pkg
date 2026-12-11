@@ -23,11 +23,25 @@ struct Grouping {
   bool member(int i) const { return code[i] >= 0; }
 };
 
+// One gene's inputs that every kernel shares, built when the first kernel
+// with pairs in the gene needs them: its aligned LD (row_ptr, col, val) and
+// scaled mean md, the designs U and W variant-major, m'U, sum_v W_vk m_v^2,
+// and, a row at a time as kernels reach them, P = R U and Q = (D S D)(W o m).
+struct GeneInputs {
+  int n = 0;
+  int64_t off = 0;
+  bool ready = false;
+  std::vector<int> inv, row_ptr, col;
+  std::vector<double> val, md, U, W, aU, wmd2, P, Q;
+  std::vector<char> has_p, has_q;
+};
+
+// Per-kernel scratch; KP and KU stay zero outside the kernel in use.
 struct Scratch {
-  std::vector<int> inv, row_ptr, col, touched, active, sparse_rows;
+  std::vector<int> touched, active, sparse_rows, near;
   std::vector<int64_t> degree;
-  std::vector<double> val, md, U, W, P, KP, KU, kmu, Ak, dpw, left, right, row, member, aU;
-  std::vector<char> mark;
+  std::vector<double> KP, KU, kmu, Ak, dpw, left, right, row, member, diag_sums;
+  std::vector<char> mark, near_mark;
   Grouping outer, inner;
 };
 
@@ -41,6 +55,60 @@ void gather(const double* source, int columns, int64_t n_rows, int n, int64_t of
   }
 }
 
+void prepare(const CovarData& d, int g, GeneInputs& in, Scratch& w) {
+  if (in.ready) return;
+  in.ready = true;
+  const int n = in.n, B = d.n_burden;
+  align_gene(d.panel, g, n, in.off, in.inv, in.row_ptr, in.col, in.val, in.md);
+  gather(d.burden, B, d.n_rows, n, in.off, in.U);
+  gather(d.diag, d.n_diag, d.n_rows, n, in.off, in.W);
+  in.aU.assign(B, 0.0);
+  for (int i = 0; i < n; ++i)
+    for (int b = 0; b < B; ++b) in.aU[b] += in.md[i] * in.U[static_cast<std::size_t>(i) * B + b];
+  const int nd = d.n_diag;
+  in.wmd2.assign(nd, 0.0);
+  for (int v = 0; v < n; ++v)
+    for (int k = 0; k < nd; ++k)
+      in.wmd2[k] += in.W[static_cast<std::size_t>(v) * nd + k] * in.md[v] * in.md[v];
+  in.P.resize(static_cast<std::size_t>(n) * B);
+  in.has_p.assign(n, 0);
+  in.Q.resize(static_cast<std::size_t>(n) * nd);
+  in.has_q.assign(n, 0);
+  w.KP.assign(static_cast<std::size_t>(n) * B, 0.0);
+  w.KU.assign(static_cast<std::size_t>(n) * B, 0.0);
+}
+
+// Row i of P = R U.
+const double* p_row(const CovarData& d, GeneInputs& in, int i) {
+  const int B = d.n_burden;
+  double* p = in.P.data() + static_cast<std::size_t>(i) * B;
+  if (in.has_p[i]) return p;
+  in.has_p[i] = 1;
+  std::fill(p, p + B, 0.0);
+  for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
+    const double* u = in.U.data() + static_cast<std::size_t>(in.col[t]) * B;
+    for (int b = 0; b < B; ++b) p[b] += in.val[t] * u[b];
+  }
+  for (int b = 0; b < B; ++b) p[b] -= in.md[i] * in.aU[b];
+  return p;
+}
+
+// Row i of Q = (D S D)(W o m): sum_v (D S D)_iv W_vk m_v.
+const double* q_row(const CovarData& d, GeneInputs& in, int i) {
+  const int nd = d.n_diag;
+  double* q = in.Q.data() + static_cast<std::size_t>(i) * nd;
+  if (in.has_q[i]) return q;
+  in.has_q[i] = 1;
+  std::fill(q, q + nd, 0.0);
+  for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
+    const int v = in.col[t];
+    const double a = in.val[t] * in.md[v];
+    const double* wv = in.W.data() + static_cast<std::size_t>(v) * nd;
+    for (int k = 0; k < nd; ++k) q[k] += a * wv[k];
+  }
+  return q;
+}
+
 void count_groups(Grouping& p, const int32_t* code, int n) {
   p.code = code;
   p.n_groups = 0;
@@ -51,7 +119,7 @@ void count_groups(Grouping& p, const int32_t* code, int n) {
 }
 
 // The members in group order and Y = S A, once the gene's LD is aligned.
-void group_rows(Grouping& p, int n, const Scratch& w) {
+void group_rows(Grouping& p, int n, const GeneInputs& in) {
   p.first.assign(p.n_groups + 1, 0);
   for (int h = 0; h < p.n_groups; ++h) p.first[h + 1] = p.first[h] + p.count[h];
   p.order.resize(p.first[p.n_groups]);
@@ -65,14 +133,14 @@ void group_rows(Grouping& p, int n, const Scratch& w) {
   p.y_group.clear();
   p.y_val.clear();
   for (int v = 0; v < n; ++v) {
-    for (int t = w.row_ptr[v]; t < w.row_ptr[v + 1]; ++t) {
-      const int h = p.code[w.col[t]];
+    for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) {
+      const int h = p.code[in.col[t]];
       if (h < 0) continue;
       if (!p.mark[h]) {
         p.mark[h] = 1;
         p.touched.push_back(h);
       }
-      p.buffer[h] += w.val[t];
+      p.buffer[h] += in.val[t];
     }
     for (int h : p.touched) {
       p.y_group.push_back(h);
@@ -140,36 +208,37 @@ double row_square(const Grouping& p, int v) {
   return sum;
 }
 
-void gene_moments(const CovarData& d, int g, Scratch& w) {
+void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneInputs& in,
+                    Scratch& w) {
   const int B = d.n_burden, nd = d.n_diag, nb = d.n_base;
-  const int added = d.with_indep ? 2 : 1, width = nb + added, last = added - 1;
-  const int64_t off = d.gene_offset[g];
-  const int n = static_cast<int>(d.gene_offset[g + 1] - off);
-  double* pair = d.pair_trace + static_cast<std::size_t>(g) * added * width;
-  double* trace = d.trace + static_cast<std::size_t>(g) * added;
-  double* quad = d.quadform + static_cast<std::size_t>(g) * added;
-  double* numer = d.numerator + static_cast<std::size_t>(g) * width;
-  double* denom = d.denominator + static_cast<std::size_t>(g) * width;
+  const int added = kernel.with_indep ? 2 : 1, width = nb + added, last = added - 1;
+  const int64_t off = in.off;
+  const int n = in.n;
+  double* pair = kernel.pair_trace + static_cast<std::size_t>(g) * added * width;
+  double* trace = kernel.trace + static_cast<std::size_t>(g) * added;
+  double* quad = kernel.quadform + static_cast<std::size_t>(g) * added;
+  double* numer = kernel.numerator + static_cast<std::size_t>(g) * width;
+  double* denom = kernel.denominator + static_cast<std::size_t>(g) * width;
   std::fill(pair, pair + added * width, 0.0);
   std::fill(trace, trace + added, 0.0);
   std::fill(quad, quad + added, 0.0);
   std::fill(numer, numer + width, 0.0);
   std::fill(denom, denom + width, 0.0);
-  const int64_t* kp = d.kernel_indptr + off;
-  const int32_t* kc = d.kernel_indices;
+  const int64_t* kp = kernel.indptr + off;
+  const int32_t* kc = kernel.indices;
   // A grouped gene's K is C - (its stored rows) for C the outer grouping's
   // complete kernel or, split by an inner grouping that refines it with the
   // same members, the pairs of an outer group that are apart in the inner
   // one: C = A A' - A2 A2'. Every moment of C costs a pass over the LD.
   Grouping& outer = w.outer;
   Grouping& inner = w.inner;
-  const bool grouped = d.kernel_minus != nullptr && d.kernel_minus[g];
+  const bool grouped = kernel.minus != nullptr && kernel.minus[g];
   bool split = false;
   w.degree.assign(n, 0);
   if (grouped) {
-    count_groups(outer, d.kernel_group + off, n);
-    if (d.kernel_subgroup != nullptr) {
-      count_groups(inner, d.kernel_subgroup + off, n);
+    count_groups(outer, kernel.group + off, n);
+    if (kernel.subgroup != nullptr) {
+      count_groups(inner, kernel.subgroup + off, n);
       split = inner.n_groups > 0;
     }
     for (int i = 0; i < n; ++i) {
@@ -183,17 +252,18 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   }
   int64_t ordered = 0;
   for (int i = 0; i < n; ++i) ordered += w.degree[i];
-  d.pair_counts[g] = ordered / 2;
-  d.eligible[g] = ordered > 0;
+  kernel.pair_counts[g] = ordered / 2;
+  kernel.eligible[g] = ordered > 0;
   if (ordered == 0) return;
 
-  align_gene(d.panel, g, n, off, w.inv, w.row_ptr, w.col, w.val, w.md);
-  gather(d.burden, B, d.n_rows, n, off, w.U);
-  gather(d.diag, nd, d.n_rows, n, off, w.W);
+  prepare(d, g, in, w);
   const double* beta = d.beta + off;
-  const std::vector<double>& md = w.md;
-  auto U = [&](int i, int b) { return w.U[static_cast<std::size_t>(i) * B + b]; };
-  auto W = [&](int i, int k) { return w.W[static_cast<std::size_t>(i) * nd + k]; };
+  const std::vector<double>& md = in.md;
+  const std::vector<int>& row_ptr = in.row_ptr;
+  const std::vector<int>& col = in.col;
+  const std::vector<double>& val = in.val;
+  auto U = [&](int i, int b) { return in.U[static_cast<std::size_t>(i) * B + b]; };
+  auto W = [&](int i, int k) { return in.W[static_cast<std::size_t>(i) * nd + k]; };
   auto degree = [&](int i) { return static_cast<double>(w.degree[i]); };
   // Rows with stored entries, and the rows K pairs: every other row of K,
   // K S, S K and K R is zero.
@@ -221,9 +291,9 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
     }
     mkm += md[i] * w.kmu[i];
     bkb += beta[i] * kb;
-    for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) w.row[w.col[t]] += w.val[t];
+    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.row[col[t]] += val[t];
     for (int64_t t = kp[i]; t < kp[i + 1]; ++t) stored += w.row[kc[t]];
-    for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) w.row[w.col[t]] = 0.0;
+    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.row[col[t]] = 0.0;
   }
   if (grouped) {
     // C v for v = m and b from group sums, less the stored rows; split, the
@@ -253,10 +323,10 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
         bcb -= beta[i] * beta[i];
       }
       w.kmu[i] = (outer.sums[2 * outer.code[i]] - own) - w.kmu[i];
-      for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) {
-        const int j = w.col[t];
+      for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) {
+        const int j = col[t];
         if (j != i && outer.code[j] == outer.code[i] && !(split && inner.code[j] == inner.code[i]))
-          stored_c += w.val[t];
+          stored_c += val[t];
       }
     }
     mkm = mcm - mkm;
@@ -268,39 +338,55 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
 
   // tr(K R K R) and the diagonal pair weights sum_r (K R)_rv R_rv, from the
   // stored rows of K S and S K, then the rank-one corrections.
+  // A = (D S D) K m. An explicit kernel's K m is zero off its rows, and only
+  // its rows of A are read; its diagonal pair weights take the rest from Q.
   w.Ak.assign(n, 0.0);
-  for (int i = 0; i < n; ++i)
-    for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t) w.Ak[i] += w.val[t] * w.kmu[w.col[t]];
+  if (grouped) {
+    for (int i = 0; i < n; ++i)
+      for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.Ak[i] += val[t] * w.kmu[col[t]];
+  } else {
+    for (int i : w.active)
+      for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.Ak[i] += val[t] * w.kmu[col[t]];
+  }
   w.left.assign(n, 0.0);
   w.right.assign(n, 0.0);
   w.mark.assign(n, 0);
   w.dpw.assign(n, 0.0);
+  w.near_mark.assign(n, 0);
+  w.near.clear();
   double self_pair = 0.0;
   for (int r : w.sparse_rows) {
     w.touched.clear();
     for (int64_t s = kp[r]; s < kp[r + 1]; ++s) {
       const int j = kc[s];
-      for (int t = w.row_ptr[j]; t < w.row_ptr[j + 1]; ++t) {
-        const int v = w.col[t];
+      for (int t = row_ptr[j]; t < row_ptr[j + 1]; ++t) {
+        const int v = col[t];
         if (!w.mark[v]) {
           w.mark[v] = 1;
           w.touched.push_back(v);
         }
-        w.left[v] += w.val[t];
+        w.left[v] += val[t];
       }
     }
-    for (int t = w.row_ptr[r]; t < w.row_ptr[r + 1]; ++t) {
-      const int j = w.col[t];
-      for (int64_t s = kp[j]; s < kp[j + 1]; ++s) w.right[kc[s]] += w.val[t];
+    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
+      const int j = col[t];
+      for (int64_t s = kp[j]; s < kp[j + 1]; ++s) w.right[kc[s]] += val[t];
     }
     for (int v : w.touched) self_pair += w.left[v] * w.right[v];
-    for (int t = w.row_ptr[r]; t < w.row_ptr[r + 1]; ++t) w.dpw[w.col[t]] += w.left[w.col[t]] * w.val[t];
+    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
+      const int v = col[t];
+      w.dpw[v] += w.left[v] * val[t];
+      if (!w.near_mark[v]) {
+        w.near_mark[v] = 1;
+        w.near.push_back(v);
+      }
+    }
     for (int v : w.touched) {
       w.left[v] = 0.0;
       w.mark[v] = 0;
     }
-    for (int t = w.row_ptr[r]; t < w.row_ptr[r + 1]; ++t) {
-      const int j = w.col[t];
+    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
+      const int j = col[t];
       for (int64_t s = kp[j]; s < kp[j + 1]; ++s) w.right[kc[s]] = 0.0;
     }
   }
@@ -310,17 +396,17 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
     // |A2'S A2|^2; tr(C S Ks S) = tr(A'S Ks S A) - sum_i x_i (S Ks S)_ii,
     // or split tr(A'S Ks S A) - tr(A2'S Ks S A2); and (S C S)_vv = |Y_v|^2 -
     // sum_i x_i S_vi^2, or split |Y_v|^2 - |Y2_v|^2.
-    group_rows(outer, n, w);
+    group_rows(outer, n, in);
     double ccss = group_square(outer, outer), cskss = stored_square(outer, w, kp, kc);
     if (split) {
-      group_rows(inner, n, w);
+      group_rows(inner, n, in);
       ccss += -2.0 * group_square(outer, inner) + group_square(inner, inner);
       cskss -= stored_square(inner, w, kp, kc);
     } else {
       for (int i : w.active) {
         double xs = 0.0;
-        for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t)
-          if (outer.member(w.col[t])) xs += w.val[t] * w.val[t];
+        for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t)
+          if (outer.member(col[t])) xs += val[t] * val[t];
         ccss += -2.0 * row_square(outer, i) + xs;
         cskss -= w.dpw[i];
       }
@@ -332,8 +418,8 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
       if (split) {
         scs -= row_square(inner, v);
       } else {
-        for (int t = w.row_ptr[v]; t < w.row_ptr[v + 1]; ++t)
-          if (outer.member(w.col[t])) scs -= w.val[t] * w.val[t];
+        for (int t = row_ptr[v]; t < row_ptr[v + 1]; ++t)
+          if (outer.member(col[t])) scs -= val[t] * val[t];
       }
       w.dpw[v] = scs - w.dpw[v];
     }
@@ -341,27 +427,25 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   double akk = 0.0;
   for (int i : w.active) akk += w.Ak[i] * w.kmu[i];
   self_pair += -2.0 * akk + mkm * mkm;
-  for (int v = 0; v < n; ++v) w.dpw[v] += -2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
+  // The diagonal pair weights are dpw_v - 2 m_v A_v + m_v^2 m'K m; dpw is
+  // whole for a grouped kernel and holds only its stored part otherwise.
+  if (grouped)
+    for (int v = 0; v < n; ++v) w.dpw[v] += -2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
+  auto pair_weight = [&](int v) {
+    return grouped ? w.dpw[v] : w.dpw[v] - 2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
+  };
 
-  // P = R U, and P'K P for the burden and cross kernels.
-  w.aU.assign(B, 0.0);
-  for (int i = 0; i < n; ++i)
-    for (int b = 0; b < B; ++b) w.aU[b] += md[i] * U(i, b);
-  w.P.assign(static_cast<std::size_t>(n) * B, 0.0);
-  for (int i : w.active) {
-    double* p = w.P.data() + static_cast<std::size_t>(i) * B;
-    for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t)
-      for (int b = 0; b < B; ++b) p[b] += w.val[t] * U(w.col[t], b);
-    for (int b = 0; b < B; ++b) p[b] -= md[i] * w.aU[b];
-  }
-  w.KP.assign(static_cast<std::size_t>(n) * B, 0.0);
-  w.KU.assign(static_cast<std::size_t>(n) * B, 0.0);
+  // P = R U on the rows K pairs, and P'K P for the burden and cross kernels.
+  for (int i : w.active) p_row(d, in, i);
+  auto P = [&](int i) { return in.P.data() + static_cast<std::size_t>(i) * B; };
   for (int i : w.sparse_rows)
-    for (int64_t s = kp[i]; s < kp[i + 1]; ++s)
+    for (int64_t s = kp[i]; s < kp[i + 1]; ++s) {
+      const double* p = P(kc[s]);
       for (int b = 0; b < B; ++b) {
-        w.KP[static_cast<std::size_t>(i) * B + b] += w.P[static_cast<std::size_t>(kc[s]) * B + b];
+        w.KP[static_cast<std::size_t>(i) * B + b] += p[b];
         w.KU[static_cast<std::size_t>(i) * B + b] += U(kc[s], b);
       }
+    }
   if (grouped) {
     // C X for X = P and U from group sums, less the stored rows.
     auto sum_pu = [&](Grouping& p) {
@@ -369,7 +453,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
       for (int i : w.active)
         for (int b = 0; b < B; ++b) {
           const std::size_t h = (2 * static_cast<std::size_t>(p.code[i])) * B + b;
-          p.sums[h] += w.P[static_cast<std::size_t>(i) * B + b];
+          p.sums[h] += P(i)[b];
           p.sums[h + B] += U(i, b);
         }
     };
@@ -380,16 +464,20 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
         const std::size_t at = static_cast<std::size_t>(i) * B + b,
                           h = (2 * static_cast<std::size_t>(outer.code[i])) * B + b;
         const std::size_t h2 = split ? (2 * static_cast<std::size_t>(inner.code[i])) * B + b : 0;
-        const double own_p = split ? inner.sums[h2] : w.P[at];
+        const double own_p = split ? inner.sums[h2] : P(i)[b];
         const double own_u = split ? inner.sums[h2 + B] : U(i, b);
         w.KP[at] = (outer.sums[h] - own_p) - w.KP[at];
         w.KU[at] = (outer.sums[h + B] - own_u) - w.KU[at];
       }
   }
-  auto form = [&](const std::vector<double>& X, const std::vector<double>& KX, int a, int b) {
+  auto form_p = [&](int a, int b) {
     double sum = 0.0;
-    for (int i : w.active)
-      sum += X[static_cast<std::size_t>(i) * B + a] * KX[static_cast<std::size_t>(i) * B + b];
+    for (int i : w.active) sum += P(i)[a] * w.KP[static_cast<std::size_t>(i) * B + b];
+    return sum;
+  };
+  auto form_u = [&](int a, int b) {
+    double sum = 0.0;
+    for (int i : w.active) sum += U(i, a) * w.KU[static_cast<std::size_t>(i) * B + b];
     return sum;
   };
   auto degree_form = [&](int a, int b) {
@@ -401,20 +489,41 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   double* covar = pair + static_cast<std::size_t>(last) * width;
   for (int b = 0; b < B; ++b) {
     const int k = d.burden_index[b];
-    covar[k] = form(w.P, w.KP, b, b);
-    numer[k] = form(w.U, w.KU, b, b) / scale;
+    covar[k] = form_p(b, b);
+    numer[k] = form_u(b, b) / scale;
     denom[k] = degree_form(b, b) / scale;
   }
   for (std::size_t c = 0; c < d.cross_index.size(); ++c) {
     const int k = d.cross_index[c], l = d.cross_left[c], r = d.cross_right[c];
-    covar[k] = 2.0 * form(w.P, w.KP, l, r);
-    numer[k] = 2.0 * form(w.U, w.KU, l, r) / scale;
+    covar[k] = 2.0 * form_p(l, r);
+    numer[k] = 2.0 * form_u(l, r) / scale;
     denom[k] = 2.0 * degree_form(l, r) / scale;
   }
-  for (int k = 0; k < nd; ++k) {
-    double sum = 0.0;
-    for (int v = 0; v < n; ++v) sum += W(v, k) * w.dpw[v];
-    covar[d.diag_index[k]] = sum;
+  // KP and KU are zero again for the gene's next kernel.
+  for (int i : w.active) {
+    std::fill(w.KP.begin() + static_cast<std::ptrdiff_t>(i) * B,
+              w.KP.begin() + static_cast<std::ptrdiff_t>(i + 1) * B, 0.0);
+    std::fill(w.KU.begin() + static_cast<std::ptrdiff_t>(i) * B,
+              w.KU.begin() + static_cast<std::ptrdiff_t>(i + 1) * B, 0.0);
+  }
+  if (grouped) {
+    for (int k = 0; k < nd; ++k) {
+      double sum = 0.0;
+      for (int v = 0; v < n; ++v) sum += W(v, k) * w.dpw[v];
+      covar[d.diag_index[k]] = sum;
+    }
+  } else {
+    // sum_v W_vk (dpw_v - 2 m_v A_v + m_v^2 m'K m), with sum_v W_vk m_v A_v =
+    // sum_t (K m)_t Q_tk by the symmetry of D S D.
+    std::vector<double>& sums = w.diag_sums;
+    sums.assign(nd, 0.0);
+    for (int v : w.near)
+      for (int k = 0; k < nd; ++k) sums[k] += W(v, k) * w.dpw[v];
+    for (int t : w.active) {
+      const double* q = q_row(d, in, t);
+      for (int k = 0; k < nd; ++k) sums[k] -= 2.0 * w.kmu[t] * q[k];
+    }
+    for (int k = 0; k < nd; ++k) covar[d.diag_index[k]] = sums[k] + mkm * in.wmd2[k];
   }
   covar[width - 1] = self_pair;
   for (std::size_t q = 0; q < d.independent_index.size(); ++q) {
@@ -423,7 +532,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
     denom[d.independent_index[q]] = sum / scale;
   }
   numer[width - 1] = 1.0;
-  if (!d.with_indep) return;
+  if (!kernel.with_indep) return;
 
   // The diagonal kernel on the paired variants, c = 1[degree > 0].
   w.member.assign(n, 0.0);
@@ -434,29 +543,26 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   for (int i = 0; i < n; ++i) {
     if (c[i] == 0.0) continue;
     double diagonal = 0.0;
-    for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t)
-      if (w.col[t] == i) diagonal += w.val[t];
+    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t)
+      if (col[t] == i) diagonal += val[t];
     trace[0] += diagonal - md[i] * md[i];
     quad[0] += beta[i] * beta[i];
     member_mean2 += md[i] * md[i];
-    member_dpw += w.dpw[i];
+    member_dpw += pair_weight(i);
     member_degree += degree(i);
-    const double* p = w.P.data() + static_cast<std::size_t>(i) * B;
+    const double* p = P(i);
     for (int b = 0; b < B; ++b) indep[d.burden_index[b]] += p[b] * p[b];
     for (std::size_t x = 0; x < d.cross_index.size(); ++x)
       indep[d.cross_index[x]] += 2.0 * p[d.cross_left[x]] * p[d.cross_right[x]];
   }
   // sum_uv c_u R_uv^2 x_v for x each diagonal column and c itself.
-  std::vector<double> squared(nd + 1, 0.0), crossed(nd + 1, 0.0), weighted(nd + 1, 0.0);
-  for (int v = 0; v < n; ++v) {
-    for (int k = 0; k < nd; ++k) weighted[k] += W(v, k) * md[v] * md[v];
-    weighted[nd] += c[v] * md[v] * md[v];
-  }
+  std::vector<double> squared(nd + 1, 0.0), crossed(nd + 1, 0.0), weighted(in.wmd2);
+  weighted.push_back(member_mean2);
   for (int u = 0; u < n; ++u) {
     if (c[u] == 0.0) continue;
-    for (int t = w.row_ptr[u]; t < w.row_ptr[u + 1]; ++t) {
-      const int v = w.col[t];
-      const double a = w.val[t], a2 = a * a, am = md[u] * a * md[v];
+    for (int t = row_ptr[u]; t < row_ptr[u + 1]; ++t) {
+      const int v = col[t];
+      const double a = val[t], a2 = a * a, am = md[u] * a * md[v];
       for (int k = 0; k < nd; ++k) {
         squared[k] += a2 * W(v, k);
         crossed[k] += am * W(v, k);
@@ -479,8 +585,14 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
 }  // namespace
 
 void covar_moments(const CovarData& data) {
+  GeneInputs inputs;
   Scratch scratch;
-  for (int g = 0; g < data.n_genes; ++g) gene_moments(data, g, scratch);
+  for (int g = 0; g < data.n_genes; ++g) {
+    inputs.off = data.gene_offset[g];
+    inputs.n = static_cast<int>(data.gene_offset[g + 1] - inputs.off);
+    inputs.ready = false;
+    for (const CovarKernel& kernel : data.kernels) kernel_moments(data, kernel, g, inputs, scratch);
+  }
 }
 
 KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
