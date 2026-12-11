@@ -11,18 +11,22 @@ never inferred.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
-from scipy.linalg import pinvh
+from scipy.linalg import LinAlgError, get_lapack_funcs
 
 from kasm import fitting
 
 # Relative tolerance for pseudo-inverse rank determination. The rank enters the
 # debiasing directly, so it is a modelling choice rather than a numerical detail.
 PINV_RTOL = 1e-6
+
+# LAPACK's QR-iteration eigensolver, the driver scipy.linalg.pinvh uses.
+_SYEV, _SYEV_LWORK = get_lapack_funcs(("syev", "syev_lwork"), dtype=np.float64)
 
 
 @dataclass(frozen=True)
@@ -341,9 +345,9 @@ def _fixed_gene_moments(
             maf_names, memberships, maf_values = (), None, None
             maf_error = str(error)
 
-    for position, gene in enumerate(genes):
+    scaled_ldms = dataset._scaled_ldms(genes, model.variant_scale())
+    for position, (gene, scaled_ldm) in enumerate(zip(genes, scaled_ldms, strict=True)):
         rows = dataset.gene_slice(gene)
-        scaled_ldm = dataset.load_ldm(gene).scale(model.variant_scale(gene))
         annotated_design = None
         if method == "indep":
             design, values = _indep_eigenpairs(scaled_ldm)
@@ -380,44 +384,31 @@ def _fixed_gene_moments(
         ranks[position] = float(rank)
         if annotated_design is not None:
             annotated_propagated = scaled_ldm @ annotated_design
-            annotated_covariance = annotated_design.T @ annotated_propagated
-            annotated_inverse, annotated_rank = pinvh(
-                annotated_covariance, return_rank=True, rtol=PINV_RTOL
+            annotated_inverse, annotated_rank = _pinvh(
+                annotated_design.T @ annotated_propagated
             )
-            annotated_fitted = annotated_design @ (
-                annotated_inverse @ (annotated_design.T @ beta_tilde)
+            total = _FixedOperator.of(
+                design, inverse, rank, propagated, scaled_ldm, beta_tilde
             )
-            annotated_quadforms[position] = float(beta_tilde @ annotated_fitted)
+            annotated = _FixedOperator.of(
+                annotated_design,
+                annotated_inverse,
+                annotated_rank,
+                annotated_propagated,
+                scaled_ldm,
+                beta_tilde,
+            )
+            annotated_quadforms[position] = float(beta_tilde @ annotated.projected)
             annotated_ranks[position] = float(annotated_rank)
-            total_operator = (design, inverse)
-            annotated_operator = (annotated_design, annotated_inverse)
             enrichment_covariances[position] = (
                 _quadratic_form_covariance(
-                    beta_tilde,
-                    scaled_ldm,
-                    annotated_operator,
-                    annotated_operator,
-                    dataset.sample_size,
-                    annotated_rank,
-                    annotated_rank,
+                    beta_tilde, annotated, annotated, dataset.sample_size
                 ),
                 _quadratic_form_covariance(
-                    beta_tilde,
-                    scaled_ldm,
-                    total_operator,
-                    total_operator,
-                    dataset.sample_size,
-                    rank,
-                    rank,
+                    beta_tilde, total, total, dataset.sample_size
                 ),
                 _quadratic_form_covariance(
-                    beta_tilde,
-                    scaled_ldm,
-                    annotated_operator,
-                    total_operator,
-                    dataset.sample_size,
-                    annotated_rank,
-                    rank,
+                    beta_tilde, annotated, total, dataset.sample_size
                 ),
             )
         if memberships is not None and rank < dataset.sample_size:
@@ -494,7 +485,36 @@ def _fixed_inverse(
             np.array([[1.0 / variance]]) if usable else np.zeros((1, 1)),
             int(usable),
         )
-    return pinvh(covariance, return_rank=True, rtol=PINV_RTOL)
+    return _pinvh(covariance)
+
+
+def _pinvh(covariance):
+    """``scipy.linalg.pinvh(covariance, return_rank=True, rtol=PINV_RTOL)``.
+
+    The same LAPACK driver, workspace and cutoff, so the same pseudo-inverse
+    and rank, without SciPy's per-call validation and dispatch, which cost
+    more than the solve on a gene's small normal matrix.
+    """
+    covariance = np.asarray_chkfinite(covariance)
+    values, vectors, info = _SYEV(
+        covariance, compute_v=1, lower=1, lwork=_syev_workspace(covariance.shape[0])
+    )
+    if info != 0:
+        raise LinAlgError(f"eigenvalue solve of a fixed design failed (info={info})")
+    cutoff = np.max(np.abs(values), initial=0.0) * PINV_RTOL
+    support = abs(values) > cutoff
+    reciprocal = 1.0 / values[support]
+    vectors = vectors[:, support]
+    return (vectors * reciprocal) @ vectors.conj().T, len(reciprocal)
+
+
+@functools.cache
+def _syev_workspace(n):
+    """The optimal ``syev`` workspace SciPy's eigh queries for order ``n``."""
+    work, info = _SYEV_LWORK(n=n, lower=1)
+    if info != 0:
+        raise LinAlgError(f"syev workspace query failed (info={info})")
+    return int(work.real)
 
 
 def _indep_eigenpairs(scaled_ldm):
@@ -554,9 +574,9 @@ def _decompose_fixed_effects(
     total_scale = 0.0
     sample_size = model.dataset.sample_size
     beta_tilde_all = model.dataset.beta / (model.dataset.se**2 * sample_size)
-    for gene in genes:
+    scaled_ldms = model.dataset._scaled_ldms(genes, model.variant_scale())
+    for gene, scaled_ldm in zip(genes, scaled_ldms, strict=True):
         rows = model.dataset.gene_slice(gene)
-        scaled_ldm = model.dataset.load_ldm(gene).scale(model.variant_scale(gene))
         if result.method == "indep":
             design, values = _indep_eigenpairs(scaled_ldm)
             inverse, propagated, rank = (
@@ -699,43 +719,55 @@ def _allocation_covariance(beta_tilde, residual, operator, masks, sample_size, r
     return (covariance + covariance.T) / 2.0
 
 
-def _quadratic_form_covariance(
-    beta_tilde,
-    residual,
-    left_operator,
-    right_operator,
-    sample_size,
-    left_rank,
-    right_rank,
-):
+@dataclass(frozen=True)
+class _FixedOperator:
+    """A fixed fit's low-rank operator ``X G X'`` with the products of the
+    residual LD ``R`` that its covariances reuse.
+
+    ``propagated`` is ``R X``, ``projected`` the fit ``X G X' beta_tilde``
+    and ``residual_projected`` its image ``R projected``.
+    """
+
+    design: np.ndarray
+    inverse: np.ndarray
+    rank: int
+    propagated: np.ndarray
+    projected: np.ndarray
+    residual_projected: np.ndarray
+
+    @classmethod
+    def of(cls, design, inverse, rank, propagated, residual, beta_tilde):
+        projected = _apply_low_rank(design, inverse, beta_tilde)
+        return cls(design, inverse, rank, propagated, projected, residual @ projected)
+
+
+def _quadratic_form_covariance(beta_tilde, left, right, sample_size):
     """Covariance of two debiased fixed estimators without noise-as-signal."""
-    if left_rank >= sample_size or right_rank >= sample_size:
+    if left.rank >= sample_size or right.rank >= sample_size:
         return 0.0
-    cross = left_operator[0].T @ (residual @ right_operator[0])
-    trace_term = float(np.trace(left_operator[1] @ cross @ right_operator[1] @ cross.T))
-    left_projected = _apply_low_rank(*left_operator, beta_tilde)
-    right_projected = _apply_low_rank(*right_operator, beta_tilde)
-    left_signal = float(left_projected @ (residual @ left_projected))
-    right_signal = float(right_projected @ (residual @ right_projected))
-    left_quadform = float(beta_tilde @ left_projected)
-    right_quadform = float(beta_tilde @ right_projected)
-    left_variance = _fixed_quadform_variance(left_quadform, left_rank, sample_size)
-    right_variance = _fixed_quadform_variance(right_quadform, right_rank, sample_size)
+    cross = left.design.T @ right.propagated
+    trace_term = float(np.trace(left.inverse @ cross @ right.inverse @ cross.T))
+    left_signal = float(left.projected @ left.residual_projected)
+    right_signal = float(right.projected @ right.residual_projected)
+    left_quadform = float(beta_tilde @ left.projected)
+    right_quadform = float(beta_tilde @ right.projected)
+    left_variance = _fixed_quadform_variance(left_quadform, left.rank, sample_size)
+    right_variance = _fixed_quadform_variance(right_quadform, right.rank, sample_size)
     correlation = 0.0
     if left_signal > 0.0 and right_signal > 0.0:
         correlation = float(
-            left_projected
-            @ (residual @ right_projected)
+            left.projected
+            @ right.residual_projected
             / np.sqrt(left_signal * right_signal)
         )
     elif trace_term != 0.0:
-        left_cross = left_operator[0].T @ (residual @ left_operator[0])
-        right_cross = right_operator[0].T @ (residual @ right_operator[0])
+        left_cross = left.design.T @ left.propagated
+        right_cross = right.design.T @ right.propagated
         left_trace = float(
-            np.trace(left_operator[1] @ left_cross @ left_operator[1] @ left_cross)
+            np.trace(left.inverse @ left_cross @ left.inverse @ left_cross)
         )
         right_trace = float(
-            np.trace(right_operator[1] @ right_cross @ right_operator[1] @ right_cross)
+            np.trace(right.inverse @ right_cross @ right.inverse @ right_cross)
         )
         if left_trace > 0.0 and right_trace > 0.0:
             correlation = trace_term / np.sqrt(left_trace * right_trace)

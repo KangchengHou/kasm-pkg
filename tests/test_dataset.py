@@ -747,6 +747,66 @@ def test_ldm_scale_matches_dense_diagonal_multiplication():
     )
 
 
+def test_ldm_product_is_scipys_sparse_product_less_the_rank_one_part():
+    rng = np.random.default_rng(5)
+    dense = np.where(rng.random((40, 40)) < 0.2, rng.normal(size=(40, 40)), 0.0)
+    sparse = sps.csr_matrix(dense + dense.T)
+    mean = rng.normal(size=40)
+    ldm = LDM(sparse, mean)
+    operands = (
+        rng.normal(size=40),
+        rng.normal(size=(40, 3)),
+        rng.normal(size=(3, 40)).T,  # strided
+        np.ones((40, 0)),
+    )
+    for other in operands:
+        expected = sparse @ other - np.multiply.outer(mean, mean @ other)
+        np.testing.assert_allclose(ldm @ other, expected, rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        ldm @ np.ones(39)
+
+
+def test_scaled_ldms_match_each_genes_scaled_ldm(monkeypatch):
+    """Aligned in one pass, a permuted, partly off-panel gene's scaled LD is
+    entry for entry the scaled LD read gene by gene."""
+    from kasm import ldm as ldm_module
+    from kasm.ldm import PanelBlocks
+
+    rng = np.random.default_rng(11)
+    factor = rng.normal(size=(6, 6))
+    block = sps.csr_matrix(np.where(rng.random((6, 6)) < 0.5, factor + factor.T, 0.0))
+    block = (block + block.T + sps.eye(6)).tocsr()
+    block.sort_indices()
+    blocks = PanelBlocks(
+        # Gene 0 reads panel rows in a scrambled order, one variant off the
+        # panel; gene 1 has no block.
+        located=np.array([4, 0, -1, 5, 2, 1, -1, -1], dtype=np.int32),
+        block=np.array([0, -1], dtype=np.int32),
+        row_offset=np.array([0, 6]),
+        indptr_offset=np.array([0, 7]),
+        nnz_offset=np.array([0, block.nnz]),
+        indptr=block.indptr.astype(np.int32),
+        indices=block.indices.astype(np.int32),
+        data=block.data,
+        mean=rng.normal(size=6),
+    )
+    scale = rng.uniform(0.5, 2.0, size=8)
+    rows = [slice(0, 6), slice(6, 8)]
+    monkeypatch.setattr(ldm_module, "_ALIGN_ROWS", 3)  # one gene per pass
+    for gene, (got, part) in enumerate(
+        zip(blocks.scaled_ldms([0, 1], rows, scale), rows)
+    ):
+        expected = blocks.ldm(gene, part).scale(scale[part])
+        for name in ("indptr", "indices", "data"):
+            np.testing.assert_array_equal(
+                getattr(got._sparse, name), getattr(expected._sparse, name)
+            )
+        np.testing.assert_array_equal(got._mean, expected._mean)
+        assert got.n_covered == expected.n_covered
+        other = rng.normal(size=(part.stop - part.start, 2))
+        np.testing.assert_array_equal(got @ other, expected @ other)
+
+
 # ---------------------------------------------------------------------------
 # Pseudo-inverse quadratic forms
 # ---------------------------------------------------------------------------

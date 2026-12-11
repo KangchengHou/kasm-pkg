@@ -24,6 +24,8 @@ _LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
 _CHUNK_MAGIC = b"KASMLD1\0"
 _I4 = np.dtype("<i4")
 _F8 = np.dtype("<f8")
+# Most dataset rows one compiled pass of PanelBlocks.scaled_ldms aligns.
+_ALIGN_ROWS = 1 << 18
 
 
 def _variant_id_array(variant_ids) -> np.ndarray:
@@ -77,8 +79,19 @@ class LDM:
 
     def __matmul__(self, other: np.ndarray) -> np.ndarray:
         """Multiply by a vector or a matrix whose columns are vectors."""
+        from kasm import _core
+
         other = np.asarray(other)
-        product = self._sparse @ other
+        sparse = self._sparse
+        # SciPy's own CSR product, summed in the same order, without its
+        # per-call dispatch, which dominates on a gene's small LD.
+        product = _core.sparse_product(
+            sparse.indptr,
+            sparse.indices,
+            sparse.data,
+            np.ascontiguousarray(other, dtype=float),
+            sparse.shape[1],
+        )
         mean_product = self._mean @ other
         if other.ndim == 1:
             product -= self._mean * mean_product
@@ -263,6 +276,64 @@ class PanelBlocks:
             (self.data[entries], self.indices[entries], indptr), shape=(size, size)
         )
         return _aligned_ldm(matrix, self.mean[first:last], self.located[rows])
+
+    def scaled_ldms(self, genes, rows, scale: np.ndarray):
+        """Yield each gene's LD scaled to ``D R D``, aligned in compiled passes.
+
+        ``genes`` are dataset gene numbers, ``rows`` their row slices, and
+        ``scale`` the diagonal ``d`` over every dataset row. Gene by gene these
+        are exactly ``self.ldm(gene, rows).scale(scale[rows])``; a pass aligns
+        at most ``_ALIGN_ROWS`` rows, so memory stays bounded.
+        """
+        from kasm import _core
+
+        genes = np.asarray(genes, dtype=np.intp)
+        starts = np.asarray([r.start for r in rows], dtype=np.int64)
+        sizes = np.asarray([r.stop - r.start for r in rows], dtype=np.int64)
+        ends = np.cumsum(sizes)
+        first = 0
+        while first < len(genes):
+            done = int(ends[first - 1]) if first else 0
+            last = max(
+                first + 1, int(np.searchsorted(ends, done + _ALIGN_ROWS, "right"))
+            )
+            offset = np.concatenate(([0], ends[first:last] - done))
+            take = np.repeat(starts[first:last] - offset[:-1], sizes[first:last])
+            take += np.arange(offset[-1])
+            located = self.located[take]
+            indptr, indices, data, mean = _core.aligned_ld(
+                {
+                    "located": located,
+                    "scale": np.ascontiguousarray(scale[take], dtype=float),
+                    "block": self.block[genes[first:last]],
+                    "gene_offset": offset,
+                    "row_offset": self.row_offset,
+                    "indptr_offset": self.indptr_offset,
+                    "nnz_offset": self.nnz_offset,
+                    "indptr": self.indptr,
+                    "indices": self.indices,
+                    "data": self.data,
+                    "mean": self.mean,
+                }
+            )
+            for begin, end in zip(offset[:-1].tolist(), offset[1:].tolist()):
+                lo, hi = int(indptr[begin]), int(indptr[end])
+                n = end - begin
+                # A gene's own offsets fit int32, which spares SciPy a scan
+                # of their range.
+                yield LDM(
+                    sps.csr_matrix(
+                        (
+                            data[lo:hi],
+                            indices[lo:hi] - begin,
+                            (indptr[begin : end + 1] - lo).astype(np.int32),
+                        ),
+                        shape=(n, n),
+                    ),
+                    mean[begin:end],
+                    n_covered=int(np.count_nonzero(located[begin:end] >= 0)),
+                )
+            first = last
 
     def dense(self, gene: int, rows: slice) -> np.ndarray:
         """The same LD as :meth:`ldm`, as a dense symmetric array."""
