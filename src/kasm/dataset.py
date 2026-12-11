@@ -65,33 +65,42 @@ def _check_variant_ids(ids: pl.Series) -> tuple[bytes, np.ndarray]:
     return buffer
 
 
-def parse_variant_ids(variant_ids) -> pl.DataFrame:
-    """Validate and split IDs, including their canonical string spelling."""
-    ids = _variant_series(variant_ids)
+def _split_variant_ids(ids: pl.Series) -> pl.DataFrame:
+    """Checked IDs' chromosome rank, position, reference and alternate, and
+    the chromosome as spelled."""
     _check_variant_ids(ids)
     fields = ids.str.split_exact(":", 3).struct.unnest()
-    chrom = fields["field_0"]
-    parsed = fields.with_columns(
-        chrom.replace_strict(_CHROM_RANK, default=None, return_dtype=pl.Int64).alias(
-            "chrom_rank"
-        ),
+    return fields.select(
+        pl.col("field_0")
+        .replace_strict(_CHROM_RANK, default=None, return_dtype=pl.Int64)
+        .alias("chrom_rank"),
         pl.col("field_1").cast(pl.Int64, strict=False).alias("pos"),
         pl.col("field_2").alias("ref"),
         pl.col("field_3").alias("alt"),
+        pl.col("field_0").alias("chrom"),
     )
+
+
+def parse_variant_ids(variant_ids) -> pl.DataFrame:
+    """Validate and split IDs, including their canonical string spelling."""
+    parsed = _split_variant_ids(_variant_series(variant_ids))
     return parsed.select(
         "chrom_rank",
         "pos",
         "ref",
         "alt",
-        pl.concat_str([chrom, "pos", "ref", "alt"], separator=":").alias("variant"),
+        pl.concat_str(["chrom", "pos", "ref", "alt"], separator=":").alias("variant"),
     )
 
 
 def sort_variant_df(
     frame: pl.DataFrame, *by: str, gene_col: str | None = None
 ) -> pl.DataFrame:
-    """Sort variants canonically, optionally grouping genes by genomic position."""
+    """Sort variants canonically, optionally grouping genes by genomic position.
+
+    Only the sort keys are sorted; the frame's rows are then gathered once
+    in that order.
+    """
     if not isinstance(frame, pl.DataFrame) or "variant" not in frame.columns:
         raise ValueError("frame must be a Polars DataFrame with a variant column")
     if gene_col is not None:
@@ -99,36 +108,59 @@ def sort_variant_df(
             raise ValueError("gene_col cannot be combined with leading sort keys")
         if gene_col not in frame.columns:
             raise ValueError(f"frame must contain {gene_col!r}")
-        canonical = sort_variant_df(frame.sort(gene_col, maintain_order=True))
-        rank = "__kasm_gene_rank"
-        while rank in frame.columns:
-            rank = f"_{rank}"
-        first = canonical.select(gene_col, "variant").unique(
-            subset=gene_col, keep="first", maintain_order=True
-        )
-        genes = first.with_row_index(rank).select(gene_col, rank)
-        return sort_variant_df(
-            frame.join(genes, on=gene_col, how="left", validate="m:1"), rank
-        ).drop(rank)
-    parsed = parse_variant_ids(frame["variant"])
-    temporary = []
-    for suffix in ("chrom_rank", "pos", "ref", "alt"):
+    leading = (*by, *(() if gene_col is None else (gene_col,)))
+    names = []
+    for suffix in ("pos", "ref", "alt"):
         name = f"__kasm_sort_{suffix}"
-        while name in frame.columns or name in temporary:
+        while name in leading or name in names:
             name = f"_{name}"
-        temporary.append(name)
-    return (
-        frame.with_columns(
-            *(
-                parsed[column].alias(name)
-                for column, name in zip(
-                    ("chrom_rank", "pos", "ref", "alt"), temporary, strict=True
-                )
-            ),
+        names.append(name)
+    parsed = _split_variant_ids(_variant_series(frame["variant"]))
+    keys = parsed.select(
+        pl.col(column).alias(name)
+        for column, name in zip(("pos", "ref", "alt"), names, strict=True)
+    ).with_columns(frame.get_column(column) for column in leading)
+    # Genomic order, ties by gene name: sort by position, alleles and gene
+    # name, then stably by chromosome, which has few values.
+    order = (
+        keys.select(
+            pl.int_range(pl.len(), dtype=pl.Int64).sort_by(
+                *names, *(() if gene_col is None else (gene_col,)), maintain_order=True
+            )
         )
-        .sort(*by, *temporary, maintain_order=True)
-        .drop(*temporary)
+        .to_series()
+        .to_numpy()
     )
+    chrom = parsed["chrom_rank"].to_numpy().astype(np.int8)
+    order = order[np.argsort(chrom[order], kind="stable")]
+    if gene_col is not None:
+        # Each gene's variants together, genes in the order of their first
+        # variant there, genes left null first.
+        n = len(order)
+        place = np.empty(n, dtype=np.int64)
+        place[order] = np.arange(n)
+        first = (
+            pl.DataFrame({"gene": keys[gene_col], "place": place})
+            .select(
+                pl.when(pl.col("gene").is_null())
+                .then(-1)
+                .otherwise(pl.col("place").min().over("gene"))
+            )
+            .to_series()
+            .to_numpy()
+        )
+        order = np.argsort(first * n + place)
+    elif by:
+        # Then stably by the leading keys.
+        order = order[
+            keys.select(by)[order]
+            .select(pl.int_range(pl.len()).sort_by(*by, maintain_order=True))
+            .to_series()
+            .to_numpy()
+        ]
+    if np.array_equal(order, np.arange(len(order))):
+        return frame.clone()
+    return frame.select(pl.all().gather(order))
 
 
 class Dataset:
