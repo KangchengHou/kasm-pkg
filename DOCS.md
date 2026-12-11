@@ -688,13 +688,24 @@ covar_fit, covar = kasm.fit_random_effects(
     fix_gene_coef=True,
 )
 concordance = covar.point[0] / covar.point[1]
+_, covar_without_indep = kasm.fit_random_effects(
+    covar_model,
+    exclude_genes=signif_genes,
+    n_jk_blocks=10,
+    extra_covar_kernel="missense:near",
+    extra_covar_with_indep=False,
+    init_gene_coef=base_fit.gene_coef_dict,
+    fix_gene_coef=True,
+)
 ```
 
 1. **Selection.** Name one covar kernel as `"group:name"`; the call returns
    `(RandomFit, CovarResult)`. Loop to analyze several kernels. Gene
    coefficients must be fixed, usually from a baseline fit.
 2. **Independent term.** `extra_covar_with_indep=True` adds a diagonal kernel on
-   the variants participating in the pairs, with its own coefficient.
+   the variants participating in the pairs, with its own coefficient. A fit
+   given `extra_covar_with_indep=False` leaves it out again, so one model
+   serves the fits with and without it.
 3. **Result.** `CovarResult.point` is `(numerator, variance denominator)` and
    `jk` has shape `(n_blocks, 2)`. Pool these additive moments across traits
    before forming the ratio and its jackknife SE. `n_genes` and `n_pairs`

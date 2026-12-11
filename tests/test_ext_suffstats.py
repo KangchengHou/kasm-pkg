@@ -9,7 +9,13 @@ from scipy import sparse
 
 import kasm
 from kasm.ldm import LDM
-from kasm.suffstats import ExtraEnrichCols, CovarPayload, _select_jk_extension
+from kasm.suffstats import (
+    COVAR_PROJECTION_KEYS,
+    CovarPayload,
+    ExtraEnrichCols,
+    _select_covar_extension,
+    _select_jk_extension,
+)
 from test_covar import _base_dense_kernels
 from extension_helpers import inject_ld
 
@@ -216,6 +222,86 @@ def test_covar_indep_population_null_and_positive_control(
     else:
         assert result.point[0] == pytest.approx(len(model.genes) * 1.7 * covariance)
         assert result.point[0] / result.point[1] > 0
+
+
+@pytest.mark.parametrize("n_blocks", [1, 3])
+def test_covar_fit_leaves_out_the_independent_term_it_was_computed_with(
+    covar_indep_model, n_blocks
+):
+    with_indep = covar_indep_model
+    group = {
+        **with_indep.options.kernel_groups["all"],
+        "extra_covar_with_indep": False,
+    }
+    without = kasm.Model(
+        with_indep.dataset,
+        kasm.KernelOptions(kernel_groups={"all": group}, overdispersion_shared=True),
+    ).compute_suffstats(extra_enrich_cols=["annot"])
+    for statistics in (
+        lambda model: model.suffstats,
+        lambda model: model.compute_jk_suffstats(
+            exclude_genes=[], n_jk_blocks=n_blocks
+        ),
+    ):
+        expected = statistics(without).covar_extensions["all:edges"]
+        left_out = _select_covar_extension(
+            statistics(with_indep).covar_extensions, "all:edges", False
+        )
+        assert left_out.layout == expected.layout
+        np.testing.assert_array_equal(
+            left_out.base_to_extended, expected.base_to_extended
+        )
+        for key in ("trace", "quadform", "pair_trace"):
+            np.testing.assert_array_equal(
+                getattr(left_out, key), getattr(expected, key)
+            )
+        for key in (*COVAR_PROJECTION_KEYS, "n_genes", "n_pairs"):
+            np.testing.assert_array_equal(
+                getattr(left_out.payload, key), getattr(expected.payload, key)
+            )
+    fits = {}
+    for label, model, option in (
+        ("computed without", without, None),
+        ("left out", with_indep, False),
+        ("kept", with_indep, True),
+        ("as computed", with_indep, None),
+    ):
+        stats = model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=n_blocks)
+        fits[label] = kasm.fit_random_effects(
+            stats,
+            extra_covar_kernel="all:edges",
+            extra_covar_with_indep=option,
+            **fit_options(n_blocks),
+        )
+    for expected, actual in (
+        (fits["computed without"], fits["left out"]),
+        (fits["as computed"], fits["kept"]),
+    ):
+        (expected_fit, expected_covar), (fit, covar) = expected, actual
+        assert fit.kernel_labels == expected_fit.kernel_labels
+        for key in ("kernel_coef", "kernel_coef_jk", "gene_coef"):
+            np.testing.assert_array_equal(getattr(fit, key), getattr(expected_fit, key))
+        np.testing.assert_array_equal(covar.point, expected_covar.point)
+        np.testing.assert_array_equal(covar.jk, expected_covar.jk)
+        assert (covar.n_genes, covar.n_pairs) == (
+            expected_covar.n_genes,
+            expected_covar.n_pairs,
+        )
+    assert len(fits["left out"][0].kernel_labels) + 1 == len(
+        fits["kept"][0].kernel_labels
+    )
+    stats = without.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=n_blocks)
+    with pytest.raises(ValueError, match="computed without extra_covar_with_indep"):
+        kasm.fit_random_effects(
+            stats,
+            extra_covar_kernel="all:edges",
+            extra_covar_with_indep=True,
+            **fit_options(n_blocks),
+        )
+    with pytest.raises(ValueError, match="requires extra_covar_kernel"):
+        kasm.fit_random_effects(
+            stats, extra_covar_with_indep=False, **fit_options(n_blocks)
+        )
 
 
 def test_covar_indep_option_requires_callback():

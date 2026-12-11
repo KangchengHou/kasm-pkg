@@ -261,12 +261,44 @@ COVAR_PROJECTION_KEYS = (
 )
 
 
-def _select_covar_extension(extensions, name):
+def _select_covar_extension(extensions, name, with_indep=None):
+    """The covar extension of kernel ``name``; with ``with_indep`` False, an
+    extension computed with its independent kernel D gives the one without,
+    its moments with D's row and column left out."""
     if not isinstance(name, str):
         raise TypeError("extra_covar_kernel must be a string")
     if name not in extensions:
         raise KeyError(f"unknown covar kernel: {name!r}")
-    return extensions[name]
+    extension = extensions[name]
+    has_indep = len(extension.new_indices) > 1
+    if with_indep and not has_indep:
+        raise ValueError(
+            f"covar kernel {name!r} was computed without extra_covar_with_indep"
+        )
+    if with_indep is not False or not has_indep:
+        return extension
+    d = int(extension.new_indices[0])
+    keep = np.delete(np.arange(extension.layout.n_kernels), d)
+    layout = extension.layout
+    return replace(
+        extension,
+        trace=extension.trace[:, 1:],
+        quadform=extension.quadform[:, 1:],
+        pair_trace=np.delete(extension.pair_trace[:, 1:], d, axis=2),
+        layout=replace(
+            layout,
+            kernel_ids=tuple(layout.kernel_ids[i] for i in keep),
+            independent_indices=tuple(i for i in layout.independent_indices if i != d),
+            kernel_groups=tuple(layout.kernel_groups[i] for i in keep),
+        ),
+        payload=replace(
+            extension.payload,
+            **{
+                key: np.delete(getattr(extension.payload, key), d, axis=1)
+                for key in COVAR_PROJECTION_KEYS
+            },
+        ),
+    )
 
 
 @dataclass(frozen=True)
