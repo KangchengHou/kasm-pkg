@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "burden.hpp"
+#include "covar.hpp"
 #include "fit.hpp"
 #include "linalg.hpp"
 #include "panel.hpp"
@@ -327,6 +328,135 @@ using OutInt32s = nb::ndarray<std::int32_t, nb::c_contig, nb::device::cpu>;
 using OutInts = nb::ndarray<std::int64_t, nb::c_contig, nb::device::cpu>;
 using OutBytes = nb::ndarray<std::uint8_t, nb::c_contig, nb::device::cpu>;
 
+// The panel arrays a gene's LD is read from, checked as gene_sweep checks them.
+kasm::PanelArrays panel_arrays(const nb::dict& d, const std::int64_t* gene_offset, std::size_t genes,
+                               std::size_t rows) {
+  kasm::PanelArrays p;
+  p.located = sized<Int32s>(d, "located", rows, false);
+  p.scale = sized<Doubles>(d, "scale", rows, false);
+  Ints row_offset = exact<Ints>(d["row_offset"], "row_offset");
+  if (row_offset.size() < 1) throw std::invalid_argument("invalid panel block offsets");
+  const std::size_t blocks = row_offset.size() - 1;
+  p.block = sized<Int32s>(d, "block", genes, false);
+  p.row_offset = row_offset.data();
+  p.indptr_offset = sized<Ints>(d, "indptr_offset", blocks + 1, false);
+  p.nnz_offset = sized<Ints>(d, "nnz_offset", blocks + 1, false);
+  Int32s indptr = exact<Int32s>(d["indptr"], "indptr");
+  Int32s indices = exact<Int32s>(d["indices"], "indices");
+  Doubles values = exact<Doubles>(d["data"], "data");
+  Doubles mean = exact<Doubles>(d["mean"], "mean");
+  p.indptr = indptr.data();
+  p.indices = indices.data();
+  p.data = values.data();
+  p.mean = mean.data();
+  for (std::size_t g = 0; g < genes; ++g) {
+    const std::int32_t b = p.block[g];
+    if (b < 0) {
+      for (std::int64_t i = gene_offset[g]; i < gene_offset[g + 1]; ++i)
+        if (p.located[i] >= 0) throw std::invalid_argument("panel row out of range");
+      continue;
+    }
+    if (static_cast<std::size_t>(b) >= blocks) throw std::invalid_argument("invalid panel block");
+    const std::int64_t r0 = p.row_offset[b], r1 = p.row_offset[b + 1];
+    const std::int64_t p0 = p.indptr_offset[b], z0 = p.nnz_offset[b];
+    if (r0 < 0 || r1 < r0 || r1 > static_cast<std::int64_t>(mean.size()) || p0 < 0 ||
+        p0 + (r1 - r0) + 1 > static_cast<std::int64_t>(indptr.size()))
+      throw std::invalid_argument("invalid panel block offsets");
+    const std::int32_t* ip = p.indptr + p0;
+    if (ip[0] != 0 || z0 < 0 || z0 + ip[r1 - r0] > static_cast<std::int64_t>(values.size()) ||
+        z0 + ip[r1 - r0] > static_cast<std::int64_t>(indices.size()))
+      throw std::invalid_argument("invalid panel block entries");
+    for (std::int64_t i = gene_offset[g]; i < gene_offset[g + 1]; ++i)
+      if (p.located[i] >= r1 - r0) throw std::invalid_argument("panel row out of range");
+  }
+  return p;
+}
+
+std::vector<int> int64_vector(const nb::dict& d, const char* key) {
+  return to_ints(exact<Ints>(d[key], key));
+}
+
+void covar_moments(nb::dict d) {
+  kasm::CovarData data;
+  Ints gene_offset = exact<Ints>(d["gene_offset"], "gene_offset");
+  Doubles burden = exact<Doubles>(d["burden"], "burden");
+  Doubles diag = exact<Doubles>(d["diag"], "diag");
+  if (gene_offset.size() < 1 || burden.ndim() != 2 || diag.ndim() != 2)
+    throw std::invalid_argument("invalid covar design");
+  const std::size_t genes = gene_offset.size() - 1;
+  const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
+  if (gene_offset.data()[0] != 0 || burden.shape(1) != rows || diag.shape(1) != rows)
+    throw std::invalid_argument("covar arrays must cover every gene's variants");
+  for (std::size_t g = 0; g < genes; ++g)
+    if (gene_offset.data()[g + 1] < gene_offset.data()[g])
+      throw std::invalid_argument("gene offsets must not decrease");
+  data.n_genes = static_cast<int>(genes);
+  data.n_rows = static_cast<std::int64_t>(rows);
+  data.n_burden = static_cast<int>(burden.shape(0));
+  data.n_diag = static_cast<int>(diag.shape(0));
+  data.n_base = nb::cast<int>(d["n_base"]);
+  data.with_indep = nb::cast<bool>(d["with_indep"]);
+  data.gene_offset = gene_offset.data();
+  data.burden = burden.data();
+  data.diag = diag.data();
+  data.panel = panel_arrays(d, data.gene_offset, genes, rows);
+  data.beta = sized<Doubles>(d, "beta", rows, false);
+  data.kernel_indptr = sized<Ints>(d, "kernel_indptr", rows + 1, false);
+  Int32s kernel_indices = exact<Int32s>(d["kernel_indices"], "kernel_indices");
+  data.kernel_indices = kernel_indices.data();
+  // Each gene's kernel rows stay inside the index buffer and its own columns.
+  if (data.kernel_indptr[0] != 0 ||
+      data.kernel_indptr[rows] != static_cast<std::int64_t>(kernel_indices.size()))
+    throw std::invalid_argument("invalid covar kernel offsets");
+  for (std::size_t i = 0; i < rows; ++i)
+    if (data.kernel_indptr[i + 1] < data.kernel_indptr[i])
+      throw std::invalid_argument("invalid covar kernel offsets");
+  for (std::size_t g = 0; g < genes; ++g) {
+    const std::int64_t n = data.gene_offset[g + 1] - data.gene_offset[g];
+    for (std::int64_t t = data.kernel_indptr[data.gene_offset[g]];
+         t < data.kernel_indptr[data.gene_offset[g + 1]]; ++t)
+      if (data.kernel_indices[t] < 0 || data.kernel_indices[t] >= n)
+        throw std::invalid_argument("covar kernel column out of range");
+  }
+  data.burden_index = int64_vector(d, "burden_index");
+  data.cross_left = int64_vector(d, "cross_left");
+  data.cross_right = int64_vector(d, "cross_right");
+  data.cross_index = int64_vector(d, "cross_index");
+  data.diag_index = int64_vector(d, "diag_index");
+  data.independent_index = int64_vector(d, "independent_index");
+  data.independent_column = int64_vector(d, "independent_column");
+  const int nb_ = data.n_base, B = data.n_burden, nd = data.n_diag;
+  auto in_base = [&](int k) { return k >= 0 && k < nb_; };
+  if (data.burden_index.size() != static_cast<std::size_t>(B) ||
+      data.diag_index.size() != static_cast<std::size_t>(nd) ||
+      data.cross_left.size() != data.cross_index.size() ||
+      data.cross_right.size() != data.cross_index.size() ||
+      data.independent_index.size() != data.independent_column.size())
+    throw std::invalid_argument("covar kernel positions must be aligned");
+  for (int k : data.burden_index)
+    if (!in_base(k)) throw std::invalid_argument("covar kernel position out of range");
+  for (std::size_t c = 0; c < data.cross_index.size(); ++c)
+    if (!in_base(data.cross_index[c]) || data.cross_left[c] < 0 || data.cross_left[c] >= B ||
+        data.cross_right[c] < 0 || data.cross_right[c] >= B)
+      throw std::invalid_argument("covar kernel position out of range");
+  for (int k : data.diag_index)
+    if (!in_base(k)) throw std::invalid_argument("covar kernel position out of range");
+  for (std::size_t q = 0; q < data.independent_index.size(); ++q)
+    if (!in_base(data.independent_index[q]) || data.independent_column[q] < 0 ||
+        data.independent_column[q] >= nd)
+      throw std::invalid_argument("covar kernel position out of range");
+  const std::size_t added = data.with_indep ? 2 : 1, width = nb_ + added;
+  data.pair_trace = sized<Writable>(d, "pair_trace", genes * added * width, false);
+  data.trace = sized<Writable>(d, "trace", genes * added, false);
+  data.quadform = sized<Writable>(d, "quadform", genes * added, false);
+  data.numerator = sized<Writable>(d, "numerator_weights", genes * width, false);
+  data.denominator = sized<Writable>(d, "denominator_weights", genes * width, false);
+  data.pair_counts = sized<OutInts>(d, "pair_counts", genes, false);
+  data.eligible = sized<OutBytes>(d, "eligible", genes, false);
+  nb::gil_scoped_release release;
+  kasm::covar_moments(data);
+}
+
 // A string list: n + 1 nondecreasing offsets into a buffer.
 std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
   const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
@@ -516,6 +646,8 @@ NB_MODULE(_core, m) {
         nb::arg("weights"), nb::arg("gradient").noconvert(), nb::arg("hessian").noconvert(),
         nb::arg("rtol"),
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
+  m.def("covar_moments", &covar_moments, nb::arg("data"),
+        "Per-gene moments of one sparse covar kernel against each gene's LD.");
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
         "Write per-gene sufficient statistics for every target in one LD pass.");
 }

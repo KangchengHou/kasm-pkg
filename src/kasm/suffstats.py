@@ -1341,61 +1341,96 @@ def _target_slice(target, g0, g1):
 
 
 def _covar_suffstats(model, beta_tilde):
-    """Covar extensions, from each gene's scaled LD."""
+    """Covar extensions: each gene's kernels from the caller's function, then
+    each kernel's moments against every gene's scaled LD in one compiled pass."""
     if not model.options.extra_covar_kernel_functions():
         return {}, {}
-    from kasm.covar import _compute_covar_ext, _covar_extension_inputs
+    from kasm import _core
+    from kasm.covar import _covar_extension_inputs
 
     dataset, layout = model.dataset, model.layout
-    index = KernelIndex.from_layout(layout)
-    covar_arrays, covar_groups = {}, {}
+    kernels, covar_groups, with_indep = {}, {}, {}
     covar_names = None
-    for position, gene in enumerate(dataset.genes):
-        rows = dataset.gene_slice(gene)
-        ld = dataset.load_ldm(gene).scale(model.variant_scale(gene))
-        burden_wgts = model.burden_wgts(gene)
-        diag_weights = model.diag_kernel_weights(gene)
-        propagated = ld @ burden_wgts
+    for gene in dataset.genes:
         emitted = []
         for name, covar_ext in _covar_extension_inputs(model, gene):
             emitted.append(name)
-            group = covar_ext["kernel_group"]
-            stats = _compute_covar_ext(
-                kernel=covar_ext["kernel"],
-                with_indep=covar_ext["with_indep"],
-                independent_indices=covar_ext["independent_indices"],
-                ldm=ld,
-                beta_tilde=beta_tilde[rows],
-                burden_wgts=burden_wgts,
-                diag_weights=diag_weights,
-                index=index,
-                propagated_burden_wgts=propagated,
-            )
-            if position == 0:
-                covar_groups[name] = group
-                covar_arrays[name] = {
-                    key: np.empty(
-                        (dataset.n_genes, *np.shape(value)),
-                        dtype=np.asarray(value).dtype,
-                    )
-                    for key, value in stats.items()
-                }
-            if name not in covar_arrays or covar_groups[name] != group:
+            if covar_names is None:
+                kernels[name] = []
+                covar_groups[name] = covar_ext["kernel_group"]
+                with_indep[name] = covar_ext["with_indep"]
+            elif name not in kernels or covar_groups[name] != covar_ext["kernel_group"]:
                 raise ValueError(
                     "covar extension names or groups changed between genes"
                 )
-            for key, array in covar_arrays[name].items():
-                if np.shape(stats[key]) != array.shape[1:]:
-                    raise ValueError(
-                        f"covar extension {name!r} {key} shape changed between genes"
-                    )
-                array[position] = stats[key]
+            kernels[name].append(covar_ext["kernel"])
         if covar_names is None:
             covar_names = tuple(emitted)
         elif tuple(emitted) != covar_names:
             raise ValueError(
                 "extra_covar_kernel_fun must return the same kernel names in the same order for every gene"
             )
+
+    index = KernelIndex.from_layout(layout)
+    diagonal_position = {k: p for p, k in enumerate(layout.diagonal_indices)}
+    independent = np.asarray(layout.independent_indices, dtype=np.int64)
+    positions = dict(
+        burden_index=np.asarray(index.burden_indices, dtype=np.int64),
+        cross_left=np.asarray(index.cross_left, dtype=np.int64),
+        cross_right=np.asarray(index.cross_right, dtype=np.int64),
+        cross_index=np.asarray(index.cross_indices, dtype=np.int64),
+        diag_index=np.asarray(index.diag_indices, dtype=np.int64),
+        independent_index=independent,
+        independent_column=np.asarray(
+            [diagonal_position[k] for k in independent], dtype=np.int64
+        ),
+    )
+    n_genes, n_base = dataset.n_genes, layout.n_kernels
+    blocks = dataset._panel_blocks()
+    scale = model.variant_scale()
+    gene_offset = np.asarray(
+        [0, *(dataset.gene_slice(gene).stop for gene in dataset.genes)], dtype=np.int64
+    )
+    covar_arrays = {}
+    for name in covar_names:
+        added = 2 if with_indep[name] else 1
+        width = n_base + added
+        out = covar_arrays[name] = {
+            "pair_trace": np.empty((n_genes, added, width)),
+            "trace": np.empty((n_genes, added)),
+            "quadform": np.empty((n_genes, added)),
+            "numerator_weights": np.empty((n_genes, width)),
+            "denominator_weights": np.empty((n_genes, width)),
+            "pair_counts": np.empty(n_genes, dtype=np.int64),
+            "eligible": np.empty(n_genes, dtype=np.uint8),
+        }
+        row_counts = np.concatenate([np.diff(k.indptr) for k in kernels[name]])
+        kernel_indptr = np.concatenate(([0], np.cumsum(row_counts))).astype(np.int64)
+        kernel_indices = np.concatenate(
+            [k.indices for k in kernels[name]] or [np.zeros(0)]
+        ).astype(np.int32)
+        for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
+            rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
+            _core.covar_moments(
+                dict(
+                    _sweep_ld(blocks, g0, g1, rows),
+                    **positions,
+                    gene_offset=gene_offset[g0 : g1 + 1] - gene_offset[g0],
+                    scale=np.ascontiguousarray(scale[rows]),
+                    beta=np.ascontiguousarray(beta_tilde[rows]),
+                    burden=model._design(layout.burden_indices, None, rows).T,
+                    diag=model._design(layout.diagonal_indices, None, rows).T,
+                    kernel_indptr=kernel_indptr[rows.start : rows.stop + 1]
+                    - kernel_indptr[rows.start],
+                    kernel_indices=kernel_indices[
+                        kernel_indptr[rows.start] : kernel_indptr[rows.stop]
+                    ],
+                    n_base=n_base,
+                    with_indep=with_indep[name],
+                    **{key: value[g0:g1] for key, value in out.items()},
+                )
+            )
+        out["eligible"] = out["eligible"].astype(bool)
     return covar_arrays, covar_groups
 
 
@@ -1766,27 +1801,3 @@ def _assemble_jk_blocks(base, rows, old, n_kernels):
     for key in ("ga1", "ng", "nv"):
         blocks[key] = base[key]
     return blocks
-
-
-# ---------------------------------------------------------------------------
-# Covar extensions reuse the diagonal moments of an LDM and arrays
-# ---------------------------------------------------------------------------
-
-
-def _diagonal_moments(ldm, beta_tilde, weights, propagated, index):
-    """Diagonal traces, quadratic forms, and cross-moments with burden kernels.
-
-    Propagated burden factors have shape (variants, burdens, partitions).
-    A single partition represents the ordinary unpartitioned burden design.
-    """
-    pair = np.zeros((weights.shape[1], index.n_kernels))
-    pair[:, index.burden_indices] = np.einsum(
-        "vd,vpe,vpe->dp", weights, propagated, propagated
-    )
-    pair[:, index.cross_indices] = 2 * np.einsum(
-        "vd,vce,vce->dc",
-        weights,
-        propagated[:, index.cross_left, :],
-        propagated[:, index.cross_right, :],
-    )
-    return weights.T @ ldm.diag(), weights.T @ (beta_tilde**2), pair

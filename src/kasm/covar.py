@@ -14,7 +14,6 @@ import numpy as np
 import scipy.sparse as sps
 
 from kasm import fitting
-from kasm.suffstats import _diagonal_moments
 
 
 @dataclass(frozen=True)
@@ -150,98 +149,6 @@ def _covar_extension_inputs(model, gene):
                 ],
             },
         )
-
-
-def _compute_covar_ext(
-    *,
-    kernel,
-    independent_indices,
-    ldm,
-    beta_tilde,
-    burden_wgts,
-    diag_weights,
-    index,
-    propagated_burden_wgts,
-    with_indep=False,
-):
-    """One sparse covar extension's rectangular moments and projection weights."""
-    n_base = index.n_kernels
-    n_added = 2 if with_indep else 1
-    covar_ext = {
-        "pair_trace": np.zeros((n_added, n_base + n_added)),
-        "trace": np.zeros(n_added),
-        "quadform": np.zeros(n_added),
-        "numerator_weights": np.zeros(n_base + n_added),
-        "denominator_weights": np.zeros(n_base + n_added),
-        "pair_counts": round(float(kernel.sum()) / 2),
-        "eligible": bool(kernel.nnz),
-    }
-    ordered = float(kernel.sum())
-    if ordered <= 0:
-        return covar_ext
-    kernel_stats = ldm.kernel_trace_stats(kernel)
-    covar_ext["trace"][-1] = kernel_stats.trace
-    covar_ext["quadform"][-1] = float(beta_tilde @ (kernel @ beta_tilde))
-    covar_ext["pair_trace"][-1, -1] = kernel_stats.self_pair_trace
-    projection = propagated_burden_wgts.T @ (kernel @ propagated_burden_wgts)
-    for position, base_index in enumerate(index.burden_indices):
-        covar_ext["pair_trace"][-1, base_index] = projection[position, position]
-    for left, right, base_index in zip(
-        index.cross_left, index.cross_right, index.cross_indices
-    ):
-        covar_ext["pair_trace"][-1, base_index] = 2.0 * projection[left, right]
-    if index.diag_indices.size:
-        covar_ext["pair_trace"][-1, index.diag_indices] = (
-            diag_weights.T @ kernel_stats.diag_pair_weights
-        )
-    kernel_projection = burden_wgts.T @ (kernel @ burden_wgts) / ordered
-    pair_degree = np.asarray(kernel.sum(axis=1)).ravel()
-    denominator_projection = (
-        burden_wgts.T @ (pair_degree[:, None] * burden_wgts) / ordered
-    )
-    for key, projection in zip(
-        ("numerator_weights", "denominator_weights"),
-        (kernel_projection, denominator_projection),
-        strict=True,
-    ):
-        for position, base_index in enumerate(index.burden_indices):
-            covar_ext[key][base_index] = projection[position, position]
-        for left, right, base_index in zip(
-            index.cross_left, index.cross_right, index.cross_indices
-        ):
-            covar_ext[key][base_index] = 2.0 * projection[left, right]
-    diagonal_position = {
-        base_index: position for position, base_index in enumerate(index.diag_indices)
-    }
-    for independent in independent_indices:
-        covar_ext["denominator_weights"][independent] = float(
-            pair_degree @ diag_weights[:, diagonal_position[independent]] / ordered
-        )
-    covar_ext["numerator_weights"][-1] = 1.0
-    if with_indep:
-        covar_membership = (pair_degree > 0).astype(float)
-        # Match the independent kernel convention: binary membership in the
-        # unscaled kernel; the existing scaled LD supplies the variant scale.
-        trace, quadform, pair = _diagonal_moments(
-            ldm,
-            beta_tilde,
-            covar_membership[:, None],
-            propagated_burden_wgts[:, :, None],
-            index,
-        )
-        covar_ext["trace"][0] = trace[0]
-        covar_ext["quadform"][0] = quadform[0]
-        covar_ext["pair_trace"][0, :n_base] = pair[0]
-        diagonal = ldm.diag_pair_trace(
-            covar_membership[:, None], np.column_stack((diag_weights, covar_membership))
-        )[0]
-        covar_ext["pair_trace"][0, index.diag_indices] = diagonal[:-1]
-        covar_ext["pair_trace"][0, -2] = diagonal[-1]
-        covar_ext["pair_trace"][0, -1] = covar_ext["pair_trace"][-1, -2] = (
-            covar_membership @ kernel_stats.diag_pair_weights
-        )
-        covar_ext["denominator_weights"][-2] = pair_degree @ covar_membership / ordered
-    return covar_ext
 
 
 # ---------------------------------------------------------------------------

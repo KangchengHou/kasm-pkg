@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "aligned.hpp"
 #include "linalg.hpp"
 
 namespace kasm {
@@ -68,6 +69,9 @@ class GeneSweep {
  public:
   GeneSweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only)
       : d_(data), targets_(targets), trace_only_(trace_only), pairs_(data.n_cols, data.owner) {
+    panel_ = {data.located,   data.scale,         data.block,      data.row_offset,
+              data.indptr_offset, data.nnz_offset, data.indptr,     data.indices,
+              data.data,      data.mean};
     for (const SweepTarget& target : targets_) {
       index_.emplace_back(target.kernels, data.n_cols);
       attributed_ |= target.annotation >= 0;
@@ -236,36 +240,7 @@ class GeneSweep {
 
   // Aligned, scaled sparse rows of D S D and the scaled mean m = D v.
   void align(int g, int n, int64_t off, Scratch& w) const {
-    // A gene without a block has every variant off the panel.
-    const int b = std::max(d_.block[g], 0);
-    const int64_t r0 = d_.row_offset[b];
-    const int n_panel = d_.block[g] < 0 ? 0 : static_cast<int>(d_.row_offset[b + 1] - r0);
-    w.inv.assign(n_panel, -1);
-    for (int i = 0; i < n; ++i)
-      if (d_.located[off + i] >= 0) w.inv[d_.located[off + i]] = i;
-    w.row_ptr.assign(n + 1, 0);
-    w.col.clear();
-    w.val.clear();
-    w.md.assign(n, 0.0);
-    const int32_t* indptr = d_.indptr + d_.indptr_offset[b];
-    const int64_t nnz0 = d_.nnz_offset[b];
-    for (int i = 0; i < n; ++i) {
-      const double di = d_.scale[off + i];
-      const int r = d_.located[off + i];
-      if (r < 0) {
-        w.col.push_back(i);
-        w.val.push_back(1.0 * (di * di));
-      } else {
-        for (int t = indptr[r]; t < indptr[r + 1]; ++t) {
-          const int j = w.inv[d_.indices[nnz0 + t]];
-          if (j < 0) continue;
-          w.col.push_back(j);
-          w.val.push_back(d_.data[nnz0 + t] * (di * d_.scale[off + j]));
-        }
-        w.md[i] = di * d_.mean[r0 + r];
-      }
-      w.row_ptr[i + 1] = static_cast<int>(w.col.size());
-    }
+    align_gene(panel_, g, n, off, w.inv, w.row_ptr, w.col, w.val, w.md);
   }
 
   template <class Part, class Design>
@@ -585,6 +560,7 @@ class GeneSweep {
   std::vector<SweepTarget>& targets_;
   bool trace_only_;
   PairTable pairs_;
+  PanelArrays panel_;
   std::vector<TargetIndex> index_;
   bool attributed_ = false;
 };
