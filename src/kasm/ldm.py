@@ -666,11 +666,13 @@ def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
     rho = np.add.reduceat(z2, starts)
     # The largest eigenvalue lies between max(second d, d_top - z_top^2) and
     # d_top, so the cut does too.
-    order = np.lexsort((d, gene_of))
-    last = gene_offset[1:] - 1
-    top = order[last]
-    high = d[top]
-    second = np.where(sizes > 1, d[order[np.maximum(last - 1, starts)]], -np.inf)
+    high = np.maximum.reduceat(d, starts)
+    top = np.maximum.reduceat(
+        np.where(d == high[gene_of], np.arange(len(d)), -1), starts
+    )
+    others = d.copy()
+    others[top] = -np.inf
+    second = np.maximum.reduceat(others, starts)
     low = np.maximum(second, high - z2[top])
     cut_high, cut_low = (rtol * high)[gene_of], (rtol * low)[gene_of]
     largest = np.maximum(np.maximum.reduceat(np.abs(d), starts), rho)
