@@ -343,34 +343,37 @@ def _fixed_gene_moments(
 
     for position, gene in enumerate(genes):
         rows = dataset.gene_slice(gene)
+        scaled_ldm = dataset.load_ldm(gene).scale(model.variant_scale(gene))
         annotated_design = None
-        if extra_enrich_col is not None:
-            design, annotated_design = _nested_burden_designs(
-                model, gene, extra_enrich_col
-            )
-            burden_wgts = None
+        if method == "indep":
+            design, values = _indep_eigenpairs(scaled_ldm)
+            projection, propagated, rank = design / values, design * values, len(values)
         else:
-            design, burden_wgts = _fixed_design(
+            if extra_enrich_col is not None:
+                design, annotated_design = _nested_burden_designs(
+                    model, gene, extra_enrich_col
+                )
+                burden_wgts = None
+            else:
+                design, burden_wgts = _fixed_design(
+                    model,
+                    gene,
+                    method=method,
+                    burden_1d_wgts=burden_1d_wgts,
+                    burden_indices=burden_indices,
+                )
+            propagated = scaled_ldm @ design
+            covariance = design.T @ propagated
+            inverse, rank = _fixed_inverse(
                 model,
                 gene,
-                method=method,
-                burden_1d_wgts=burden_1d_wgts,
-                burden_indices=burden_indices,
+                method,
+                burden_1d_wgts,
+                burden_wgts,
+                scaled_ldm,
+                covariance,
             )
-
-        scaled_ldm = dataset.load_ldm(gene).scale(model.variant_scale(gene))
-        propagated = scaled_ldm @ design
-        covariance = design.T @ propagated
-        inverse, rank = _fixed_inverse(
-            model,
-            gene,
-            method,
-            burden_1d_wgts,
-            burden_wgts,
-            scaled_ldm,
-            covariance,
-        )
-        projection = design @ inverse
+            projection = design @ inverse
         beta_tilde = beta_tilde_all[rows]
         fitted = projection @ (design.T @ beta_tilde)
         quadforms[position] = float(beta_tilde @ fitted)
@@ -447,10 +450,7 @@ def _fixed_gene_moments(
 
 
 def _fixed_design(model, gene, *, method, burden_1d_wgts, burden_indices):
-    """Expanded fixed-effect design and its logical burden basis."""
-    rows = model.dataset.gene_slice(gene)
-    if method == "indep":
-        return np.eye(rows.stop - rows.start), None
+    """Expanded burden design and its logical burden basis."""
     burden_wgts = model.burden_wgts(gene)
     design = (
         (burden_wgts @ burden_1d_wgts)[:, None]
@@ -495,6 +495,20 @@ def _fixed_inverse(
             int(usable),
         )
     return pinvh(covariance, return_rank=True, rtol=PINV_RTOL)
+
+
+def _indep_eigenpairs(scaled_ldm):
+    """Eigenpairs ``(U, l)`` of a gene's LD ``R`` that its pseudo-inverse keeps.
+
+    The identity design's normal matrix is ``R`` itself, so one eigensolve
+    gives the cutoff ``|l| > PINV_RTOL max|l|``, the projection
+    ``R+ = U diag(1/l) U'`` and ``R U = U diag(l)``. Divide and conquer is
+    several times faster than the QR iteration inside ``pinvh`` and keeps the
+    eigenvectors orthogonal on near-singular LD.
+    """
+    values, vectors = np.linalg.eigh(scaled_ldm.toarray())
+    support = np.abs(values) > PINV_RTOL * np.max(np.abs(values), initial=0.0)
+    return vectors[:, support], values[support]
 
 
 def _decompose_fixed_effects(
@@ -542,25 +556,33 @@ def _decompose_fixed_effects(
     beta_tilde_all = model.dataset.beta / (model.dataset.se**2 * sample_size)
     for gene in genes:
         rows = model.dataset.gene_slice(gene)
-        design, burden_wgts = _fixed_design(
-            model,
-            gene,
-            method=result.method,
-            burden_1d_wgts=burden_1d_wgts,
-            burden_indices=burden_indices,
-        )
         scaled_ldm = model.dataset.load_ldm(gene).scale(model.variant_scale(gene))
-        propagated = scaled_ldm @ design
-        covariance = design.T @ propagated
-        inverse, rank = _fixed_inverse(
-            model,
-            gene,
-            result.method,
-            burden_1d_wgts,
-            burden_wgts,
-            scaled_ldm,
-            covariance,
-        )
+        if result.method == "indep":
+            design, values = _indep_eigenpairs(scaled_ldm)
+            inverse, propagated, rank = (
+                np.diag(1.0 / values),
+                design * values,
+                len(values),
+            )
+        else:
+            design, burden_wgts = _fixed_design(
+                model,
+                gene,
+                method=result.method,
+                burden_1d_wgts=burden_1d_wgts,
+                burden_indices=burden_indices,
+            )
+            propagated = scaled_ldm @ design
+            covariance = design.T @ propagated
+            inverse, rank = _fixed_inverse(
+                model,
+                gene,
+                result.method,
+                burden_1d_wgts,
+                burden_wgts,
+                scaled_ldm,
+                covariance,
+            )
         operator = (design, inverse)
         beta_tilde = beta_tilde_all[rows]
         fitted = _apply_low_rank(*operator, beta_tilde)
