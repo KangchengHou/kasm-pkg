@@ -118,9 +118,10 @@ class _Kernel(NamedTuple):
     a GroupPairs or WindowPairs its minus pairs likewise, whether each gene
     has group members, each variant's group within its gene, -1 for none,
     with ``across`` its subgroup, and for a WindowPairs each variant's
-    position, position + low and position + high. A grouped gene's kernel is
-    its groups' (or window's) pairs less its minus pairs, and any other
-    gene's its pairs."""
+    position (any value off the members) and its low and high, each one
+    number or one per variant. A grouped gene's kernel is its groups' (or
+    window's) pairs less its minus pairs, and any other gene's its pairs.
+    Kernels made from the same groups or positions share these arrays."""
 
     pairs: object
     minus: object = None
@@ -128,8 +129,8 @@ class _Kernel(NamedTuple):
     group: np.ndarray | None = None
     subgroup: np.ndarray | None = None
     position: np.ndarray | None = None
-    start: np.ndarray | None = None
-    reach: np.ndarray | None = None
+    low: object = None
+    high: object = None
 
 
 def _named_kernels(kernel_group, produced, option):
@@ -223,18 +224,11 @@ def _subgroup_codes(group, across, rows, sizes):
     return _gene_codes(key, sizes)
 
 
-def _kernel_arrays(groups, across, split, minus, pairs, gene_offset, window=None):
-    """A covar kernel's arrays over all variants from its parts there:
-    ``groups`` (int64 codes, negative for none) and ``across`` (int64) None
-    for explicit pairs, ``split`` the rows whose gene has ``across``, None
-    for all, ``minus`` and ``pairs`` as in _Kernel or None, and ``window``
-    None or a WindowPairs' (position, start, reach) as in _Kernel."""
-    n = int(gene_offset[-1])
-    no_pairs = np.zeros(n + 1, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0)
-    pairs = no_pairs if pairs is None else pairs
-    if groups is None:
-        return _Kernel(pairs)
-    minus = no_pairs if minus is None else minus
+def _group_arrays(groups, across, split, gene_offset):
+    """Whether each gene has group members, each variant's group within its
+    gene and with ``across`` its subgroup, from ``groups`` (int64 codes,
+    negative for none), ``across`` (int64) or None, and ``split`` the rows
+    whose gene has ``across``, None for all."""
     sizes = np.diff(gene_offset)
     group = _gene_codes(groups, sizes)
     members = group >= 0
@@ -243,7 +237,22 @@ def _kernel_arrays(groups, across, split, minus, pairs, gene_offset, window=None
     if across is not None:
         rows = members if split is None else members & split
         subgroup = _subgroup_codes(group, across, rows, sizes)
-    return _Kernel(pairs, minus, grouped, group, subgroup, *(window or ()))
+    return grouped, group, subgroup
+
+
+class _Shared:
+    """Arrays made once for each source object they come from, so that
+    kernels built from the same groups or positions share them."""
+
+    def __init__(self):
+        self._made = {}
+
+    def __call__(self, kind, sources, make):
+        key = (kind, *map(id, sources))
+        made = self._made.get(key)
+        if made is None or any(a is not b for a, b in zip(made[0], sources)):
+            made = self._made[key] = (sources, make())
+        return made[1]
 
 
 def _group_parts(kernel, size, name, gene=None):
@@ -258,9 +267,9 @@ def _group_parts(kernel, size, name, gene=None):
 
 
 def _window_parts(kernel, size, name, gene=None):
-    """A WindowPairs' groups as int64 codes, negative for none, and each
-    variant's position, position + low and position + high as float64, zero
-    off the members."""
+    """A WindowPairs' groups as int64 codes, negative for none, its
+    positions as float64 and its low and high, checked: a float, and a
+    float or float64 per variant."""
     groups = _variant_values(kernel.groups, size, "groups", name, gene)
     groups = (np.where(groups, 0, -1) if groups.dtype == bool else groups).astype(
         np.int64, copy=False
@@ -274,7 +283,7 @@ def _window_parts(kernel, size, name, gene=None):
             raise ValueError(f"covar kernel {name!r}{where} must have numeric {field}")
         return values.astype(float, copy=False)
 
-    position = numbers(kernel.position, "position").copy()
+    position = np.ascontiguousarray(numbers(kernel.position, "position"))
     if position.shape != (size,):
         raise ValueError(
             f"covar kernel {name!r}{where} has position of shape {position.shape}, "
@@ -299,31 +308,38 @@ def _window_parts(kernel, size, name, gene=None):
         raise ValueError(
             f"covar kernel {name!r}{where} must have high at least low for its members"
         )
-    others = ~members
-    position[others] = 0.0
-    start, reach = position + low, position + high
-    start[others] = 0.0
-    reach[others] = 0.0
-    return groups, position, start, reach
+    return groups, position, float(low), float(high) if high.ndim == 0 else high
 
 
-def _dataset_kernel(name, kernel, gene_offset):
-    """One kernel that a dataset function returned, over all variants."""
+def _dataset_kernel(name, kernel, gene_offset, shared):
+    """One kernel that a dataset function returned, over all variants, its
+    arrays from the same sources shared with other kernels'."""
     n = int(gene_offset[-1])
     if isinstance(kernel, WindowPairs):
-        groups, *window = _window_parts(kernel, n, name)
+        groups, position, low, high = _window_parts(kernel, n, name)
         minus = None if kernel.minus is None else _csr(kernel.minus, n, name)
-        return _kernel_arrays(groups, None, None, minus, None, gene_offset, window)
-    if not isinstance(kernel, GroupPairs):
-        return _kernel_arrays(
-            None, None, None, None, _csr(kernel, n, name), gene_offset
+        arrays = shared(
+            "groups",
+            (kernel.groups, None),
+            lambda: _group_arrays(groups, None, None, gene_offset),
         )
+        position = shared("position", (kernel.position,), lambda: position)
+        if not isinstance(high, float):
+            high = shared("high", (kernel.high,), lambda: high)
+        return _Kernel(None, minus, *arrays, position, low, high)
+    if not isinstance(kernel, GroupPairs):
+        return _Kernel(_csr(kernel, n, name))
     groups, across = _group_parts(kernel, n, name)
     minus, pairs = (
         None if matrix is None else _csr(matrix, n, name)
         for matrix in (kernel.minus, kernel.pairs)
     )
-    return _kernel_arrays(groups, across, None, minus, pairs, gene_offset)
+    arrays = shared(
+        "groups",
+        (kernel.groups, kernel.across),
+        lambda: _group_arrays(groups, across, None, gene_offset),
+    )
+    return _Kernel(pairs, minus, *arrays)
 
 
 def _stacked_csr(parts, gene_offset):
@@ -406,6 +422,7 @@ def _gene_kernels(dataset, kernel_group, function, gene_offset):
                 across[start : start + size] = gene_across
                 split[start : start + size] = True
             if gene_window is not None:
+                # Positions, lows and highs, one per variant.
                 if window is None:
                     window = [np.zeros(n) for _ in gene_window]
                 for values, gene_values in zip(window, gene_window, strict=True):
@@ -417,8 +434,15 @@ def _gene_kernels(dataset, kernel_group, function, gene_offset):
             )
         minus = [part[4] for part in gene_parts]
         pairs = [part[5] for part in gene_parts]
-        kernels[name] = _kernel_arrays(
-            groups, across, split, minus, pairs, gene_offset, window
+        kernels[name] = (
+            _Kernel(pairs)
+            if groups is None
+            else _Kernel(
+                pairs,
+                minus,
+                *_group_arrays(groups, across, split, gene_offset),
+                *(window or ()),
+            )
         )
     return kernels
 
@@ -447,8 +471,9 @@ def _covar_kernels(model):
                 function(dataset.variant_df()),
                 "extra_covar_dataset_kernel_fun",
             )
+            shared = _Shared()
             produced = {
-                name: _dataset_kernel(name, kernel, gene_offset)
+                name: _dataset_kernel(name, kernel, gene_offset, shared)
                 for name, kernel in named.items()
             }
         for name, kernel in produced.items():
@@ -498,29 +523,33 @@ def _checked_covar_kernels(name, kernel, gene_offset, g0, g1, genes, support):
 
     def chunk(pairs):
         if pairs is None:
-            return None
+            return (
+                np.zeros(r1 - r0 + 1, dtype=np.int64),
+                np.empty(0, np.int64),
+                np.empty(0),
+            )
         if isinstance(pairs, list):
             return _stacked_csr(pairs[g0:g1], gene_offset[g0 : g1 + 1])
         indptr, indices, data = pairs
         return indptr[r0 : r1 + 1], indices, data
 
     grouped = None if kernel.grouped is None else kernel.grouped[g0:g1]
-    group, subgroup, position, start, reach = (
+    group, subgroup, position = (
         None if values is None else values[rows]
-        for values in (
-            kernel.group,
-            kernel.subgroup,
-            kernel.position,
-            kernel.start,
-            kernel.reach,
-        )
+        for values in (kernel.group, kernel.subgroup, kernel.position)
     )
+    start = reach = None
+    if position is not None:
+        start, reach = (
+            position + (end if np.ndim(end) == 0 else end[rows])
+            for end in (kernel.low, kernel.high)
+        )
     indptr, indices, order, failure, row = _core.covar_kernel_pattern(
         gene_offset[g0 : g1 + 1] - r0,
         chunk(kernel.pairs),
         r0,
         np.ascontiguousarray(support[rows], dtype=np.uint8),
-        chunk(kernel.minus),
+        None if grouped is None else chunk(kernel.minus),
         grouped,
         group,
         subgroup,
