@@ -683,12 +683,6 @@ std::int64_t check_variant_ids(nb::bytes data, Ints offset, OutBytes bad) {
   return kasm::check_variant_ids(data.c_str(), offset.data(), n, bad.data());
 }
 
-std::int64_t find_repeated_id(nb::bytes data, Ints offset) {
-  const std::int64_t n = string_count(data, offset);
-  nb::gil_scoped_release release;
-  return kasm::find_repeated_id(data.c_str(), offset.data(), n);
-}
-
 void match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
                      Ints gene_offset, OutInts n_ids, OutInt32s located) {
   const std::int64_t n = string_count(requested, offset);
@@ -840,8 +834,6 @@ NB_MODULE(_core, m) {
         nb::arg("groups"), "The fits' constrained gene-coefficient solve alone, for tests.");
   m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
         nb::arg("bad").noconvert(), "Flag IDs that are not canonical; returns how many.");
-  m.def("find_repeated_id", &find_repeated_id, nb::arg("data"), nb::arg("offset"),
-        "The first row whose ID equals an earlier row's, or -1.");
   m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),
         nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids").noconvert(),
         nb::arg("located").noconvert(),

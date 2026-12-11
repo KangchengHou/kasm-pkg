@@ -430,10 +430,12 @@ def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
     if frame["variant"].dtype != pl.String or frame["gene"].dtype != pl.String:
         raise ValueError("variant and gene labels must be strings")
 
-    # Accepted IDs are canonical and unchanged.
-    from kasm import _core
-
-    if _core.find_repeated_id(*_check_variant_ids(frame["variant"])) >= 0:
+    # Accepted IDs are canonical and unchanged. Distinct sorted hashes rule
+    # out repeats; only equal hashes need the exact comparison.
+    ids = frame["variant"]
+    _check_variant_ids(ids)
+    hashes = np.sort(ids.hash().to_numpy())
+    if np.any(hashes[1:] == hashes[:-1]) and ids.is_duplicated().any():
         raise ValueError("variant_df has duplicate variant IDs")
 
     numeric_columns = [
@@ -486,9 +488,10 @@ def _align_gene_df(
     if aligned.is_empty():
         raise ValueError("variant_df and gene_df have no overlapping genes")
     input_variants = variant_df.height
-    variant_df = variant_df.filter(
-        pl.col("gene").is_in(aligned["gene"].implode())
-    ).rechunk()
+    if aligned.height < len(genes):
+        variant_df = variant_df.filter(
+            pl.col("gene").is_in(aligned["gene"].implode())
+        ).rechunk()
     aligned = aligned.drop("_gene_rank")
     aligned = aligned.with_columns(
         [
