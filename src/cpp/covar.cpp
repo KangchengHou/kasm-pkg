@@ -701,6 +701,12 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   const bool complete = kernel.grouped != nullptr && kernel.grouped[g];
   const bool windowed = complete && kernel.order != nullptr;
   const bool grouped = complete && !windowed;
+  if (!complete && kp[n] == kp[0]) {
+    // Most genes of a sparse kernel pair none of their variants.
+    kernel.pair_counts[g] = 0;
+    kernel.eligible[g] = 0;
+    return;
+  }
   bool split = false;
   w.degree.assign(n, 0);
   if (windowed) {
@@ -1194,6 +1200,17 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
         rank[members[k]] = static_cast<int32_t>(k);
         out_order[off + k] = members[k];
       }
+    }
+    // A gene without stored entries, as most are for a sparse kernel, needs
+    // only its members' support checked.
+    if (kernel.offset(off + n) == kernel.offset(off) &&
+        (empty == nullptr || empty->offset(off + n) == empty->offset(off))) {
+      if (is_grouped)
+        for (int64_t r = off; r < off + n; ++r)
+          if (group[r] >= 0 && !support[r]) return {kOutsideSupport, r};
+      std::fill(out_indptr.begin() + off + 1, out_indptr.begin() + off + n + 1,
+                static_cast<int64_t>(out_indices.size()));
+      continue;
     }
     // Whether the window pairs the gene's variants x and y.
     auto in_window = [&](int64_t x, int64_t y) {
