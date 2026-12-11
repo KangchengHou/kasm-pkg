@@ -19,7 +19,7 @@ describes the methodology and applications in detail.
 pip install kasm-pkg   # or: uv add kasm-pkg
 ```
 
-KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux and macOS with Python 3.12–3.14.
+KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14.
 
 ## Quick start
 
@@ -121,6 +121,14 @@ To run KASM on your own data:
 
 The [documentation](https://github.com/KangchengHou/kasm-pkg/blob/main/DOCS.md)
 covers each step, the LD matrix format, and examples on a 50-gene dataset.
+
+## Performance
+
+The numerical core is C++ and runs single-threaded. Reproducing the preprint's
+UK Biobank height analysis (sufficient statistics, random- and fixed-effects
+fits with jackknife SEs) takes about 100 seconds and 4.5 GB of peak memory on
+one Xeon E5-2683 v4 core, 22 times faster and with a quarter of the memory of the
+pure-Python version 0.1.0, with matching estimates.
 
 ## Development
 
