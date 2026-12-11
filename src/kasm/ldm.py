@@ -262,6 +262,29 @@ class PanelBlocks:
         )
         return _aligned_ldm(matrix, self.mean[first:last], self.located[rows])
 
+    def dense(self, gene: int, rows: slice) -> np.ndarray:
+        """The same LD as :meth:`ldm`, as a dense symmetric array."""
+        from kasm import _core
+
+        n = rows.stop - rows.start
+        out = np.empty((n, n))
+        _core.dense_ldm(
+            dict(
+                located=self.located[rows],
+                scale=np.ones(n),
+                block=self.block[gene : gene + 1],
+                row_offset=self.row_offset,
+                indptr_offset=self.indptr_offset,
+                nnz_offset=self.nnz_offset,
+                indptr=self.indptr,
+                indices=self.indices,
+                data=self.data,
+                mean=self.mean,
+            ),
+            out,
+        )
+        return out
+
 
 @dataclass(frozen=True)
 class _PanelIndex:
