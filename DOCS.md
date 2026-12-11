@@ -690,20 +690,31 @@ concordance = covar.point[0] / covar.point[1]
 ### Kernels of most pairs
 
 A kernel that pairs most of a gene's variants has too many pairs to list.
-Return `kasm.GroupPairs(groups, minus=None)` for it instead: it pairs every
-two variants of the gene that share a group, less the pairs in `minus`.
-`groups` holds one integer code per variant, negative for none, or a boolean
-mask for a single group; `minus` is a binary, symmetric, zero-diagonal sparse
-matrix of pairs inside the groups. Its moments cost one pass over the gene's
-LD and `minus`, however many pairs the groups hold. A kernel that pairs every
-variant of its group makes `extra_covar_with_indep` repeat the group's
-independent kernel, so fit it without that term.
+Return `kasm.GroupPairs(groups, minus=None, across=None)` for it instead: it
+pairs every two variants of the gene that share a group and, with `across`,
+differ in it, less the pairs in `minus`. `groups` holds one integer code per
+variant, negative for none, or a boolean mask for a single group; `across`
+holds one integer or boolean per variant; `minus` is a binary, symmetric,
+zero-diagonal sparse matrix of pairs that the groups pair. Its moments cost
+one pass over the gene's LD and `minus`, however many pairs the groups hold.
+A kernel that pairs every variant of its group makes `extra_covar_with_indep`
+repeat the group's independent kernel, so fit it without that term.
 
 ```python
 def near_and_other_pairs(gene_variant_df):
     near = near_pairs(gene_variant_df)["near"]
     everyone = np.ones(len(gene_variant_df), dtype=bool)
     return {"near": near, "other": kasm.GroupPairs(everyone, minus=near)}
+
+
+def missense_class_pairs(gene_variant_df):
+    missense = (gene_variant_df["variant_class"] == "missense").to_numpy()
+    high = (gene_variant_df["am.pathogenicity"] > 0.564).to_numpy()
+    return {
+        "high_high": kasm.GroupPairs(missense & high),
+        "other_other": kasm.GroupPairs(missense & ~high),
+        "high_other": kasm.GroupPairs(missense, across=high),
+    }
 ```
 
 ### Concordance from a baseline fit

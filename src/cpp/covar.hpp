@@ -10,7 +10,9 @@
 //
 // A gene's K is either its stored rows or, for a grouped gene, every pair of
 // variants that share a group less its stored rows, so that near-complete
-// kernels cost a pass over the LD rather than over their pairs.
+// kernels cost a pass over the LD rather than over their pairs. A split
+// grouped gene pairs only the variants of a group that its subgroups keep
+// apart.
 #pragma once
 
 #include <cstdint>
@@ -35,8 +37,11 @@ struct CovarData {
   const int32_t* kernel_indices = nullptr;
   // Optional: kernel_minus marks grouped genes (n_genes), and kernel_group
   // holds each variant's group within its gene, 0 .. G - 1, or -1 (n_rows).
+  // kernel_subgroup, also optional, splits a grouped gene whose members all
+  // have a subgroup, each inside one group; other rows hold -1 (n_rows).
   const uint8_t* kernel_minus = nullptr;
   const int32_t* kernel_group = nullptr;
+  const int32_t* kernel_subgroup = nullptr;
   // Base kernel of each burden column, cross pair and diagonal column; the
   // independent kernels with their diagonal columns.
   std::vector<int> burden_index, cross_left, cross_right, cross_index, diag_index;
@@ -95,12 +100,13 @@ struct KernelRows {
 // genes' rows) and out_indices (gene-local columns). A kernel must be binary
 // and symmetric with a zero diagonal, inside its gene and on rows that
 // support marks. With minus (n_genes) and group (rows), a grouped gene's
-// members must be on supported rows and its stored pairs inside its groups.
-// Stops at the first failure.
+// members must be on supported rows and its stored pairs inside its groups,
+// and with subgroup (rows) also apart in a split gene's subgroups. Stops at
+// the first failure.
 KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
                                  const KernelRows* kernels, const uint8_t* support,
                                  const uint8_t* minus, const int32_t* group,
-                                 std::vector<int64_t>& out_indptr,
+                                 const int32_t* subgroup, std::vector<int64_t>& out_indptr,
                                  std::vector<int32_t>& out_indices);
 
 }  // namespace kasm

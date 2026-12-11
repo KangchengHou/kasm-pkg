@@ -1408,7 +1408,7 @@ def _covar_suffstats(model, beta_tilde):
         for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
             rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
             chunk_offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
-            kernel_indptr, kernel_indices, kernel_minus, kernel_group = (
+            kernel_indptr, kernel_indices, kernel_minus, kernel_group, subgroup = (
                 _checked_covar_kernels(
                     name,
                     name_parts[g0:g1],
@@ -1431,6 +1431,7 @@ def _covar_suffstats(model, beta_tilde):
                     kernel_indices=kernel_indices,
                     kernel_minus=kernel_minus,
                     kernel_group=kernel_group,
+                    kernel_subgroup=subgroup,
                     n_base=n_base,
                     with_indep=with_indep,
                     **{key: value[g0:g1] for key, value in out.items()},

@@ -348,7 +348,11 @@ def _explicit_pairs(kernel):
     codes = np.asarray(kernel.groups)
     if codes.dtype == bool:
         codes = np.where(codes, 0, -1)
-    pairs = _within_groups(codes).astype(float)
+    pairs = _within_groups(codes)
+    if kernel.across is not None:
+        across = np.asarray(kernel.across)
+        pairs &= across[:, None] != across[None, :]
+    pairs = pairs.astype(float)
     if kernel.minus is not None:
         pairs -= sparse.csr_matrix(kernel.minus).toarray()
     return sparse.csr_matrix(pairs)
@@ -365,6 +369,10 @@ def grouped_covar_kernels(frame, *, explicit):
     np.fill_diagonal(close, False)
     missense = frame["variant_class"].to_numpy() == "missense"
     exon = np.where(missense, 7 * frame["cds_exon"].cast(pl.Int64).to_numpy() + 3, -1)
+    # Some genes have no high missense variant, so high_other pairs nothing.
+    high = frame["am.pathogenicity"].to_numpy() > 0.564
+    phase = position % 3 - 1
+    apart = _within_groups(exon) & (phase[:, None] != phase[None, :])
     kernels = {
         "far": kasm.GroupPairs(
             np.ones(n, dtype=bool), minus=sparse.csr_matrix(close, dtype=float)
@@ -374,6 +382,10 @@ def grouped_covar_kernels(frame, *, explicit):
         ),
         "exon": kasm.GroupPairs(pl.Series(exon)),
         "nobody": kasm.GroupPairs(np.zeros(n, dtype=bool)),
+        "high_other": kasm.GroupPairs(missense, across=high),
+        "exon_far_apart": kasm.GroupPairs(
+            exon, minus=sparse.csr_matrix(close & apart, dtype=float), across=phase
+        ),
     }
     # Some genes give explicit pairs either way.
     if explicit or n % 5 == 0:
@@ -429,6 +441,15 @@ def gene_d_group_defect_kernels(frame, *, defect):
         "weighted": lambda: kasm.GroupPairs(
             np.ones(n, dtype=bool), minus=_adjacent_pairs(n, 0.5)
         ),
+        "across_shape": lambda: kasm.GroupPairs(
+            np.ones(n, dtype=bool), across=np.ones(n + 1, dtype=bool)
+        ),
+        "across_dtype": lambda: kasm.GroupPairs(
+            np.ones(n, dtype=bool), across=np.ones(n)
+        ),
+        "together": lambda: kasm.GroupPairs(
+            np.ones(n, dtype=bool), minus=_adjacent_pairs(n), across=np.arange(n) // 2
+        ),
     }
     return {"k": defects[defect]()}
 
@@ -438,8 +459,11 @@ def gene_d_group_defect_kernels(frame, *, defect):
     [
         ("shape", "has groups of shape"),
         ("dtype", "must have integer or boolean groups"),
-        ("split", "has minus pairs outside its groups"),
+        ("split", "has minus pairs that its groups do not pair"),
         ("weighted", "must be binary"),
+        ("across_shape", "has across of shape"),
+        ("across_dtype", "must have integer or boolean across"),
+        ("together", "has minus pairs that its groups do not pair"),
     ],
 )
 def test_group_pairs_checks_name_the_offending_gene(
