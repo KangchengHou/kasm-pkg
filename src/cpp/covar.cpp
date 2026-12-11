@@ -40,7 +40,7 @@ struct GeneInputs {
 struct Scratch {
   std::vector<int> touched, active, sparse_rows, near;
   std::vector<int64_t> degree;
-  std::vector<double> KP, KU, kmu, Ak, dpw, left, right, row, member, diag_sums;
+  std::vector<double> KP, KU, kmu, Ak, dpw, left, right, row, member, diag_sums, forms;
   std::vector<char> mark, near_mark;
   Grouping outer, inner;
 };
@@ -470,41 +470,47 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
         w.KU[at] = (outer.sums[h + B] - own_u) - w.KU[at];
       }
   }
-  auto form_p = [&](int a, int b) {
-    double sum = 0.0;
-    for (int i : w.active) sum += P(i)[a] * w.KP[static_cast<std::size_t>(i) * B + b];
-    return sum;
-  };
-  auto form_u = [&](int a, int b) {
-    double sum = 0.0;
-    for (int i : w.active) sum += U(i, a) * w.KU[static_cast<std::size_t>(i) * B + b];
-    return sum;
-  };
-  auto degree_form = [&](int a, int b) {
-    double sum = 0.0;
-    for (int i : w.active) sum += degree(i) * U(i, a) * U(i, b);
-    return sum;
-  };
+  // Every burden and cross form P'K P, U'K U and U'diag(degree) U in one
+  // pass over the rows K pairs, each summed over them in order; KP and KU
+  // are zero again after it, for the gene's next kernel.
+  const int nc = static_cast<int>(d.cross_index.size()), nf = B + nc;
+  w.forms.assign(3 * static_cast<std::size_t>(nf), 0.0);
+  double* form_p = w.forms.data();
+  double* form_u = form_p + nf;
+  double* form_d = form_u + nf;
+  for (int i : w.active) {
+    const double* p = P(i);
+    const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
+    double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
+    double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
+    const double deg = degree(i);
+    for (int b = 0; b < B; ++b) {
+      form_p[b] += p[b] * kp_i[b];
+      form_u[b] += u[b] * ku_i[b];
+      form_d[b] += deg * u[b] * u[b];
+    }
+    for (int c = 0; c < nc; ++c) {
+      const int l = d.cross_left[c], r = d.cross_right[c];
+      form_p[B + c] += p[l] * kp_i[r];
+      form_u[B + c] += u[l] * ku_i[r];
+      form_d[B + c] += deg * u[l] * u[r];
+    }
+    std::fill(kp_i, kp_i + B, 0.0);
+    std::fill(ku_i, ku_i + B, 0.0);
+  }
   const double scale = static_cast<double>(ordered);
   double* covar = pair + static_cast<std::size_t>(last) * width;
   for (int b = 0; b < B; ++b) {
     const int k = d.burden_index[b];
-    covar[k] = form_p(b, b);
-    numer[k] = form_u(b, b) / scale;
-    denom[k] = degree_form(b, b) / scale;
+    covar[k] = form_p[b];
+    numer[k] = form_u[b] / scale;
+    denom[k] = form_d[b] / scale;
   }
-  for (std::size_t c = 0; c < d.cross_index.size(); ++c) {
-    const int k = d.cross_index[c], l = d.cross_left[c], r = d.cross_right[c];
-    covar[k] = 2.0 * form_p(l, r);
-    numer[k] = 2.0 * form_u(l, r) / scale;
-    denom[k] = 2.0 * degree_form(l, r) / scale;
-  }
-  // KP and KU are zero again for the gene's next kernel.
-  for (int i : w.active) {
-    std::fill(w.KP.begin() + static_cast<std::ptrdiff_t>(i) * B,
-              w.KP.begin() + static_cast<std::ptrdiff_t>(i + 1) * B, 0.0);
-    std::fill(w.KU.begin() + static_cast<std::ptrdiff_t>(i) * B,
-              w.KU.begin() + static_cast<std::ptrdiff_t>(i + 1) * B, 0.0);
+  for (int c = 0; c < nc; ++c) {
+    const int k = d.cross_index[c];
+    covar[k] = 2.0 * form_p[B + c];
+    numer[k] = 2.0 * form_u[B + c] / scale;
+    denom[k] = 2.0 * form_d[B + c] / scale;
   }
   if (grouped) {
     for (int k = 0; k < nd; ++k) {
