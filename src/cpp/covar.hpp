@@ -138,6 +138,7 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
                                  const int32_t* subgroup, const double* position,
                                  const double* start, const double* reach,
                                  std::vector<int64_t>& out_indptr,
-                                 std::vector<int32_t>& out_indices, std::vector<int32_t>& out_order);
+                                 std::vector<int32_t>& out_indices,
+                                 std::vector<int32_t>& out_order);
 
 }  // namespace kasm

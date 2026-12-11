@@ -82,9 +82,14 @@ struct WindowRows {
 struct Window {
   int m = 0;
   std::vector<int> member, rank, group, l0, l1, r0, r1, rows;
-  std::vector<double> position, start, reach, values, hi, lo, row_hi, row_lo;
+  std::vector<double> position, start, reach, values, hi, lo, right;
   WindowRows ld;
   std::vector<double> tree_hi, tree_lo, block_hi, block_lo;
+  // Running sums of P and U along the members of the gene `summed`, in
+  // the order `summed_member`, for the next kernel with the same order.
+  int summed = -1;
+  std::vector<int> summed_member;
+  std::vector<double> p_hi, p_lo, u_hi, u_lo;
 };
 
 // Per-kernel scratch; KP, KU, ks and kd stay zero outside the kernel in use.
@@ -847,19 +852,6 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
         w.KP[at] = (outer.sums[h] - own_p) - w.KP[at];
         w.KU[at] = (outer.sums[h + B] - own_u) - w.KU[at];
       }
-  } else if (windowed) {
-    // W X for X = P and U from running sums along the window, less the
-    // stored rows.
-    std::vector<double>& hi = win.row_hi;
-    std::vector<double>& lo = win.row_lo;
-    for (int pass = 0; pass < 2; ++pass) {
-      running_sums(win, pass ? in.U.data() : in.P.data(), B, hi, lo);
-      std::vector<double>& out = pass ? w.KU : w.KP;
-      for (int a = 0; a < win.m; ++a) {
-        double* row = out.data() + static_cast<std::size_t>(win.member[a]) * B;
-        for (int b = 0; b < B; ++b) row[b] = window_sum(win, hi, lo, B, b, a) - row[b];
-      }
-    }
   }
   // Every burden and cross form P'K P, U'K U and U'diag(degree) U in one
   // pass over the rows K pairs, each summed over them in order; KP and KU
@@ -869,25 +861,81 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   double* form_p = w.forms.data();
   double* form_u = form_p + nf;
   double* form_d = form_u + nf;
-  for (int i : w.active) {
-    const double* p = P(i);
-    const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
-    double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
-    double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
-    const double deg = degree(i);
-    for (int b = 0; b < B; ++b) {
-      form_p[b] += p[b] * kp_i[b];
-      form_u[b] += u[b] * ku_i[b];
-      form_d[b] += deg * u[b] * u[b];
+  if (windowed) {
+    // P'W P and U'W U from running sums along the window, which a kernel
+    // with the same members in the same order reuses, taking each pair once
+    // from its earlier member a, whose later partners are the range [r0,
+    // r1): x'W y = sum_a x_a (R y)_a + y_a (R x)_a. The stored pairs' forms
+    // follow, with the opposite sign.
+    if (win.summed != g || win.summed_member != win.member) {
+      running_sums(win, in.P.data(), B, win.p_hi, win.p_lo);
+      running_sums(win, in.U.data(), B, win.u_hi, win.u_lo);
+      win.summed = g;
+      win.summed_member = win.member;
     }
-    for (int c = 0; c < nc; ++c) {
-      const int l = d.cross_left[c], r = d.cross_right[c];
-      form_p[B + c] += p[l] * kp_i[r];
-      form_u[B + c] += u[l] * ku_i[r];
-      form_d[B + c] += deg * u[l] * u[r];
+    win.right.resize(B);
+    double* right = win.right.data();
+    for (int pass = 0; pass < 2; ++pass) {
+      const std::vector<double>& hi = pass ? win.u_hi : win.p_hi;
+      const std::vector<double>& lo = pass ? win.u_lo : win.p_lo;
+      const double* values = pass ? in.U.data() : in.P.data();
+      double* form = pass ? form_u : form_p;
+      for (int a = 0; a < win.m; ++a) {
+        if (win.r0[a] == win.r1[a]) continue;
+        const double* x = values + static_cast<std::size_t>(win.member[a]) * B;
+        for (int b = 0; b < B; ++b) right[b] = range_sum(hi, lo, B, b, win.r0[a], win.r1[a]);
+        for (int b = 0; b < B; ++b) form[b] += 2.0 * x[b] * right[b];
+        for (int c = 0; c < nc; ++c) {
+          const int l = d.cross_left[c], r = d.cross_right[c];
+          form[B + c] += x[l] * right[r] + x[r] * right[l];
+        }
+      }
     }
-    std::fill(kp_i, kp_i + B, 0.0);
-    std::fill(ku_i, ku_i + B, 0.0);
+    for (int i : w.sparse_rows) {
+      const double* p = P(i);
+      const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
+      double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
+      double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
+      for (int b = 0; b < B; ++b) {
+        form_p[b] -= p[b] * kp_i[b];
+        form_u[b] -= u[b] * ku_i[b];
+      }
+      for (int c = 0; c < nc; ++c) {
+        const int l = d.cross_left[c], r = d.cross_right[c];
+        form_p[B + c] -= p[l] * kp_i[r];
+        form_u[B + c] -= u[l] * ku_i[r];
+      }
+      std::fill(kp_i, kp_i + B, 0.0);
+      std::fill(ku_i, ku_i + B, 0.0);
+    }
+    for (int i : w.active) {
+      const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
+      const double deg = degree(i);
+      for (int b = 0; b < B; ++b) form_d[b] += deg * u[b] * u[b];
+      for (int c = 0; c < nc; ++c)
+        form_d[B + c] += deg * u[d.cross_left[c]] * u[d.cross_right[c]];
+    }
+  } else {
+    for (int i : w.active) {
+      const double* p = P(i);
+      const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
+      double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
+      double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
+      const double deg = degree(i);
+      for (int b = 0; b < B; ++b) {
+        form_p[b] += p[b] * kp_i[b];
+        form_u[b] += u[b] * ku_i[b];
+        form_d[b] += deg * u[b] * u[b];
+      }
+      for (int c = 0; c < nc; ++c) {
+        const int l = d.cross_left[c], r = d.cross_right[c];
+        form_p[B + c] += p[l] * kp_i[r];
+        form_u[B + c] += u[l] * ku_i[r];
+        form_d[B + c] += deg * u[l] * u[r];
+      }
+      std::fill(kp_i, kp_i + B, 0.0);
+      std::fill(ku_i, ku_i + B, 0.0);
+    }
   }
   const double scale = static_cast<double>(ordered);
   double* covar = pair + static_cast<std::size_t>(last) * width;
@@ -998,7 +1046,8 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
                                  const int32_t* subgroup, const double* position,
                                  const double* start, const double* reach,
                                  std::vector<int64_t>& out_indptr,
-                                 std::vector<int32_t>& out_indices, std::vector<int32_t>& out_order) {
+                                 std::vector<int32_t>& out_indices,
+                                 std::vector<int32_t>& out_order) {
   const int64_t rows = gene_offset[n_genes];
   int64_t stored = pairs.offset(rows) - pairs.offset(0);
   if (minus != nullptr) stored += minus->offset(rows) - minus->offset(0);
@@ -1034,7 +1083,8 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
       rank.assign(n, -1);
       for (std::size_t k = 0; k < members.size(); ++k) {
         const int64_t x = off + members[k];
-        if (k > 0 && group[off + members[k - 1]] == group[x] && reach[x] < reach[off + members[k - 1]])
+        const int64_t previous = k > 0 ? off + members[k - 1] : -1;
+        if (previous >= 0 && group[previous] == group[x] && reach[x] < reach[previous])
           return {kWindowOrder, x};
         rank[members[k]] = static_cast<int32_t>(k);
         out_order[off + k] = members[k];
