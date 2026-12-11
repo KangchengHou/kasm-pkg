@@ -18,7 +18,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
-from scipy.linalg import lapack
+from scipy.linalg import blas, lapack
 
 from kasm._logging import logger
 
@@ -178,30 +178,34 @@ def simulate_sumstats(model, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     betahat = np.zeros(values.shape)
     started = time.perf_counter()
     genes = model.dataset.genes
-    model.dataset._panel_blocks()  # every gene's LD, unpacked once
+    blocks = model.dataset._panel_blocks()  # every gene's LD, unpacked once
     deficient = largest = 0
     for position, gene in enumerate(genes, start=1):
         rows = model.dataset.gene_slice(gene)
-        ldm = model.dataset.load_ldm(gene)
+        correlation = blocks.dense(position - 1, rows)
         scale = model.variant_scale(gene)
-        scaled = scale[:, None] * values[rows]
-        marginal = (ldm @ scaled) / scale[:, None]
-        correlation = ldm.toarray()
+        marginal = (correlation @ (scale[:, None] * values[rows])) / scale[:, None]
         largest = max(largest, len(correlation))
         # An LD correlation matrix is routinely singular: variants in perfect
         # LD, or absent from the reference panel. A pivoted Cholesky is the
         # positive semidefinite factorization, so there is no failure case to
         # branch on, and it drops the null directions at LAPACK's own rank
-        # tolerance instead of an ad-hoc eigenvalue cutoff.
-        triangular, pivots, rank, _ = lapack.dpstrf(correlation, lower=1, overwrite_a=1)
-        deficient += rank < len(triangular)
-        factor = np.zeros((len(triangular), rank))
-        factor[pivots - 1] = np.tril(triangular)[:, :rank]
-        betahat[rows] = (
-            marginal
-            + (factor @ np.random.standard_normal((factor.shape[1], values.shape[1])))
-            * se[rows][:, None]
+        # tolerance instead of an ad-hoc eigenvalue cutoff. The matrix is
+        # symmetric, so its transpose is the Fortran-ordered array LAPACK
+        # factorizes in place.
+        triangular, pivots, rank, _ = lapack.dpstrf(
+            correlation.T, lower=1, overwrite_a=1
         )
+        deficient += rank < len(triangular)
+        # Noise L z in pivoted order: L's leading rank x rank block is lower
+        # triangular and the rows below it are full.
+        draws = np.random.standard_normal((rank, values.shape[1]))
+        noise = np.empty((len(triangular), values.shape[1]))
+        noise[pivots[:rank] - 1] = blas.dtrmm(
+            1.0, triangular[:rank, :rank], draws, lower=1
+        )
+        noise[pivots[rank:] - 1] = triangular[rank:, :rank] @ draws
+        betahat[rows] = marginal + noise * se[rows][:, None]
         if position % _LOG_EVERY == 0:
             logger.info(
                 "simulate_sumstats: %d/%d genes in %.1fs",

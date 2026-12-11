@@ -10,6 +10,7 @@
 #include <string>
 #include <type_traits>
 
+#include "aligned.hpp"
 #include "burden.hpp"
 #include "covar.hpp"
 #include "fit.hpp"
@@ -457,6 +458,25 @@ void covar_moments(nb::dict d) {
   kasm::covar_moments(data);
 }
 
+// One gene's LD, R = S - m m', as a dense matrix over its variants.
+void dense_ldm(nb::dict d, Writable out) {
+  const std::size_t n = exact<Int32s>(d["located"], "located").size();
+  if (out.ndim() != 2 || out.shape(0) != n || out.shape(1) != n)
+    throw std::invalid_argument("dense LD output must be n x n");
+  const std::int64_t gene_offset[2] = {0, static_cast<std::int64_t>(n)};
+  const kasm::PanelArrays panel = panel_arrays(d, gene_offset, 1, n);
+  nb::gil_scoped_release release;
+  std::vector<int> inv, row_ptr, col;
+  std::vector<double> val, md;
+  kasm::align_gene(panel, 0, static_cast<int>(n), 0, inv, row_ptr, col, val, md);
+  double* a = out.data();
+  for (std::size_t i = 0; i < n; ++i) {
+    double* row = a + i * n;
+    for (std::size_t j = 0; j < n; ++j) row[j] = -(md[i] * md[j]);
+    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) row[col[t]] += val[t];
+  }
+}
+
 // A string list: n + 1 nondecreasing offsets into a buffer.
 std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
   const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
@@ -648,6 +668,8 @@ NB_MODULE(_core, m) {
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("covar_moments", &covar_moments, nb::arg("data"),
         "Per-gene moments of one sparse covar kernel against each gene's LD.");
+  m.def("dense_ldm", &dense_ldm, nb::arg("data"), nb::arg("out").noconvert(),
+        "Write one gene's LD from the panel blocks as a dense matrix.");
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
         "Write per-gene sufficient statistics for every target in one LD pass.");
 }
