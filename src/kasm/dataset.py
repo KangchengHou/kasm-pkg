@@ -98,8 +98,8 @@ def sort_variant_df(
 ) -> pl.DataFrame:
     """Sort variants canonically, optionally grouping genes by genomic position.
 
-    Only the sort keys are sorted; the frame's rows are then gathered once
-    in that order.
+    Only the sort keys are sorted; the frame's rows then move once into that
+    order.
     """
     if not isinstance(frame, pl.DataFrame) or "variant" not in frame.columns:
         raise ValueError("frame must be a Polars DataFrame with a variant column")
@@ -160,7 +160,19 @@ def sort_variant_df(
         ]
     if np.array_equal(order, np.arange(len(order))):
         return frame.clone()
-    return frame.select(pl.all().gather(order))
+    # Rows that keep their neighbors, such as a gene's variants in a frame
+    # sorted within genes, move as slices, which copies faster than a gather.
+    starts = np.flatnonzero(np.diff(order, prepend=-2) != 1)
+    if len(starts) * 64 > len(order):
+        return frame.select(pl.all().gather(order))
+    lengths = np.diff(np.append(starts, len(order)))
+    return pl.concat(
+        [
+            frame.slice(int(start), int(length))
+            for start, length in zip(order[starts], lengths, strict=True)
+        ],
+        rechunk=True,
+    )
 
 
 class Dataset:

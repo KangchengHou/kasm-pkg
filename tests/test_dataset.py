@@ -83,6 +83,25 @@ def test_public_variant_sorting_is_canonical_stable_and_collision_safe():
         kasm.sort_variant_df(frame.with_columns(pl.lit("chr2:3:C:A").alias("variant")))
 
 
+def test_variant_sorting_moves_runs_of_rows_together():
+    # Two genes each sorted within, out of genomic order: their rows move as
+    # two runs, into one chunk per column.
+    positions = range(1, 129)
+    frame = pl.DataFrame(
+        {
+            "variant": [f"1:{p + 1000}:A:G" for p in positions]
+            + [f"1:{p}:C:T" for p in positions],
+            "gene": ["B"] * 128 + ["A"] * 128,
+            "row": np.arange(256),
+            "value": np.linspace(0.0, 1.0, 256),
+        }
+    )
+    ordered = kasm.sort_variant_df(frame, gene_col="gene")
+    assert ordered["row"].to_list() == [*range(128, 256), *range(128)]
+    assert ordered.schema == frame.schema
+    assert ordered["value"].n_chunks() == 1
+
+
 def _dataset_from_rows(rows, **kwargs):
     variant_df = pl.DataFrame(
         {
