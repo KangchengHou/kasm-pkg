@@ -597,9 +597,10 @@ def _block_eigen(sparse: sps.csr_matrix, vectors):
     entry_size = sizes[labels[entries.row]]
     by_size = np.argsort(entry_size, kind="stable")
     bounds = np.searchsorted(entry_size[by_size], np.unique(sizes[sizes > 1]))
+    # A block's slot among the blocks of its size; each size reads only its own.
+    slot = np.empty(len(sizes), dtype=np.intp)
     for size, first in zip(np.unique(sizes[sizes > 1]), bounds):
         blocks = np.flatnonzero(sizes == size)
-        slot = np.full(len(sizes), -1)
         slot[blocks] = np.arange(len(blocks))
         chosen = by_size[first : first + np.count_nonzero(entry_size == size)]
         rows, cols = entries.row[chosen], entries.col[chosen]
