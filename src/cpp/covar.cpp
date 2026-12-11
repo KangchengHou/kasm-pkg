@@ -10,7 +10,7 @@ namespace kasm {
 namespace {
 
 struct Scratch {
-  std::vector<int> inv, row_ptr, col, touched;
+  std::vector<int> inv, row_ptr, col, touched, active;
   std::vector<double> val, md, U, W, P, KP, KU, kmu, Ak, dpw, left, right, row, member, aU;
   std::vector<char> mark;
 };
@@ -55,12 +55,16 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   auto U = [&](int i, int b) { return w.U[static_cast<std::size_t>(i) * B + b]; };
   auto W = [&](int i, int k) { return w.W[static_cast<std::size_t>(i) * nd + k]; };
   auto degree = [&](int i) { return static_cast<double>(kp[i + 1] - kp[i]); };
+  // Rows K pairs; every other row of K, K S, S K and K R is zero.
+  w.active.clear();
+  for (int i = 0; i < n; ++i)
+    if (kp[i + 1] > kp[i]) w.active.push_back(i);
 
   // K m, m'K m, the trace of K over the stored entries and b'K b.
   w.kmu.assign(n, 0.0);
   double mkm = 0.0, stored = 0.0, bkb = 0.0;
   w.row.assign(n, 0.0);
-  for (int i = 0; i < n; ++i) {
+  for (int i : w.active) {
     double kb = 0.0;
     for (int64_t t = kp[i]; t < kp[i + 1]; ++t) {
       w.kmu[i] += md[kc[t]];
@@ -85,7 +89,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   w.mark.assign(n, 0);
   w.dpw.assign(n, 0.0);
   double self_pair = 0.0;
-  for (int r = 0; r < n; ++r) {
+  for (int r : w.active) {
     w.touched.clear();
     for (int64_t s = kp[r]; s < kp[r + 1]; ++s) {
       const int j = kc[s];
@@ -114,7 +118,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
     }
   }
   double akk = 0.0;
-  for (int i = 0; i < n; ++i) akk += w.Ak[i] * w.kmu[i];
+  for (int i : w.active) akk += w.Ak[i] * w.kmu[i];
   self_pair += -2.0 * akk + mkm * mkm;
   for (int v = 0; v < n; ++v) w.dpw[v] += -2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
 
@@ -123,7 +127,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   for (int i = 0; i < n; ++i)
     for (int b = 0; b < B; ++b) w.aU[b] += md[i] * U(i, b);
   w.P.assign(static_cast<std::size_t>(n) * B, 0.0);
-  for (int i = 0; i < n; ++i) {
+  for (int i : w.active) {
     double* p = w.P.data() + static_cast<std::size_t>(i) * B;
     for (int t = w.row_ptr[i]; t < w.row_ptr[i + 1]; ++t)
       for (int b = 0; b < B; ++b) p[b] += w.val[t] * U(w.col[t], b);
@@ -131,7 +135,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   }
   w.KP.assign(static_cast<std::size_t>(n) * B, 0.0);
   w.KU.assign(static_cast<std::size_t>(n) * B, 0.0);
-  for (int i = 0; i < n; ++i)
+  for (int i : w.active)
     for (int64_t s = kp[i]; s < kp[i + 1]; ++s)
       for (int b = 0; b < B; ++b) {
         w.KP[static_cast<std::size_t>(i) * B + b] += w.P[static_cast<std::size_t>(kc[s]) * B + b];
@@ -139,13 +143,13 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
       }
   auto form = [&](const std::vector<double>& X, const std::vector<double>& KX, int a, int b) {
     double sum = 0.0;
-    for (int i = 0; i < n; ++i)
+    for (int i : w.active)
       sum += X[static_cast<std::size_t>(i) * B + a] * KX[static_cast<std::size_t>(i) * B + b];
     return sum;
   };
   auto degree_form = [&](int a, int b) {
     double sum = 0.0;
-    for (int i = 0; i < n; ++i) sum += degree(i) * U(i, a) * U(i, b);
+    for (int i : w.active) sum += degree(i) * U(i, a) * U(i, b);
     return sum;
   };
   const double scale = static_cast<double>(ordered);
@@ -170,7 +174,7 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
   covar[width - 1] = self_pair;
   for (std::size_t q = 0; q < d.independent_index.size(); ++q) {
     double sum = 0.0;
-    for (int i = 0; i < n; ++i) sum += degree(i) * W(i, d.independent_column[q]);
+    for (int i : w.active) sum += degree(i) * W(i, d.independent_column[q]);
     denom[d.independent_index[q]] = sum / scale;
   }
   numer[width - 1] = 1.0;
