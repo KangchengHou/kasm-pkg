@@ -246,12 +246,14 @@ class Model:
         )
         sparse = sps.csr_matrix((data, indices, indptr), shape=(n, n))
         beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
-        quadform, rank, n_dense = _pinv_quadforms(
+        quadform, rank, n_secular, n_dense = _pinv_quadforms(
             sparse, mean, beta_tilde, gene_offset, rtol
         )
         logger.info(
-            "compute_ld_pinv_quadform: %d genes, %d solved densely",
+            "compute_ld_pinv_quadform: %d genes, %d from the secular equation, "
+            "%d densely",
             dataset.n_genes,
+            n_secular,
             n_dense,
         )
         return pl.DataFrame({"gene": dataset.genes, "quadform": quadform, "rank": rank})

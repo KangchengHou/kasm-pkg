@@ -633,15 +633,18 @@ def _dense_pinv_quadform(covariance, vector, rtol):
 
 def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
     """Per gene, ``vector' R+ vector`` and the rank of ``R+`` for the gene
-    blocks of ``R = S - m m'``, dropping eigenvalues ``|l| <= rtol max|l|``.
+    blocks of ``R = S - m m'``, dropping eigenvalues ``|l| <= rtol max|l|``;
+    also how many genes needed the secular equation and a dense eigensolve.
 
     This is exactly the dense eigendecomposition's answer without forming
     ``R``. In the eigenbasis of ``S``'s small connected blocks, a gene's ``R``
     is ``diag(d) - z z'``. Directions where ``z`` vanishes keep their
     eigenvalue ``d``; on the rest, Sylvester inertia of the secular function
     ``1 - sum z^2 / (d - s)`` counts the eigenvalues above the cut, and when
-    every one clears it the quadratic form is a Sherman-Morrison solve. A gene
-    whose eigenvalues come too close to the cut for that is solved densely.
+    every one clears it the quadratic form is a Sherman-Morrison solve. The
+    other genes, such as those where ``S`` is singular along ``m``, are solved
+    from every root of the secular equation in compiled code, and densely
+    only if LAPACK's root finder fails.
     """
     sparse = sps.csr_matrix((sparse + sparse.T) / 2)
     sizes = np.diff(gene_offset)
@@ -683,8 +686,17 @@ def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
         value = np.add.reduceat(kept_c * kept_c / kept_d, starts) + coupling**2 / gamma
     value = np.maximum(value, 0.0)
     rank = retained.copy()
-    for gene in np.flatnonzero(~exact):
+    from kasm import _core
+
+    secular = np.flatnonzero(~exact)
+    value[secular], rank[secular], status = _core.rank_one_pinv_quadforms(
+        d, z, c, np.asarray(gene_offset, dtype=np.int64), secular, rtol
+    )
+    if np.any(status == 1):
+        raise np.linalg.LinAlgError("LD has negative supported eigenvalues")
+    dense = secular[status == 2]
+    for gene in dense:
         rows = slice(gene_offset[gene], gene_offset[gene + 1])
         covariance = sparse[rows, rows].toarray() - np.outer(mean[rows], mean[rows])
         value[gene], rank[gene] = _dense_pinv_quadform(covariance, vector[rows], rtol)
-    return value, rank, int((~exact).sum())
+    return value, rank, len(secular), len(dense)

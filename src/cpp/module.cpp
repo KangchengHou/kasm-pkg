@@ -549,6 +549,41 @@ nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts,
                         check.failure, check.row);
 }
 
+// Per listed gene, c' R+ c and the rank of R+ for R = diag(d) - z z' on the
+// gene's rows: (value, rank, status), status as kasm::PinvQuadform's.
+nb::tuple rank_one_pinv_quadforms(Doubles d, Doubles z, Doubles c, Ints gene_offset, Ints genes,
+                                  double rtol) {
+  if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
+    throw std::invalid_argument("invalid gene offsets");
+  const std::int64_t* offset = gene_offset.data();
+  const std::size_t n_genes = gene_offset.size() - 1;
+  for (std::size_t g = 0; g < n_genes; ++g)
+    if (offset[g + 1] < offset[g]) throw std::invalid_argument("gene offsets must not decrease");
+  const std::size_t rows = static_cast<std::size_t>(offset[n_genes]);
+  if (d.size() != rows || z.size() != rows || c.size() != rows)
+    throw std::invalid_argument("d, z and c must cover every gene's rows");
+  for (std::size_t i = 0; i < genes.size(); ++i)
+    if (genes.data()[i] < 0 || static_cast<std::size_t>(genes.data()[i]) >= n_genes)
+      throw std::invalid_argument("genes must index gene offsets");
+  std::vector<double> value(genes.size());
+  std::vector<std::int64_t> rank(genes.size());
+  std::vector<std::int8_t> status(genes.size());
+  {
+    nb::gil_scoped_release release;
+    for (std::size_t i = 0; i < genes.size(); ++i) {
+      const std::int64_t g = genes.data()[i], start = offset[g];
+      const kasm::PinvQuadform result = kasm::rank_one_pinv_quadform(
+          d.data() + start, z.data() + start, c.data() + start,
+          static_cast<int>(offset[g + 1] - start), rtol);
+      value[i] = result.value;
+      rank[i] = result.rank;
+      status[i] = static_cast<std::int8_t>(result.status);
+    }
+  }
+  return nb::make_tuple(owned_vector(std::move(value)), owned_vector(std::move(rank)),
+                        owned_vector(std::move(status)));
+}
+
 // Every gene's scaled LD, R = S - m m', aligned to its variants: the sparse
 // part as one block-diagonal CSR over all rows and the rank-one vector m.
 nb::tuple aligned_ld(nb::dict d) {
@@ -746,6 +781,8 @@ void bind_lapack() {
   bind(lapack.dgelsd, "dgelsd",
        "void (int *, int *, int *, double *, int *, double *, int *, double *, double *, int *, "
        "double *, int *, int *, int *)");
+  bind(lapack.dlaed4, "dlaed4",
+       "void (int *, int *, double *, double *, double *, double *, double *, int *)");
 }
 
 }  // namespace
@@ -782,6 +819,9 @@ NB_MODULE(_core, m) {
   m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("parts"),
         nb::arg("support"),
         "One covar kernel's canonical pattern over consecutive genes, with its first failure.");
+  m.def("rank_one_pinv_quadforms", &rank_one_pinv_quadforms, nb::arg("d"), nb::arg("z"),
+        nb::arg("c"), nb::arg("gene_offset"), nb::arg("genes"), nb::arg("rtol"),
+        "Per listed gene, c' R+ c and the rank of R+ for R = diag(d) - z z' on its rows.");
   m.def("aligned_ld", &aligned_ld, nb::arg("data"),
         "Every gene's scaled LD as block-diagonal CSR arrays and the rank-one vector.");
   m.def("dense_ldm", &dense_ldm, nb::arg("data"), nb::arg("out").noconvert(),

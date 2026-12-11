@@ -13,7 +13,15 @@ from conftest import write_ldm
 
 import kasm
 from kasm.dataset import Dataset, parse_variant_ids
-from kasm.ldm import LDM, LDMLoader, _dense_pinv_quadform, _pack_chunk, _pinv_quadforms
+from kasm import _core
+from kasm.ldm import (
+    LDM,
+    LDMLoader,
+    _block_eigen,
+    _dense_pinv_quadform,
+    _pack_chunk,
+    _pinv_quadforms,
+)
 
 # ---------------------------------------------------------------------------
 # Variant IDs
@@ -696,11 +704,11 @@ def test_ld_pinv_quadform_matches_dense_eigendecomposition(
         np.testing.assert_allclose(result["quadform"].to_numpy(), values, rtol=1e-10)
 
 
-def test_pinv_quadforms_handle_null_directions_and_fall_back_near_the_cut():
+def test_pinv_quadforms_handle_null_directions_and_eigenvalues_near_the_cut():
     # Gene 0: two identical variants (a null direction orthogonal to m), solved
-    # without a dense eigensolve. Gene 1: m nearly unit, so R = I - m m' has an
-    # eigenvalue of 1e-9 coupled to m and needs the dense path. Gene 2: a
-    # singleton.
+    # by Sherman-Morrison. Gene 1: m nearly unit, so R = I - m m' has an
+    # eigenvalue of 1e-9 coupled to m and needs the secular equation. Gene 2:
+    # a singleton.
     sparse = sps.block_diag(
         [sps.csr_matrix(np.full((2, 2), 1.0)), np.eye(2), np.array([[2.0]])],
         format="csr",
@@ -708,8 +716,10 @@ def test_pinv_quadforms_handle_null_directions_and_fall_back_near_the_cut():
     mean = np.r_[0.2, 0.2, np.sqrt((1 - 1e-9) / 2) * np.ones(2), 0.5]
     vector = np.array([0.3, -0.1, 0.7, 0.2, 1.1])
     gene_offset = np.array([0, 2, 4, 5])
-    values, ranks, n_dense = _pinv_quadforms(sparse, mean, vector, gene_offset, 1e-6)
-    assert n_dense == 1
+    values, ranks, n_secular, n_dense = _pinv_quadforms(
+        sparse, mean, vector, gene_offset, 1e-6
+    )
+    assert (n_secular, n_dense) == (1, 0)
     dense = sparse.toarray() - np.outer(mean, mean)
     for gene in range(3):
         rows = slice(gene_offset[gene], gene_offset[gene + 1])
@@ -717,6 +727,91 @@ def test_pinv_quadforms_handle_null_directions_and_fall_back_near_the_cut():
         assert ranks[gene] == rank
         assert values[gene] == pytest.approx(value, rel=1e-10)
     assert list(ranks) == [1, 1, 1]
+
+
+def _secular_pinv_quadforms(blocks, means, vectors, rtol=1e-6):
+    """Every gene's answer from the secular equation alone."""
+    sparse = sps.block_diag(blocks, format="csr")
+    gene_offset = np.cumsum([0, *(len(mean) for mean in means)]).astype(np.int64)
+    d, (z, c) = _block_eigen(
+        sps.csr_matrix((sparse + sparse.T) / 2),
+        (np.concatenate(means), np.concatenate(vectors)),
+    )
+    genes = np.arange(len(means), dtype=np.int64)
+    return _core.rank_one_pinv_quadforms(d, z, c, gene_offset, genes, rtol)
+
+
+def test_secular_pinv_quadforms_match_dense_eigendecomposition_on_every_gene(
+    synthetic_dataset, synthetic_dataset_no_ld, test_dataset
+):
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, test_dataset):
+        model = kasm.Model(dataset, kasm.KernelOptions(burden_cols=["constant"]))
+        beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
+        ldms = [
+            dataset.load_ldm(gene).scale(model.variant_scale(gene))
+            for gene in dataset.genes
+        ]
+        values, ranks, status = _secular_pinv_quadforms(
+            [ldm._sparse for ldm in ldms],
+            [ldm._mean for ldm in ldms],
+            [beta_tilde[dataset.gene_slice(gene)] for gene in dataset.genes],
+        )
+        dense_values, dense_ranks = _dense_reference(model)
+        assert not status.any()
+        np.testing.assert_array_equal(ranks, dense_ranks)
+        np.testing.assert_allclose(values, dense_values, rtol=1e-10)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 40, 300])
+@pytest.mark.parametrize("stored_as_float32", [False, True])
+def test_secular_pinv_quadforms_match_dense_eigendecomposition_on_singular_ld(
+    size, stored_as_float32
+):
+    # Repeated genotype columns make S singular along m; float32 storage leaves
+    # z at rounding noise on those null directions, and identical singletons
+    # give clusters of equal eigenvalues.
+    rng = np.random.default_rng(size)
+    genotypes = rng.binomial(2, rng.uniform(0.001, 0.3, size), (400, size)) * 1.0
+    repeated = rng.choice(size, size // 4, replace=False)
+    genotypes[:, repeated] = genotypes[:, [0]]
+    singletons = np.zeros((400, size))
+    singletons[rng.choice(400, size), np.arange(size)] = 1.0
+    singletons[:, ::3] = singletons[:, [0]]
+    blocks, means, vectors = [], [], []
+    for x in (genotypes, singletons):
+        second = x.T @ x / len(x)
+        if stored_as_float32:
+            second = second.astype(np.float32).astype(float)
+        blocks.append(sps.csr_matrix(second))
+        means.append(x.mean(axis=0))
+        vectors.append(rng.normal(size=size))
+    values, ranks, status = _secular_pinv_quadforms(blocks, means, vectors)
+    assert not status.any()
+    for gene, (block, mean, vector) in enumerate(zip(blocks, means, vectors)):
+        covariance = block.toarray() - np.outer(mean, mean)
+        value, rank = _dense_pinv_quadform(covariance, vector, 1e-6)
+        assert ranks[gene] == rank
+        assert values[gene] == pytest.approx(value, rel=1e-9)
+
+
+def test_pinv_quadforms_solve_densely_when_the_secular_roots_fail(monkeypatch):
+    def failing(d, z, c, gene_offset, genes, rtol):
+        return (
+            np.zeros(len(genes)),
+            np.zeros(len(genes), dtype=np.int64),
+            np.full(len(genes), 2, dtype=np.int8),
+        )
+
+    monkeypatch.setattr(_core, "rank_one_pinv_quadforms", failing)
+    sparse = sps.csr_matrix(np.eye(2))
+    mean = np.sqrt((1 - 1e-9) / 2) * np.ones(2)
+    vector = np.array([0.7, 0.2])
+    values, ranks, n_secular, n_dense = _pinv_quadforms(
+        sparse, mean, vector, np.array([0, 2]), 1e-6
+    )
+    value, rank = _dense_pinv_quadform(np.eye(2) - np.outer(mean, mean), vector, 1e-6)
+    assert (n_secular, n_dense) == (1, 1)
+    assert (values[0], ranks[0]) == (value, rank)
 
 
 def test_dense_pinv_quadform_uses_the_qr_eigensolver(monkeypatch):
