@@ -435,10 +435,10 @@ def _read_member(archive: mmap.mmap, members: dict[str, ZipInfo], name: str) -> 
 
 @dataclass(frozen=True)
 class _StoredBlocks:
-    """Every block of a panel, unpacked in the panel's gene order.
+    """Blocks of a list of a panel's genes, unpacked in the list's order.
 
     The arrays are those of :class:`PanelBlocks`, read-only, with block ``b``
-    the panel's gene ``b``. ``failure`` holds, for each block that cannot be
+    the list's gene ``b``. ``failure`` holds, for each block that cannot be
     read, the error's type and arguments, raised when a Dataset uses it.
     """
 
@@ -452,17 +452,36 @@ class _StoredBlocks:
     failure: dict[int, tuple[type[Exception], tuple]]
 
 
-@functools.lru_cache(maxsize=1)
-def _stored_blocks(path: str, version: tuple[int, ...]) -> _StoredBlocks:
-    """Decompress and check a panel's blocks once; the most recent stays cached.
+# The whole panel most recently unpacked, which every Dataset on it shares.
+_WHOLE_PANEL: dict[tuple, _StoredBlocks] = {}
+# A Dataset on fewer than this share of its panel's genes unpacks only their
+# blocks rather than the whole panel.
+_OWN_BLOCKS_SHARE = 1 / 16
 
-    Datasets on one panel share these arrays, so a panel is unpacked once per
-    process however many Datasets use it.
+
+def _stored_blocks(path: str, version: tuple[int, ...]) -> _StoredBlocks:
+    """Every block of a panel, unpacked once per process for its Datasets.
+
+    Only the most recent panel stays cached, and it is let go before another
+    is unpacked, so the cache never holds two.
+    """
+    key = (path, version)
+    if key not in _WHOLE_PANEL:
+        _WHOLE_PANEL.clear()
+        genes = range(len(_panel_index(path, version).gene_names))
+        _WHOLE_PANEL[key] = _unpack_blocks(path, version, genes)
+    return _WHOLE_PANEL[key]
+
+
+def _unpack_blocks(path: str, version: tuple[int, ...], positions) -> _StoredBlocks:
+    """Decompress and check the blocks of the panel's genes at ``positions``.
+
+    Block ``b`` of the result is the panel's gene ``positions[b]``.
     """
     from kasm import _core
 
     index = _panel_index(path, version)
-    n_blocks = len(index.gene_names)
+    n_blocks = len(positions)
     rows = np.zeros(n_blocks, dtype=np.int64)
     nnz = np.zeros(n_blocks, dtype=np.int64)
     payloads, readable, failure = [], [], {}
@@ -472,15 +491,16 @@ def _stored_blocks(path: str, version: tuple[int, ...]) -> _StoredBlocks:
             raise ValueError(f"LD panel {path} changed while in use")
         archive = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
     with archive:
-        for position, gene in enumerate(index.gene_names):
+        for at, position in enumerate(positions):
+            gene = index.gene_names[position]
             try:
                 payload = _read_member(archive, index.members, f"matrix/{gene}.bin")
-                rows[position], nnz[position] = _chunk_shape(payload)
+                rows[at], nnz[at] = _chunk_shape(payload)
             except (BadZipFile, KeyError, ValueError, zlib.error) as error:
-                failure[position] = (type(error), error.args)
+                failure[at] = (type(error), error.args)
                 continue
             payloads.append(payload)
-            readable.append(position)
+            readable.append(at)
     # A block that cannot be read keeps one CSR offset and no rows.
     row_offset = _offsets(rows)
     indptr_offset = _offsets(rows + 1)
@@ -505,9 +525,12 @@ def _stored_blocks(path: str, version: tuple[int, ...]) -> _StoredBlocks:
         error,
     )
     for at in np.flatnonzero(error):
-        position = int(readable[at])
-        message = _BLOCK_ERRORS[int(error[at])].format(gene=index.gene_names[position])
-        failure[position] = (ValueError, (message,))
+        block = int(readable[at])
+        gene = index.gene_names[positions[block]]
+        failure[block] = (
+            ValueError,
+            (_BLOCK_ERRORS[int(error[at])].format(gene=gene),),
+        )
     arrays = (row_offset, indptr_offset, nnz_offset, indptr, indices, data, mean)
     for array in arrays:
         array.setflags(write=False)
@@ -609,7 +632,11 @@ class LDMLoader:
             n_ids,
             located,
         )
-        stored = _stored_blocks(*self._key)
+        if len(present) < _OWN_BLOCKS_SHARE * len(self._gene_names):
+            stored = _unpack_blocks(*self._key, block[present].tolist())
+            block[present] = np.arange(len(present), dtype=np.int32)
+        else:
+            stored = _stored_blocks(*self._key)
         if stored.failure:
             for g in present:
                 if int(block[g]) in stored.failure:
