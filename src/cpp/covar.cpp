@@ -12,36 +12,39 @@ namespace {
 // A partition of some of a gene's variants, code -1 for none, and the
 // kernel C = A A' - diag(x) pairing every two members of a group, for A the
 // members' group indicators and x their sum. Y = S A holds each row's LD
-// summed by group, as sparse rows.
+// summed by group, as sparse rows, and Z = O A the same for O the LD off
+// the diagonal, so that Y_v = S_vv A_v + Z_v.
 struct Grouping {
   const int32_t* code = nullptr;
   int n_groups = 0;
-  std::vector<int> count, first, cursor, order, y_ptr, y_group, touched;
-  std::vector<double> y_val, buffer, sums;
+  std::vector<int> count, first, cursor, order, y_ptr, y_group, z_ptr, z_group, touched;
+  std::vector<double> y_val, z_val, buffer, sums;
   std::vector<char> mark;
 
   bool member(int i) const { return code[i] >= 0; }
 };
 
 // One gene's inputs that every kernel shares, built when the first kernel
-// with pairs in the gene needs them: its aligned LD (row_ptr, col, val) and
-// scaled mean md, the designs U and W variant-major, m'U, sum_v W_vk m_v^2,
-// and, a row at a time as kernels reach them, P = R U and Q = (D S D)(W o m).
+// with pairs in the gene needs them: its aligned LD (row_ptr, col, val), the
+// LD's diagonal delta, whether each row has LD off the diagonal (linked),
+// the scaled mean md, the designs U and W variant-major, m'U,
+// sum_v W_vk m_v^2, and, a row at a time as kernels reach them, P = R U and
+// Q = (D S D)(W o m).
 struct GeneInputs {
   int n = 0;
   int64_t off = 0;
   bool ready = false;
   std::vector<int> inv, row_ptr, col;
-  std::vector<double> val, md, U, W, aU, wmd2, P, Q;
-  std::vector<char> has_p, has_q;
+  std::vector<double> val, delta, md, U, W, aU, wmd2, P, Q;
+  std::vector<char> linked, has_p, has_q;
 };
 
-// Per-kernel scratch; KP and KU stay zero outside the kernel in use.
+// Per-kernel scratch; KP, KU, ks and kd stay zero outside the kernel in use.
 struct Scratch {
-  std::vector<int> touched, active, sparse_rows, near;
+  std::vector<int> active, sparse_rows, near;
   std::vector<int64_t> degree;
-  std::vector<double> KP, KU, kmu, Ak, dpw, left, right, row, member, diag_sums, forms;
-  std::vector<char> mark, near_mark;
+  std::vector<double> KP, KU, kmu, Ak, dpw, ks, kd, member, diag_sums, forms;
+  std::vector<char> near_mark;
   Grouping outer, inner;
 };
 
@@ -60,6 +63,15 @@ void prepare(const CovarData& d, int g, GeneInputs& in, Scratch& w) {
   in.ready = true;
   const int n = in.n, B = d.n_burden;
   align_gene(d.panel, g, n, in.off, in.inv, in.row_ptr, in.col, in.val, in.md);
+  in.delta.assign(n, 0.0);
+  in.linked.assign(n, 0);
+  for (int i = 0; i < n; ++i)
+    for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
+      if (in.col[t] == i)
+        in.delta[i] += in.val[t];
+      else
+        in.linked[i] = 1;
+    }
   gather(d.burden, B, d.n_rows, n, in.off, in.U);
   gather(d.diag, d.n_diag, d.n_rows, n, in.off, in.W);
   in.aU.assign(B, 0.0);
@@ -118,7 +130,8 @@ void count_groups(Grouping& p, const int32_t* code, int n) {
     if (code[i] >= 0) ++p.count[code[i]];
 }
 
-// The members in group order and Y = S A, once the gene's LD is aligned.
+// The members in group order, Y = S A and Z = O A, once the gene's LD is
+// aligned.
 void group_rows(Grouping& p, int n, const GeneInputs& in) {
   p.first.assign(p.n_groups + 1, 0);
   for (int h = 0; h < p.n_groups; ++h) p.first[h + 1] = p.first[h] + p.count[h];
@@ -150,6 +163,30 @@ void group_rows(Grouping& p, int n, const GeneInputs& in) {
     }
     p.touched.clear();
     p.y_ptr[v + 1] = static_cast<int>(p.y_group.size());
+  }
+  p.z_ptr.assign(n + 1, 0);
+  p.z_group.clear();
+  p.z_val.clear();
+  for (int v = 0; v < n; ++v) {
+    if (in.linked[v]) {
+      for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) {
+        const int h = p.code[in.col[t]];
+        if (h < 0 || in.col[t] == v) continue;
+        if (!p.mark[h]) {
+          p.mark[h] = 1;
+          p.touched.push_back(h);
+        }
+        p.buffer[h] += in.val[t];
+      }
+      for (int h : p.touched) {
+        p.z_group.push_back(h);
+        p.z_val.push_back(p.buffer[h]);
+        p.buffer[h] = 0.0;
+        p.mark[h] = 0;
+      }
+      p.touched.clear();
+    }
+    p.z_ptr[v + 1] = static_cast<int>(p.z_group.size());
   }
 }
 
@@ -187,19 +224,24 @@ double group_square(const Grouping& a, Grouping& b) {
   return sum;
 }
 
-// sum_u <Y_u, sum_v Ks_uv Y_v> for the stored rows Ks: tr(A' S Ks S A).
-double stored_square(Grouping& p, const Scratch& w, const int64_t* kp, const int32_t* kc) {
+// tr(A' S Ks S A) for the stored rows Ks: the sum over their pairs (u, v)
+// of <Y_u, Y_v> = delta_u delta_v [same group] + delta_u Z_v[u's group] +
+// delta_v Z_u[v's group] + <Z_u, Z_v>. `within` is the pairs' first term;
+// the others come from the rows u with LD off the diagonal.
+double stored_square(Grouping& p, const GeneInputs& in, const Scratch& w, const int64_t* kp,
+                     const int32_t* kc, double within) {
   double sum = 0.0;
   for (int u : w.sparse_rows) {
-    for (int64_t s = kp[u]; s < kp[u + 1]; ++s) add_row(p, kc[s]);
-    for (int e = p.y_ptr[u]; e < p.y_ptr[u + 1]; ++e) sum += p.y_val[e] * p.buffer[p.y_group[e]];
-    for (int h : p.touched) {
-      p.buffer[h] = 0.0;
-      p.mark[h] = 0;
+    if (!in.linked[u]) continue;
+    for (int e = p.z_ptr[u]; e < p.z_ptr[u + 1]; ++e) p.buffer[p.z_group[e]] = p.z_val[e];
+    for (int64_t s = kp[u]; s < kp[u + 1]; ++s) {
+      const int v = kc[s], h = p.code[v];
+      if (h >= 0) sum += 2.0 * in.delta[v] * p.buffer[h];
+      for (int e = p.z_ptr[v]; e < p.z_ptr[v + 1]; ++e) sum += p.z_val[e] * p.buffer[p.z_group[e]];
     }
-    p.touched.clear();
+    for (int e = p.z_ptr[u]; e < p.z_ptr[u + 1]; ++e) p.buffer[p.z_group[e]] = 0.0;
   }
-  return sum;
+  return within + sum;
 }
 
 double row_square(const Grouping& p, int v) {
@@ -278,22 +320,61 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     w.active = w.sparse_rows;
   }
 
-  // K m, m'K m, the trace of K over the stored entries and b'K b, first of
-  // the stored rows.
+  // K m, b'K b, m'K m and sum_i delta_i (K delta)_i, first of the stored
+  // rows.
+  const std::vector<double>& delta = in.delta;
   w.kmu.assign(n, 0.0);
-  double mkm = 0.0, stored = 0.0, bkb = 0.0;
-  w.row.assign(n, 0.0);
+  double mkm = 0.0, bkb = 0.0, diagonal_pair = 0.0;
   for (int i : w.sparse_rows) {
-    double kb = 0.0;
+    double km = 0.0, kb = 0.0, kd = 0.0;
     for (int64_t t = kp[i]; t < kp[i + 1]; ++t) {
-      w.kmu[i] += md[kc[t]];
-      kb += beta[kc[t]];
+      const int j = kc[t];
+      km += md[j];
+      kb += beta[j];
+      kd += delta[j];
     }
-    mkm += md[i] * w.kmu[i];
+    w.kmu[i] = km;
+    mkm += md[i] * km;
     bkb += beta[i] * kb;
-    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.row[col[t]] += val[t];
-    for (int64_t t = kp[i]; t < kp[i + 1]; ++t) stored += w.row[kc[t]];
-    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.row[col[t]] = 0.0;
+    diagonal_pair += delta[i] * kd;
+  }
+  // The trace of K S, tr(K S K S) and the diagonal pair weights
+  // sum_r (K S)_rv S_rv of the stored rows. With S = diag(delta) + O,
+  // tr(K S K S) = sum_i delta_i (K delta)_i + sum_rc O_rc (K S K + K diag(delta) K)_rc,
+  // and as K is zero on the diagonal, a row r of K S is zero at r and on the
+  // rest of S_r unless S_r has LD off the diagonal: only those rows gather
+  // (K S)_r, and with it diag(delta) on K_r.
+  w.ks.assign(n, 0.0);
+  w.kd.assign(n, 0.0);
+  w.dpw.assign(n, 0.0);
+  w.near_mark.assign(n, 0);
+  w.near.clear();
+  double stored = 0.0, self_pair = diagonal_pair;
+  for (int r : w.sparse_rows) {
+    if (!in.linked[r]) continue;
+    for (int64_t s = kp[r]; s < kp[r + 1]; ++s) {
+      const int j = kc[s];
+      w.kd[j] = delta[j];
+      for (int t = row_ptr[j]; t < row_ptr[j + 1]; ++t) w.ks[col[t]] += val[t];
+    }
+    stored += w.ks[r];
+    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
+      const int c = col[t];
+      w.dpw[c] += w.ks[c] * val[t];
+      if (!w.near_mark[c]) {
+        w.near_mark[c] = 1;
+        w.near.push_back(c);
+      }
+      if (c == r) continue;
+      double sum = 0.0;
+      for (int64_t s = kp[c]; s < kp[c + 1]; ++s) sum += w.ks[kc[s]] + w.kd[kc[s]];
+      self_pair += val[t] * sum;
+    }
+    for (int64_t s = kp[r]; s < kp[r + 1]; ++s) {
+      const int j = kc[s];
+      w.kd[j] = 0.0;
+      for (int t = row_ptr[j]; t < row_ptr[j + 1]; ++t) w.ks[col[t]] = 0.0;
+    }
   }
   if (grouped) {
     // C v for v = m and b from group sums, less the stored rows; split, the
@@ -336,8 +417,6 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   trace[last] = stored - mkm;
   quad[last] = bkb;
 
-  // tr(K R K R) and the diagonal pair weights sum_r (K R)_rv R_rv, from the
-  // stored rows of K S and S K, then the rank-one corrections.
   // A = (D S D) K m. An explicit kernel's K m is zero off its rows, and only
   // its rows of A are read; its diagonal pair weights take the rest from Q.
   w.Ak.assign(n, 0.0);
@@ -348,60 +427,20 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     for (int i : w.active)
       for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.Ak[i] += val[t] * w.kmu[col[t]];
   }
-  w.left.assign(n, 0.0);
-  w.right.assign(n, 0.0);
-  w.mark.assign(n, 0);
-  w.dpw.assign(n, 0.0);
-  w.near_mark.assign(n, 0);
-  w.near.clear();
-  double self_pair = 0.0;
-  for (int r : w.sparse_rows) {
-    w.touched.clear();
-    for (int64_t s = kp[r]; s < kp[r + 1]; ++s) {
-      const int j = kc[s];
-      for (int t = row_ptr[j]; t < row_ptr[j + 1]; ++t) {
-        const int v = col[t];
-        if (!w.mark[v]) {
-          w.mark[v] = 1;
-          w.touched.push_back(v);
-        }
-        w.left[v] += val[t];
-      }
-    }
-    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
-      const int j = col[t];
-      for (int64_t s = kp[j]; s < kp[j + 1]; ++s) w.right[kc[s]] += val[t];
-    }
-    for (int v : w.touched) self_pair += w.left[v] * w.right[v];
-    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
-      const int v = col[t];
-      w.dpw[v] += w.left[v] * val[t];
-      if (!w.near_mark[v]) {
-        w.near_mark[v] = 1;
-        w.near.push_back(v);
-      }
-    }
-    for (int v : w.touched) {
-      w.left[v] = 0.0;
-      w.mark[v] = 0;
-    }
-    for (int t = row_ptr[r]; t < row_ptr[r + 1]; ++t) {
-      const int j = col[t];
-      for (int64_t s = kp[j]; s < kp[j + 1]; ++s) w.right[kc[s]] = 0.0;
-    }
-  }
   if (grouped) {
     // With X = diag(x): tr(C S C S) = |A'S A|^2 - 2 sum_i x_i |Y_i|^2 +
     // sum_ij x_i x_j S_ij^2, or split |A'S A|^2 - 2 |A'S A2|^2 +
     // |A2'S A2|^2; tr(C S Ks S) = tr(A'S Ks S A) - sum_i x_i (S Ks S)_ii,
     // or split tr(A'S Ks S A) - tr(A2'S Ks S A2); and (S C S)_vv = |Y_v|^2 -
-    // sum_i x_i S_vi^2, or split |Y_v|^2 - |Y2_v|^2.
+    // sum_i x_i S_vi^2, or split |Y_v|^2 - |Y2_v|^2. The stored pairs are
+    // all within an outer group and, split, all across inner ones.
     group_rows(outer, n, in);
-    double ccss = group_square(outer, outer), cskss = stored_square(outer, w, kp, kc);
+    double ccss = group_square(outer, outer),
+           cskss = stored_square(outer, in, w, kp, kc, diagonal_pair);
     if (split) {
       group_rows(inner, n, in);
       ccss += -2.0 * group_square(outer, inner) + group_square(inner, inner);
-      cskss -= stored_square(inner, w, kp, kc);
+      cskss -= stored_square(inner, in, w, kp, kc, 0.0);
     } else {
       for (int i : w.active) {
         double xs = 0.0;
