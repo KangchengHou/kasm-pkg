@@ -109,7 +109,7 @@ struct Window {
 // and KP holds K P0. sums holds three B x B accumulators, M = sum_i x_i y_i'
 // for the forms of P0, U and U'diag(degree) U.
 struct Scratch {
-  std::vector<int> active, sparse_rows, near;
+  std::vector<int> active, sparse_rows, near, nonzero;
   std::vector<int64_t> degree;
   std::vector<double> KP, KU, kmu, Ak, dpw, ks, kd, member, diag_sums, forms, sums, z, row;
   std::vector<char> near_mark;
@@ -155,6 +155,18 @@ inline void add_square(int B, const SparseRows& x, int i, double f, double* M) {
     double* row = M + static_cast<std::size_t>(x.col[t]) * B;
     row[x.col[t]] += v * x.val[t];
     for (int s = t + 1; s < x.ptr[i + 1]; ++s) row[x.col[s]] += 2.0 * v * x.val[s];
+  }
+}
+
+// f x x' added to M for a dense x, over x's nonzero columns, listed in nz.
+inline void add_sum_square(int B, const double* x, double f, double* M, std::vector<int>& nz) {
+  nz.clear();
+  for (int c = 0; c < B; ++c)
+    if (x[c] != 0.0) nz.push_back(c);
+  for (const int l : nz) {
+    const double v = f * x[l];
+    double* row = M + static_cast<std::size_t>(l) * B;
+    for (const int r : nz) row[r] += v * x[r];
   }
 }
 
@@ -969,39 +981,6 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
       for (int t = u.ptr[j]; t < u.ptr[j + 1]; ++t) ku_i[u.col[t]] += u.val[t];
     }
   }
-  if (grouped) {
-    // C X for X = P0 and U from group sums, less the stored rows and, unless
-    // split, each row's own.
-    auto sum_pu = [&](Grouping& p) {
-      p.sums.assign(2 * static_cast<std::size_t>(p.n_groups) * B, 0.0);
-      for (int i : w.active) {
-        double* sums = p.sums.data() + 2 * static_cast<std::size_t>(p.code[i]) * B;
-        for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) sums[p0.col[t]] += p0.val[t];
-        for (int t = u.ptr[i]; t < u.ptr[i + 1]; ++t) sums[B + u.col[t]] += u.val[t];
-      }
-    };
-    sum_pu(outer);
-    if (split) sum_pu(inner);
-    for (int i : w.active) {
-      double* kp_i = KP(i);
-      double* ku_i = KU(i);
-      const double* sums = outer.sums.data() + 2 * static_cast<std::size_t>(outer.code[i]) * B;
-      if (split) {
-        const double* own = inner.sums.data() + 2 * static_cast<std::size_t>(inner.code[i]) * B;
-        for (int b = 0; b < B; ++b) {
-          kp_i[b] = (sums[b] - own[b]) - kp_i[b];
-          ku_i[b] = (sums[B + b] - own[B + b]) - ku_i[b];
-        }
-      } else {
-        for (int b = 0; b < B; ++b) {
-          kp_i[b] = sums[b] - kp_i[b];
-          ku_i[b] = sums[B + b] - ku_i[b];
-        }
-        for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) kp_i[p0.col[t]] -= p0.val[t];
-        for (int t = u.ptr[i]; t < u.ptr[i + 1]; ++t) ku_i[u.col[t]] -= u.val[t];
-      }
-    }
-  }
   // Every burden form x_l'K x_l and cross form 2 x_l'K x_r of P0, U and
   // U'diag(degree) U from the accumulators P0'K P0, U'K U and
   // U'diag(degree) U, each summed over the rows in order; KP and KU are zero
@@ -1013,13 +992,39 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   double* sum_u = sum_p + BB;
   double* sum_d = sum_u + BB;
   // A window kernel's are the window's, from the order's sparse rows and
-  // running sums, less the stored pairs'.
+  // running sums, and a grouped kernel's, X'C X = sum_g s_g s_g' for s_g the
+  // sum of X's rows in outer group g, less, split, the same of the inner
+  // groups and, unless split, each row's own x_i x_i'. Either less the
+  // stored pairs', which are all of an explicit kernel's.
   if (windowed) {
     window_forms(B, win, win.p0, sum_p);
     window_forms(B, win, win.u, sum_u);
+  } else if (grouped) {
+    auto group_forms = [&](Grouping& p, double f) {
+      p.sums.assign(2 * static_cast<std::size_t>(p.n_groups) * B, 0.0);
+      for (int i : w.active) {
+        double* sums = p.sums.data() + 2 * static_cast<std::size_t>(p.code[i]) * B;
+        for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) sums[p0.col[t]] += p0.val[t];
+        for (int t = u.ptr[i]; t < u.ptr[i + 1]; ++t) sums[B + u.col[t]] += u.val[t];
+      }
+      for (int h = 0; h < p.n_groups; ++h) {
+        const double* sums = p.sums.data() + 2 * static_cast<std::size_t>(h) * B;
+        add_sum_square(B, sums, f, sum_p, w.nonzero);
+        add_sum_square(B, sums + B, f, sum_u, w.nonzero);
+      }
+    };
+    group_forms(outer, 1.0);
+    if (split) {
+      group_forms(inner, -1.0);
+    } else {
+      for (int i : w.active) {
+        add_square(B, p0, i, -1.0, sum_p);
+        add_square(B, u, i, -1.0, sum_u);
+      }
+    }
   }
-  const double sign = windowed ? -1.0 : 1.0;
-  for (int i : windowed ? w.sparse_rows : w.active) {
+  const double sign = complete ? -1.0 : 1.0;
+  for (int i : w.sparse_rows) {
     add_outer(B, p0, i, KP(i), sign, sum_p);
     add_outer(B, u, i, KU(i), sign, sum_u);
     std::fill(KP(i), KP(i) + B, 0.0);
