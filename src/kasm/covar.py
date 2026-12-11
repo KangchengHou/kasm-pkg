@@ -760,7 +760,8 @@ def _project_covar_fit(stats, fit, extension):
     """Project additive moments from one full augmented fit."""
     n_blocks = stats.n_jk_blocks
 
-    positions = [extension.kernel_labels.index(label) for label in fit.kernel_labels]
+    labels = extension.kernel_labels
+    positions = [labels.index(label) for label in fit.kernel_labels]
     scales = np.ones((len(stats.gene_annot_names), len(fit.kernel_groups)))
     heritable = np.isin(fit.kernel_labels, fit.heritable_labels)
     scales[:, heritable] = fit.gene_coef[:, fit.kernel_groups[heritable]]

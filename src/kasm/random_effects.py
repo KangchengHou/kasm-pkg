@@ -876,6 +876,24 @@ def _fit_random_effects(
     return output
 
 
+def _nonzero_variant_counts(dataset, columns):
+    """Per gene, its variants nonzero in any of ``columns``. Read-only, and
+    kept with the dataset, since every fit on it reports the same counts."""
+    key = ("nonzero_variant_counts", frozenset(columns))
+    counts = dataset._derived.get(key)
+    if counts is None:
+        sizes = np.fromiter(
+            dataset.variants_per_gene.values(), dtype=np.intp, count=dataset.n_genes
+        )
+        selected = np.zeros(dataset.n_variants, dtype=bool)
+        for column in columns:
+            selected |= dataset.variant_values(column) != 0
+        counts = np.add.reduceat(selected, np.cumsum(sizes) - sizes, dtype=np.int64)
+        counts.flags.writeable = False
+        dataset._derived[key] = counts
+    return counts
+
+
 def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
     """Finish geometry-dependent reports before releasing the training model."""
     from kasm.api import (
@@ -912,17 +930,8 @@ def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
             }
             for position in range(len(result.kernel_group_names))
         ]
-        sizes = np.fromiter(
-            model.dataset.variants_per_gene.values(),
-            dtype=np.intp,
-            count=len(model.genes),
-        )
-        starts = np.cumsum(sizes) - sizes
         for position, group_columns in enumerate(columns):
-            selected = np.zeros(int(sizes.sum()), dtype=bool)
-            for column in group_columns:
-                selected |= model.dataset.variant_values(column) != 0
-            per_gene = np.add.reduceat(selected.astype(np.int64), starts)
+            per_gene = _nonzero_variant_counts(model.dataset, group_columns)
             per_gene = per_gene[gene_group_mask[:, position]]
             counts[position] = (np.count_nonzero(per_gene), per_gene.sum())
         updates["kernel_group_counts"] = counts
