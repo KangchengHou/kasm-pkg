@@ -19,89 +19,103 @@ describes the methodology and applications in detail.
 pip install kasm-pkg   # or: uv add kasm-pkg
 ```
 
-KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14.
+KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14. Prebuilt wheels cover Linux (x86_64 and arm64, glibc) and macOS on Apple silicon for Python 3.12 and later; other platforms build KASM's C++ core from source, which needs a C++17 compiler.
 
 ## Quick start
 
-Here is an example of using KASM to estimate heritability from exome-wide
-association statistics. KASM takes variant-level association statistics: one
-row per variant, with a canonical `chr:pos:ref:alt` ID, its gene, the effect
-estimate and SE, allele frequency, and functional annotations.
-Within-gene LD comes from an LD matrix file passed to `Dataset` as `ldm`;
-without one, as in this toy example, KASM assumes no LD between variants.
+Running KASM on real data takes a few lines of code and runs on a laptop. Here is an example to estimate missense heritability for height and its enrichment in 20 structural and functional annotations using [Genebass summary statistics and annotations](https://huggingface.co/datasets/kasm-pkg/genebass-height). It takes ~30 seconds and 5 GB of memory.
 
 ```python
 import kasm
 import polars as pl
+from huggingface_hub import snapshot_download
 
-variant_df = pl.DataFrame(
-    {
-        "variant": [f"1:{pos}:A:G" for pos in range(100, 1000, 100)],
-        "gene": ["G1"] * 3 + ["G2"] * 3 + ["G3"] * 3,
-        "beta": [-0.12, 0.19, 0.15, 0.01, 0.17, 0.05, 0.15, 0.25, 0.22],
-        "se": [0.10, 0.12, 0.09, 0.11, 0.10, 0.13, 0.08, 0.10, 0.12],
-        "af": [2e-4, 5e-5, 3e-4, 1e-4, 2e-4, 4e-5, 5e-4, 2e-4, 6e-5],
-        "constant": 1.0,
-        "score1": [0.9, 0.1, 0.0, 0.9, 0.1, 0.0, 0.1, 0.8, 0.9],
-        "score2": [0.8, 0.3, 0.1, 0.7, 0.2, 0.0, 0.3, 0.6, 0.9],
-    }
+root = snapshot_download("kasm-pkg/genebass-height", repo_type="dataset")
+scores = ["constant", "polyphen", "esm", "alphamissense"]
+annots = [
+    # Primary sequence
+    "volume_change",
+    "hydrophobicity_change",
+    "charge_reversal",
+    # Secondary motif
+    "disordered",
+    "coil",
+    "helix",
+    "sheet",
+    "transmembrane",
+    # Tertiary folding
+    "buried",
+    "intra_nonbonded",
+    "intra_hbond",
+    "salt_bridge",
+    "disulfide",
+    # Protein complex
+    "inter_nonbonded",
+    "inter_hbond",
+    "interface_pdb",
+    "interface_homology",
+    "pioneer_medium",
+    "pioneer_high",
+    "pioneer_very_high",
+]
+variants = (
+    pl.scan_parquet(f"{root}/variants.parquet")
+    .filter(pl.col("variant_class") == "missense")
+    .collect()
 )
-print(variant_df)
-
-dataset = kasm.Dataset(variant_df, beta_col="beta", se_col="se", sample_size=300_000)
+dataset = kasm.Dataset(
+    variants.select("variant", "gene", "beta", "se", "af", *scores, *annots),
+    gene_df=pl.read_parquet(f"{root}/genes.parquet"),
+    beta_col="beta",
+    se_col="se",
+    sample_size=variants["n"][0],
+    ldm=f"{root}/exome.ldm",
+)
 model = kasm.Model(
     dataset,
     kasm.KernelOptions(
         maf_col="af",
-        burden_cols=["constant", "score1", "score2"],
+        maf_bins={"ultrarare": (0, 1e-5), "rare": (1e-5, 1e-4), "lf": (1e-4, 1)},
+        gene_annot_cols=["q1", "q2", "q3", "q4", "q5"],
+        burden_cols=scores,
+        burden_by_maf=True,
         overdispersion_cols=["constant"],
+        overdispersion_by_maf=True,
     ),
-).compute_suffstats()
-fit = kasm.fit_random_effects(model, exclude_genes=[], n_jk_blocks=3)
-print(f"heritability: {fit.hsq:.2e} (SE {fit.hsq_se:.2e})")
-print(fit.components.select("kernel", "kernel_coef", "kernel_coef_se"))
+).compute_suffstats(extra_enrich_cols=annots)
+
+# Significant genes (burden test, Bonferroni) enter as fixed effects.
+tests = model.compute_gene_pvalue(method="burden_1d")
+signif = tests.filter(pl.col("pvalue") < 0.05 / len(tests))["gene"].to_list()
+random_fit = kasm.fit_random_effects(model, exclude_genes=signif)
+fixed_fit = kasm.fit_fixed_effects(model, include_genes=signif, method="burden")
+hsq, hsq_se = kasm.combine_mixed_effects(random_fit=random_fit, fixed_fit=fixed_fit)
+print(f"missense h2 = {hsq:.4f} (SE {hsq_se:.4f})")  # 0.0311 (SE 0.0014)
+
+# Enrichment of missense h2 in 20 structural annotations: random effects on
+# subthreshold genes, fixed effects on significant genes.
+coef = random_fit.gene_coef_dict
+rows = []
+for a in annots:
+    _, random = kasm.fit_random_effects(model, extra_enrich_col=a, init_gene_coef=coef)
+    _, fixed = kasm.fit_fixed_effects(model, extra_enrich_col=a, include_genes=signif)
+    rows.append(
+        [
+            a,
+            random.enrichment(),
+            random.enrichment_se(),
+            fixed.enrichment(),
+            fixed.enrichment_se(),
+        ]
+    )
+columns = ["annotation", "random", "random_se", "fixed", "fixed_se"]
+with pl.Config(tbl_rows=-1, float_precision=2):
+    print(pl.DataFrame(rows, schema=columns, orient="row"))
+# buried: random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
+# disordered: random 0.24 (SE 0.13), fixed 0.54 (SE 0.05)
 ```
 
-The example runs in ~1 second on a standard computer. Expected output:
-
-<details>
-<summary>Show output</summary>
-
-```text
-shape: (9, 8)
-┌───────────┬──────┬───────┬──────┬─────────┬──────────┬────────┬────────┐
-│ variant   ┆ gene ┆ beta  ┆ se   ┆ af      ┆ constant ┆ score1 ┆ score2 │
-│ ---       ┆ ---  ┆ ---   ┆ ---  ┆ ---     ┆ ---      ┆ ---    ┆ ---    │
-│ str       ┆ str  ┆ f64   ┆ f64  ┆ f64     ┆ f64      ┆ f64    ┆ f64    │
-╞═══════════╪══════╪═══════╪══════╪═════════╪══════════╪════════╪════════╡
-│ 1:100:A:G ┆ G1   ┆ -0.12 ┆ 0.1  ┆ 0.0002  ┆ 1.0      ┆ 0.9    ┆ 0.8    │
-│ 1:200:A:G ┆ G1   ┆ 0.19  ┆ 0.12 ┆ 0.00005 ┆ 1.0      ┆ 0.1    ┆ 0.3    │
-│ 1:300:A:G ┆ G1   ┆ 0.15  ┆ 0.09 ┆ 0.0003  ┆ 1.0      ┆ 0.0    ┆ 0.1    │
-│ 1:400:A:G ┆ G2   ┆ 0.01  ┆ 0.11 ┆ 0.0001  ┆ 1.0      ┆ 0.9    ┆ 0.7    │
-│ 1:500:A:G ┆ G2   ┆ 0.17  ┆ 0.1  ┆ 0.0002  ┆ 1.0      ┆ 0.1    ┆ 0.2    │
-│ 1:600:A:G ┆ G2   ┆ 0.05  ┆ 0.13 ┆ 0.00004 ┆ 1.0      ┆ 0.0    ┆ 0.0    │
-│ 1:700:A:G ┆ G3   ┆ 0.15  ┆ 0.08 ┆ 0.0005  ┆ 1.0      ┆ 0.1    ┆ 0.3    │
-│ 1:800:A:G ┆ G3   ┆ 0.25  ┆ 0.1  ┆ 0.0002  ┆ 1.0      ┆ 0.8    ┆ 0.6    │
-│ 1:900:A:G ┆ G3   ┆ 0.22  ┆ 0.12 ┆ 0.00006 ┆ 1.0      ┆ 0.9    ┆ 0.9    │
-└───────────┴──────┴───────┴──────┴─────────┴──────────┴────────┴────────┘
-heritability: 7.95e-05 (SE 5.08e-05)
-shape: (7, 3)
-┌───────────────────┬─────────────┬────────────────┐
-│ kernel            ┆ kernel_coef ┆ kernel_coef_se │
-│ ---               ┆ ---         ┆ ---            │
-│ str               ┆ f64         ┆ f64            │
-╞═══════════════════╪═════════════╪════════════════╡
-│ B:constant        ┆ 0.009453    ┆ 0.051091       │
-│ B:score1          ┆ -0.199445   ┆ 0.41096        │
-│ B:score2          ┆ -0.501225   ┆ 0.838432       │
-│ B:constant*score1 ┆ -0.09807    ┆ 0.094232       │
-│ B:constant*score2 ┆ 0.101415    ┆ 0.177126       │
-│ B:score1*score2   ┆ 0.368544    ┆ 0.538677       │
-│ O:constant        ┆ -0.010676   ┆ 0.016743       │
-└───────────────────┴─────────────┴────────────────┘
-```
-
-</details>
+Try something else: pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`.
 
 ## Usage
 
@@ -121,14 +135,6 @@ To run KASM on your own data:
 
 The [documentation](https://github.com/KangchengHou/kasm-pkg/blob/main/DOCS.md)
 covers each step, the LD matrix format, and examples on a 50-gene dataset.
-
-## Performance
-
-The numerical core is C++ and runs single-threaded. Reproducing the preprint's
-UK Biobank height analysis (sufficient statistics, random- and fixed-effects
-fits with jackknife SEs) takes about 100 seconds and 4.5 GB of peak memory on
-one Xeon E5-2683 v4 core, 22 times faster and with a quarter of the memory of the
-pure-Python version 0.1.0, with matching estimates.
 
 ## Development
 
