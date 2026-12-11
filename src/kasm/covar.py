@@ -191,13 +191,16 @@ def _ranks_in_gene(gene, key):
     return ranks
 
 
-def _gene_codes(codes, gene, sizes):
+def _gene_codes(codes, sizes):
     """Codes, negative for none, as int32 with -1 for none and every code
     below its gene's size: a gene's codes are kept when they all are, else
     ranked in order."""
+    if len(sizes) and codes.max(initial=-1) < sizes.min():
+        return np.maximum(codes, -1).astype(np.int32)
     out = np.full(len(codes), -1, dtype=np.int32)
     rows = np.flatnonzero(codes >= 0)
-    gene, codes = gene[rows], codes[rows]
+    gene = np.searchsorted(np.cumsum(sizes), rows, side="right")
+    codes = codes[rows]
     ranked = np.zeros(len(sizes), dtype=bool)
     ranked[gene[codes >= sizes[gene]]] = True
     ranked = ranked[gene]
@@ -207,7 +210,7 @@ def _gene_codes(codes, gene, sizes):
     return out
 
 
-def _subgroup_codes(group, across, rows, gene, sizes):
+def _subgroup_codes(group, across, rows, sizes):
     """Codes for the (group, across) pairs of the given rows, in that order
     within each gene, -1 elsewhere."""
     across = across[rows]
@@ -217,7 +220,7 @@ def _subgroup_codes(group, across, rows, gene, sizes):
         low, high = 0, int(across.max(initial=0))
     key = np.full(len(group), -1, dtype=np.int64)
     key[rows] = group[rows].astype(np.int64) * (high - low + 1) + (across - low)
-    return _gene_codes(key, gene, sizes)
+    return _gene_codes(key, sizes)
 
 
 def _kernel_arrays(groups, across, split, minus, pairs, gene_offset, window=None):
@@ -233,15 +236,13 @@ def _kernel_arrays(groups, across, split, minus, pairs, gene_offset, window=None
         return _Kernel(pairs)
     minus = no_pairs if minus is None else minus
     sizes = np.diff(gene_offset)
-    gene = np.repeat(np.arange(len(sizes)), sizes)
-    group = _gene_codes(groups, gene, sizes)
+    group = _gene_codes(groups, sizes)
     members = group >= 0
-    grouped = np.zeros(len(sizes), dtype=np.uint8)
-    grouped[gene[members]] = 1
+    grouped = np.logical_or.reduceat(members, gene_offset[:-1]).astype(np.uint8)
     subgroup = None
     if across is not None:
         rows = members if split is None else members & split
-        subgroup = _subgroup_codes(group, across, rows, gene, sizes)
+        subgroup = _subgroup_codes(group, across, rows, sizes)
     return _Kernel(pairs, minus, grouped, group, subgroup, *(window or ()))
 
 
@@ -262,7 +263,7 @@ def _window_parts(kernel, size, name, gene=None):
     off the members."""
     groups = _variant_values(kernel.groups, size, "groups", name, gene)
     groups = (np.where(groups, 0, -1) if groups.dtype == bool else groups).astype(
-        np.int64
+        np.int64, copy=False
     )
     members = groups >= 0
     where = "" if gene is None else f" for {gene!r}"
@@ -271,9 +272,9 @@ def _window_parts(kernel, size, name, gene=None):
         values = np.asarray(values)
         if values.dtype == bool or values.dtype.kind not in "iuf":
             raise ValueError(f"covar kernel {name!r}{where} must have numeric {field}")
-        return values.astype(float)
+        return values.astype(float, copy=False)
 
-    position = numbers(kernel.position, "position")
+    position = numbers(kernel.position, "position").copy()
     if position.shape != (size,):
         raise ValueError(
             f"covar kernel {name!r}{where} has position of shape {position.shape}, "
@@ -290,22 +291,20 @@ def _window_parts(kernel, size, name, gene=None):
             f"covar kernel {name!r}{where} has high of shape {high.shape}, "
             f"expected () or {(size,)}"
         )
-    high = np.broadcast_to(high, (size,))
-    if not np.isfinite(position[members]).all():
+    if not np.isfinite(position).all(where=members):
         raise ValueError(
             f"covar kernel {name!r}{where} must have finite positions for its members"
         )
-    if not (high[members] >= low).all():
+    if not (high >= low).all(where=members if high.ndim else members.any()):
         raise ValueError(
             f"covar kernel {name!r}{where} must have high at least low for its members"
         )
-    position = np.where(members, position, 0.0)
-    return (
-        groups,
-        position,
-        np.where(members, position + low, 0.0),
-        np.where(members, position + high, 0.0),
-    )
+    others = ~members
+    position[others] = 0.0
+    start, reach = position + low, position + high
+    start[others] = 0.0
+    reach[others] = 0.0
+    return groups, position, start, reach
 
 
 def _dataset_kernel(name, kernel, gene_offset):
