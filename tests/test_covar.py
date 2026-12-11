@@ -338,6 +338,156 @@ def test_covar_kernel_checks_name_the_offending_gene(
         model.compute_suffstats()
 
 
+def _within_groups(codes):
+    pairs = (codes[:, None] == codes[None, :]) & (codes[:, None] >= 0)
+    np.fill_diagonal(pairs, False)
+    return pairs
+
+
+def _explicit_pairs(kernel):
+    codes = np.asarray(kernel.groups)
+    if codes.dtype == bool:
+        codes = np.where(codes, 0, -1)
+    pairs = _within_groups(codes).astype(float)
+    if kernel.minus is not None:
+        pairs -= sparse.csr_matrix(kernel.minus).toarray()
+    return sparse.csr_matrix(pairs)
+
+
+def grouped_covar_kernels(frame, *, explicit):
+    """Near-complete kernels as GroupPairs, or as the explicit pairs they
+    stand for."""
+    n = len(frame)
+    position = frame["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
+    close = np.abs(position[:, None] - position[None, :]) < 30
+    # The first variant loses every pair, so it pairs with nothing.
+    close[0, :] = close[:, 0] = True
+    np.fill_diagonal(close, False)
+    missense = frame["variant_class"].to_numpy() == "missense"
+    exon = np.where(missense, 7 * frame["cds_exon"].cast(pl.Int64).to_numpy() + 3, -1)
+    kernels = {
+        "far": kasm.GroupPairs(
+            np.ones(n, dtype=bool), minus=sparse.csr_matrix(close, dtype=float)
+        ),
+        "exon_far": kasm.GroupPairs(
+            exon, minus=sparse.coo_matrix(close & _within_groups(exon), dtype=float)
+        ),
+        "exon": kasm.GroupPairs(pl.Series(exon)),
+        "nobody": kasm.GroupPairs(np.zeros(n, dtype=bool)),
+    }
+    # Some genes give explicit pairs either way.
+    if explicit or n % 5 == 0:
+        kernels = {name: _explicit_pairs(kernel) for name, kernel in kernels.items()}
+    return kernels
+
+
+@pytest.mark.parametrize("with_indep", [False, True])
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 2000])
+def test_group_pairs_match_the_explicit_pairs_they_stand_for(
+    test_dataset, monkeypatch, with_indep, sweep_variants
+):
+    from kasm import suffstats
+
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    payloads = []
+    for explicit in (True, False):
+        model = kasm.Model(
+            test_dataset,
+            kasm.KernelOptions(
+                maf_col="AF",
+                burden_by_maf=False,
+                kernel_groups={
+                    "all": {
+                        "burden_cols": ["constant", "am.pathogenicity", "netsurfp.rsa"],
+                        "independent_col": "constant",
+                        "extra_covar_kernel_fun": functools.partial(
+                            grouped_covar_kernels, explicit=explicit
+                        ),
+                        "extra_covar_with_indep": with_indep,
+                    }
+                },
+            ),
+        )
+        model.compute_suffstats()
+        payloads.append(_covar_payload(model))
+    expected, actual = payloads
+    assert not expected["all:nobody"][5].any()
+    for name, arrays in expected.items():
+        for value, reference in zip(actual[name], arrays, strict=True):
+            scale = np.max(np.abs(reference), initial=0.0)
+            np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-12 * scale)
+
+
+def gene_d_group_defect_kernels(frame, *, defect):
+    n = len(frame)
+    if frame["gene"][0] != "GENE_D":
+        return {"k": kasm.GroupPairs(np.ones(n, dtype=bool))}
+    defects = {
+        "shape": lambda: kasm.GroupPairs(np.ones(n + 1, dtype=bool)),
+        "dtype": lambda: kasm.GroupPairs(np.ones(n)),
+        "split": lambda: kasm.GroupPairs(np.arange(n), minus=_adjacent_pairs(n)),
+        "weighted": lambda: kasm.GroupPairs(
+            np.ones(n, dtype=bool), minus=_adjacent_pairs(n, 0.5)
+        ),
+    }
+    return {"k": defects[defect]()}
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("shape", "has groups of shape"),
+        ("dtype", "must have integer or boolean groups"),
+        ("split", "has minus pairs outside its groups"),
+        ("weighted", "must be binary"),
+    ],
+)
+def test_group_pairs_checks_name_the_offending_gene(
+    synthetic_dataset_no_ld, defect, message
+):
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": functools.partial(
+                        gene_d_group_defect_kernels, defect=defect
+                    ),
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match=f"covar kernel 'all:k' for 'GENE_D' {message}"
+    ):
+        model.compute_suffstats()
+
+
+def all_pairs_kernels(frame):
+    return {"k": kasm.GroupPairs(np.ones(len(frame), dtype=bool))}
+
+
+def test_group_pairs_members_must_be_supported(synthetic_dataset_no_ld):
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["buried"],
+                    "independent_col": "buried",
+                    "extra_covar_kernel_fun": all_pairs_kernels,
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="for 'GENE_.' has entries outside its kernel group support"
+    ):
+        model.compute_suffstats()
+
+
 def renamed_on_gene_c_kernels(frame):
     name = "other" if frame["gene"][0] == "GENE_C" else "k"
     return {name: _adjacent_pairs(len(frame))}

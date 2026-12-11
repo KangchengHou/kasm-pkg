@@ -7,6 +7,10 @@
 // and with every base kernel, and the weights that project a fit onto the
 // pair covariance (numerator) and variance (denominator). With with_indep, a
 // diagonal kernel on the variants that K pairs is added before K.
+//
+// A gene's K is either its stored rows or, for a grouped gene, every pair of
+// variants that share a group less its stored rows, so that near-complete
+// kernels cost a pass over the LD rather than over their pairs.
 #pragma once
 
 #include <cstdint>
@@ -29,6 +33,10 @@ struct CovarData {
   // K's rows for every variant: global offsets (n_rows + 1), gene-local columns.
   const int64_t* kernel_indptr = nullptr;
   const int32_t* kernel_indices = nullptr;
+  // Optional: kernel_minus marks grouped genes (n_genes), and kernel_group
+  // holds each variant's group within its gene, 0 .. G - 1, or -1 (n_rows).
+  const uint8_t* kernel_minus = nullptr;
+  const int32_t* kernel_group = nullptr;
   // Base kernel of each burden column, cross pair and diagonal column; the
   // independent kernels with their diagonal columns.
   std::vector<int> burden_index, cross_left, cross_right, cross_index, diag_index;
@@ -56,6 +64,7 @@ enum KernelFailure : int {
   kOnDiagonal,
   kAsymmetric,
   kOutsideSupport,
+  kOutsideGroups,
 };
 
 struct KernelCheck {
@@ -85,9 +94,12 @@ struct KernelRows {
 // duplicates summed and zeros dropped into out_indptr (offsets over all the
 // genes' rows) and out_indices (gene-local columns). A kernel must be binary
 // and symmetric with a zero diagonal, inside its gene and on rows that
-// support marks. Stops at the first failure.
+// support marks. With minus (n_genes) and group (rows), a grouped gene's
+// members must be on supported rows and its stored pairs inside its groups.
+// Stops at the first failure.
 KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
                                  const KernelRows* kernels, const uint8_t* support,
+                                 const uint8_t* minus, const int32_t* group,
                                  std::vector<int64_t>& out_indptr,
                                  std::vector<int32_t>& out_indices);
 

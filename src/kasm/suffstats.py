@@ -1364,7 +1364,7 @@ def _covar_suffstats(model, beta_tilde):
     from kasm.covar import _checked_covar_kernels, _gene_covar_kernels
 
     dataset, layout = model.dataset, model.layout
-    names, groups, parts = _gene_covar_kernels(model)
+    names, groups, parts, codes = _gene_covar_kernels(model)
     index = KernelIndex.from_layout(layout)
     diagonal_position = {k: p for p, k in enumerate(layout.diagonal_indices)}
     independent = layout.independent_indices
@@ -1388,7 +1388,9 @@ def _covar_suffstats(model, beta_tilde):
         [0, *(dataset.gene_slice(gene).stop for gene in genes)], dtype=np.int64
     )
     covar_arrays = {}
-    for name, group, name_parts in zip(names, groups, parts, strict=True):
+    for name, group, name_parts, name_codes in zip(
+        names, groups, parts, codes, strict=True
+    ):
         options = model.options.kernel_groups[group]
         with_indep = options["extra_covar_with_indep"]
         support = dataset.variant_values(options["independent_col"]).astype(bool)
@@ -1406,8 +1408,15 @@ def _covar_suffstats(model, beta_tilde):
         for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
             rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
             chunk_offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
-            kernel_indptr, kernel_indices = _checked_covar_kernels(
-                name, name_parts[g0:g1], chunk_offset, genes[g0:g1], support[rows]
+            kernel_indptr, kernel_indices, kernel_minus, kernel_group = (
+                _checked_covar_kernels(
+                    name,
+                    name_parts[g0:g1],
+                    name_codes[g0:g1],
+                    chunk_offset,
+                    genes[g0:g1],
+                    support[rows],
+                )
             )
             _core.covar_moments(
                 dict(
@@ -1420,6 +1429,8 @@ def _covar_suffstats(model, beta_tilde):
                     diag=model._design(layout.diagonal_indices, None, rows).T,
                     kernel_indptr=kernel_indptr,
                     kernel_indices=kernel_indices,
+                    kernel_minus=kernel_minus,
+                    kernel_group=kernel_group,
                     n_base=n_base,
                     with_indep=with_indep,
                     **{key: value[g0:g1] for key, value in out.items()},

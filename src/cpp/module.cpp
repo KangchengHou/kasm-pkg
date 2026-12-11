@@ -1,12 +1,14 @@
 // Python bindings for the compiled KASM core.
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -25,6 +27,7 @@ using Doubles = nb::ndarray<const double, nb::c_contig, nb::device::cpu>;
 using Ints = nb::ndarray<const std::int64_t, nb::c_contig, nb::device::cpu>;
 using OutDoubles = nb::ndarray<nb::numpy, double>;
 using Int32s = nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>;
+using Bytes = nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>;
 using Writable = nb::ndarray<double, nb::c_contig, nb::device::cpu>;
 
 namespace {
@@ -463,6 +466,16 @@ void covar_moments(nb::dict d) {
   data.denominator = sized<Writable>(d, "denominator_weights", genes * width, false);
   data.pair_counts = sized<OutInts>(d, "pair_counts", genes, false);
   data.eligible = sized<OutBytes>(d, "eligible", genes, false);
+  // Grouped genes: every member's group indexes within its gene.
+  data.kernel_minus = sized<Bytes>(d, "kernel_minus", genes, true);
+  data.kernel_group = sized<Int32s>(d, "kernel_group", rows, data.kernel_minus == nullptr);
+  for (std::size_t g = 0; data.kernel_minus != nullptr && g < genes; ++g) {
+    if (!data.kernel_minus[g]) continue;
+    const std::int64_t n = data.gene_offset[g + 1] - data.gene_offset[g];
+    for (std::int64_t i = data.gene_offset[g]; i < data.gene_offset[g + 1]; ++i)
+      if (data.kernel_group[i] < -1 || data.kernel_group[i] >= n)
+        throw std::invalid_argument("covar kernel group out of range");
+  }
   nb::gil_scoped_release release;
   kasm::covar_moments(data);
 }
@@ -489,8 +502,9 @@ void dense_ldm(nb::dict d, Writable out) {
 // One covar kernel's canonical pattern over consecutive genes, from each
 // gene's (indptr, indices, data) CSR arrays as given: (indptr, gene-local
 // indices, failure, row), where failure is 0 or the first check a row fails.
-nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts,
-                               nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> support) {
+// minus (genes) and group (rows), both or neither, mark grouped genes.
+nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts, Bytes support,
+                               std::optional<Bytes> minus, std::optional<Int32s> group) {
   if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
     throw std::invalid_argument("invalid gene offsets");
   const std::size_t genes = gene_offset.size() - 1;
@@ -500,6 +514,9 @@ nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts,
   const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
   if (parts.size() != genes || support.size() != rows)
     throw std::invalid_argument("covar kernel parts must cover every gene");
+  if (minus.has_value() != group.has_value() ||
+      (minus && (minus->size() != genes || group->size() != rows)))
+    throw std::invalid_argument("covar kernel groups must cover every gene");
   // Views on the caller's arrays, which parts keeps alive.
   std::vector<kasm::KernelRows> kernels(genes);
   for (std::size_t g = 0; g < genes; ++g) {
@@ -543,7 +560,8 @@ nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts,
   {
     nb::gil_scoped_release release;
     check = kasm::covar_kernel_pattern(static_cast<int>(genes), gene_offset.data(), kernels.data(),
-                                       support.data(), out_indptr, out_indices);
+                                       support.data(), minus ? minus->data() : nullptr,
+                                       group ? group->data() : nullptr, out_indptr, out_indices);
   }
   return nb::make_tuple(owned_vector(std::move(out_indptr)), owned_vector(std::move(out_indices)),
                         check.failure, check.row);
@@ -817,7 +835,7 @@ NB_MODULE(_core, m) {
   m.def("covar_moments", &covar_moments, nb::arg("data"),
         "Per-gene moments of one sparse covar kernel against each gene's LD.");
   m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("parts"),
-        nb::arg("support"),
+        nb::arg("support"), nb::arg("minus") = nb::none(), nb::arg("group") = nb::none(),
         "One covar kernel's canonical pattern over consecutive genes, with its first failure.");
   m.def("rank_one_pinv_quadforms", &rank_one_pinv_quadforms, nb::arg("d"), nb::arg("z"),
         nb::arg("c"), nb::arg("gene_offset"), nb::arg("genes"), nb::arg("rtol"),

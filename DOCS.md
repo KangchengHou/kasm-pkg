@@ -630,7 +630,8 @@ betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0
 A covar kernel selects variant pairs; fitting it measures whether those pairs
 share effects. Define covar kernels inside a kernel group with a module-level
 function that takes one gene's variant table and returns a mapping of names to
-binary, symmetric, zero-diagonal sparse matrices. CSR matrices with float64
+binary, symmetric, zero-diagonal sparse matrices, or to `kasm.GroupPairs`
+(below). CSR matrices with float64
 values are read as they are; any other SciPy sparse format or dense array is
 converted once per gene, and duplicate entries are summed. A kernel that fails
 a check raises an error naming its gene.
@@ -685,6 +686,25 @@ concordance = covar.point[0] / covar.point[1]
    before forming the ratio and its jackknife SE. `n_genes` and `n_pairs`
    record support.
 4. Covar inference is random-only.
+
+### Kernels of most pairs
+
+A kernel that pairs most of a gene's variants has too many pairs to list.
+Return `kasm.GroupPairs(groups, minus=None)` for it instead: it pairs every
+two variants of the gene that share a group, less the pairs in `minus`.
+`groups` holds one integer code per variant, negative for none, or a boolean
+mask for a single group; `minus` is a binary, symmetric, zero-diagonal sparse
+matrix of pairs inside the groups. Its moments cost one pass over the gene's
+LD and `minus`, however many pairs the groups hold. A kernel that pairs every
+variant of its group makes `extra_covar_with_indep` repeat the group's
+independent kernel, so fit it without that term.
+
+```python
+def near_and_other_pairs(gene_variant_df):
+    near = near_pairs(gene_variant_df)["near"]
+    everyone = np.ones(len(gene_variant_df), dtype=bool)
+    return {"near": near, "other": kasm.GroupPairs(everyone, minus=near)}
+```
 
 ### Concordance from a baseline fit
 
