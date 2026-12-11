@@ -24,21 +24,31 @@ struct Grouping {
   bool member(int i) const { return code[i] >= 0; }
 };
 
+// Rows of a matrix with few nonzero columns: row a's nonzero entries at
+// [ptr[a], ptr[a + 1]), and, where a window keeps them, the running sums
+// of every column, the first a rows' at a.
+struct SparseRows {
+  std::vector<int> ptr, col;
+  std::vector<double> val, hi, lo;
+};
+
 // One gene's inputs that every kernel shares, built when the first kernel
 // with pairs in the gene needs them: its aligned LD (row_ptr, col, val), the
 // LD's diagonal delta, whether each row has LD off the diagonal (linked),
 // those rows in order (links) and each row's place among them (link_id, -1
 // for none),
 // the scaled mean md, the designs U and W variant-major, m'U,
-// sum_v W_vk m_v^2, and, a row at a time as kernels reach them, P = R U and
+// sum_v W_vk m_v^2, P0 = (D S D) U and U as sparse rows, so that
+// P = R U = P0 - m (m'U), and, a row at a time as kernels reach them,
 // Q = (D S D)(W o m).
 struct GeneInputs {
   int n = 0;
   int64_t off = 0;
   bool ready = false;
   std::vector<int> inv, row_ptr, col, links, link_id;
-  std::vector<double> val, delta, md, U, W, aU, wmd2, P, Q;
-  std::vector<char> linked, has_p, has_q;
+  std::vector<double> val, delta, md, U, W, aU, wmd2, Q;
+  std::vector<char> linked, has_q;
+  SparseRows p0, u;
 };
 
 // hi + lo += x, keeping hi + lo exact as a sum of two doubles can.
@@ -71,14 +81,6 @@ struct WindowRows {
   }
 };
 
-// Burden columns of the members' rows, by rank: row a's nonzero entries
-// at [ptr[a], ptr[a + 1]), and the running sums of every column, the first
-// a rows' at a.
-struct SparseRows {
-  std::vector<int> ptr, col;
-  std::vector<double> val, hi, lo;
-};
-
 // A window kernel's members in one gene, in the kernel's order (by group,
 // position and reach), with their positions, starts and reaches, each
 // variant's rank in that order (-1 off the members), and each member's
@@ -89,7 +91,7 @@ struct SparseRows {
 struct Window {
   int m = 0;
   std::vector<int> member, rank, group, l0, l1, r0, r1;
-  std::vector<double> position, start, reach, wm, right, z;
+  std::vector<double> position, start, reach, wm, right;
   std::vector<double> tree_hi, tree_lo, block_hi, block_lo;
   // What depends on the members' order alone, for the gene `summed` and the
   // order `summed_member`, which the next kernel with the same order
@@ -103,7 +105,8 @@ struct Window {
   WindowRows ld;
 };
 
-// Per-kernel scratch; KP, KU, ks and kd stay zero outside the kernel in use.
+// Per-kernel scratch; KP, KU, ks and kd stay zero outside the kernel in use,
+// and KP holds K P0.
 // partners lists each burden column l's crosses c, with the other column
 // r, at [partner_ptr[l], partner_ptr[l + 1]); cross_of[l * B + r] is the
 // cross of columns l and r in either order, or -1; and need holds, in
@@ -114,7 +117,7 @@ struct Scratch {
   std::vector<uint64_t> need, mask;
   std::vector<int> active, sparse_rows, near;
   std::vector<int64_t> degree;
-  std::vector<double> KP, KU, kmu, Ak, dpw, ks, kd, member, diag_sums, forms;
+  std::vector<double> KP, KU, kmu, Ak, dpw, ks, kd, member, diag_sums, forms, z, row;
   std::vector<char> near_mark;
   Grouping outer, inner;
   Window window;
@@ -127,6 +130,58 @@ void gather(const double* source, int columns, int64_t n_rows, int n, int64_t of
   for (int c = 0; c < columns; ++c) {
     const double* column = source + static_cast<std::size_t>(c) * n_rows + off;
     for (int i = 0; i < n; ++i) out[static_cast<std::size_t>(i) * columns + c] = column[i];
+  }
+}
+
+// Appends x's nonzero columns as the next row of a sparse rows' list.
+inline void sparse_row(SparseRows& rows, int width, const double* x) {
+  for (int c = 0; c < width; ++c)
+    if (x[c] != 0.0) {
+      rows.col.push_back(c);
+      rows.val.push_back(x[c]);
+    }
+  rows.ptr.push_back(static_cast<int>(rows.col.size()));
+}
+
+// f x_i y_i' summed into the burden and cross forms, for x_i a sparse row
+// and y_i dense: the diagonal f x_il y_il and, for each cross (l, r),
+// f x_il y_ir here and f x_ir y_il from r's own entry. Over the rows, with
+// y = K x for a symmetric K, these give x_l'K x_l and 2 x_l'K x_r.
+inline void add_forms(const Scratch& w, int B, const SparseRows& x, int i, const double* y,
+                      double f, double* form) {
+  for (int t = x.ptr[i]; t < x.ptr[i + 1]; ++t) {
+    const int l = x.col[t];
+    const double v = f * x.val[t];
+    form[l] += v * y[l];
+    for (int s = w.partner_ptr[l]; s < w.partner_ptr[l + 1]; ++s)
+      form[B + w.partner_cross[s]] += v * y[w.partner_col[s]];
+  }
+}
+
+// f x_i x_i' summed into the burden and cross forms: f x_il^2 and
+// 2 f x_il x_ir.
+inline void add_square_forms(const Scratch& w, int B, const SparseRows& x, int i, double f,
+                             double* form) {
+  for (int t = x.ptr[i]; t < x.ptr[i + 1]; ++t) {
+    const int l = x.col[t];
+    const double v = f * x.val[t];
+    form[l] += v * x.val[t];
+    for (int s = t + 1; s < x.ptr[i + 1]; ++s) {
+      const int c = w.cross_of[static_cast<std::size_t>(l) * B + x.col[s]];
+      if (c >= 0) form[B + c] += 2.0 * v * x.val[s];
+    }
+  }
+}
+
+// With P = P0 - m aU' for aU = U'm, a form P'K P from P0'K P0, z = P0'K m
+// and m'K m: P'K P = P0'K P0 - aU z' - z aU' + (m'K m) aU aU'.
+inline void add_rank_one(const CovarData& d, const std::vector<double>& aU, const double* z,
+                         double mkm, double* form) {
+  const int B = d.n_burden, nc = static_cast<int>(d.cross_index.size());
+  for (int b = 0; b < B; ++b) form[b] += aU[b] * (aU[b] * mkm - 2.0 * z[b]);
+  for (int c = 0; c < nc; ++c) {
+    const int l = d.cross_left[c], r = d.cross_right[c];
+    form[B + c] += 2.0 * (aU[l] * (aU[r] * mkm - z[r]) - aU[r] * z[l]);
   }
 }
 
@@ -161,27 +216,26 @@ void prepare(const CovarData& d, int g, GeneInputs& in, Scratch& w) {
   for (int v = 0; v < n; ++v)
     for (int k = 0; k < nd; ++k)
       in.wmd2[k] += in.W[static_cast<std::size_t>(v) * nd + k] * in.md[v] * in.md[v];
-  in.P.resize(static_cast<std::size_t>(n) * B);
-  in.has_p.assign(n, 0);
+  for (SparseRows* rows : {&in.p0, &in.u}) {
+    rows->ptr.assign(1, 0);
+    rows->col.clear();
+    rows->val.clear();
+  }
+  w.row.resize(B);
+  double* p0 = w.row.data();
+  for (int i = 0; i < n; ++i) {
+    std::fill(p0, p0 + B, 0.0);
+    for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
+      const double* u = in.U.data() + static_cast<std::size_t>(in.col[t]) * B;
+      for (int b = 0; b < B; ++b) p0[b] += in.val[t] * u[b];
+    }
+    sparse_row(in.p0, B, p0);
+    sparse_row(in.u, B, in.U.data() + static_cast<std::size_t>(i) * B);
+  }
   in.Q.resize(static_cast<std::size_t>(n) * nd);
   in.has_q.assign(n, 0);
   w.KP.assign(static_cast<std::size_t>(n) * B, 0.0);
   w.KU.assign(static_cast<std::size_t>(n) * B, 0.0);
-}
-
-// Row i of P = R U.
-const double* p_row(const CovarData& d, GeneInputs& in, int i) {
-  const int B = d.n_burden;
-  double* p = in.P.data() + static_cast<std::size_t>(i) * B;
-  if (in.has_p[i]) return p;
-  in.has_p[i] = 1;
-  std::fill(p, p + B, 0.0);
-  for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
-    const double* u = in.U.data() + static_cast<std::size_t>(in.col[t]) * B;
-    for (int b = 0; b < B; ++b) p[b] += in.val[t] * u[b];
-  }
-  for (int b = 0; b < B; ++b) p[b] -= in.md[i] * in.aU[b];
-  return p;
 }
 
 // Row i of Q = (D S D)(W o m): sum_v (D S D)_iv W_vk m_v.
@@ -408,16 +462,6 @@ inline void running_row(std::vector<double>& hi, std::vector<double>& lo, int wi
   }
 }
 
-// Appends x's nonzero columns as the next row of a sparse rows' list.
-inline void sparse_row(SparseRows& rows, int width, const double* x) {
-  for (int c = 0; c < width; ++c)
-    if (x[c] != 0.0) {
-      rows.col.push_back(c);
-      rows.val.push_back(x[c]);
-    }
-  rows.ptr.push_back(static_cast<int>(rows.col.size()));
-}
-
 // Column c's sum over the members in [from, to).
 inline double range_sum(const std::vector<double>& hi, const std::vector<double>& lo, int width,
                         int c, int from, int to) {
@@ -505,29 +549,30 @@ void sum_window(const CovarData& d, int g, GeneInputs& in, Window& win) {
     rows->lo.assign(static_cast<std::size_t>(m + 1) * B, 0.0);
   }
   win.right.resize(B);
-  double* p0 = win.right.data();
+  double* dense = win.right.data();
   for (int a = 0; a < m; ++a) {
     const int i = win.member[a];
     const double values[3] = {in.md[i], beta[i], in.delta[i]};
     running_row(win.hi, win.lo, 3, a, values);
-    std::fill(p0, p0 + B, 0.0);
-    for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
-      const double* u = in.U.data() + static_cast<std::size_t>(in.col[t]) * B;
-      for (int b = 0; b < B; ++b) p0[b] += in.val[t] * u[b];
+    for (const auto& [from, to] : {std::pair{&in.p0, &win.p0}, std::pair{&in.u, &win.u}}) {
+      std::fill(dense, dense + B, 0.0);
+      for (int t = from->ptr[i]; t < from->ptr[i + 1]; ++t) {
+        dense[from->col[t]] = from->val[t];
+        to->col.push_back(from->col[t]);
+        to->val.push_back(from->val[t]);
+      }
+      to->ptr.push_back(static_cast<int>(to->col.size()));
+      running_row(to->hi, to->lo, B, a, dense);
     }
-    const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
-    running_row(win.p0.hi, win.p0.lo, B, a, p0);
-    running_row(win.u.hi, win.u.lo, B, a, u);
-    sparse_row(win.p0, B, p0);
-    sparse_row(win.u, B, u);
   }
   load_window_rows(in, win);
 }
 
-// The burden and cross forms x'W x of X's columns, from each member a's
-// later partners [r0, r1): x'W y = sum_a x_a (R y)_a + y_a (R x)_a, for R
-// summing over [r0, r1). As X's rows are sparse, a member's nonzero x_al
-// meets (R x)_a only in column l and its crosses' other columns.
+// The burden and cross forms x_l'W x_l and 2 x_l'W x_r of X's columns, from
+// each member a's later partners [r0, r1): x'W y = sum_a x_a (R y)_a +
+// y_a (R x)_a, for R summing over [r0, r1). As X's rows are sparse, a
+// member's nonzero x_al meets (R x)_a only in column l and its crosses'
+// other columns.
 void window_forms(int B, Scratch& w, const SparseRows& x, double* form) {
   Window& win = w.window;
   double* right = win.right.data();
@@ -551,7 +596,7 @@ void window_forms(int B, Scratch& w, const SparseRows& x, double* form) {
       const double v = x.val[t];
       form[l] += 2.0 * v * right[l];
       for (int s = w.partner_ptr[l]; s < w.partner_ptr[l + 1]; ++s)
-        form[B + w.partner_cross[s]] += v * right[w.partner_col[s]];
+        form[B + w.partner_cross[s]] += 2.0 * v * right[w.partner_col[s]];
     }
   }
 }
@@ -693,7 +738,6 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   const std::vector<int>& row_ptr = in.row_ptr;
   const std::vector<int>& col = in.col;
   const std::vector<double>& val = in.val;
-  auto U = [&](int i, int b) { return in.U[static_cast<std::size_t>(i) * B + b]; };
   auto W = [&](int i, int k) { return in.W[static_cast<std::size_t>(i) * nd + k]; };
   auto degree = [&](int i) { return static_cast<double>(w.degree[i]); };
   // Rows with stored entries, and the rows K pairs: every other row of K,
@@ -924,135 +968,90 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     return complete ? w.dpw[v] : w.dpw[v] - 2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
   };
 
-  // P = R U on the rows K pairs, and P'K P for the burden and cross kernels;
-  // a window kernel takes P'W P from P0 = (D S D) U, and P only on the
-  // stored rows.
-  if (!windowed)
-    for (int i : w.active) p_row(d, in, i);
-  auto P = [&](int i) { return in.P.data() + static_cast<std::size_t>(i) * B; };
-  for (int i : w.sparse_rows)
+  // K P0 and K U on the rows K pairs. With P = P0 - m aU' for aU = U'm,
+  // P'K P = P0'K P0 - aU z' - z aU' + (m'K m) aU aU' for z = P0'K m, so P0's
+  // sparse rows serve every kernel.
+  const SparseRows& p0 = in.p0;
+  const SparseRows& u = in.u;
+  auto KP = [&](int i) { return w.KP.data() + static_cast<std::size_t>(i) * B; };
+  auto KU = [&](int i) { return w.KU.data() + static_cast<std::size_t>(i) * B; };
+  for (int i : w.sparse_rows) {
+    double* kp_i = KP(i);
+    double* ku_i = KU(i);
     for (int64_t s = kp[i]; s < kp[i + 1]; ++s) {
-      const double* p = p_row(d, in, kc[s]);
-      for (int b = 0; b < B; ++b) {
-        w.KP[static_cast<std::size_t>(i) * B + b] += p[b];
-        w.KU[static_cast<std::size_t>(i) * B + b] += U(kc[s], b);
-      }
+      const int j = kc[s];
+      for (int t = p0.ptr[j]; t < p0.ptr[j + 1]; ++t) kp_i[p0.col[t]] += p0.val[t];
+      for (int t = u.ptr[j]; t < u.ptr[j + 1]; ++t) ku_i[u.col[t]] += u.val[t];
     }
+  }
   if (grouped) {
-    // C X for X = P and U from group sums, less the stored rows.
+    // C X for X = P0 and U from group sums, less the stored rows and, unless
+    // split, each row's own.
     auto sum_pu = [&](Grouping& p) {
       p.sums.assign(2 * static_cast<std::size_t>(p.n_groups) * B, 0.0);
-      for (int i : w.active)
-        for (int b = 0; b < B; ++b) {
-          const std::size_t h = (2 * static_cast<std::size_t>(p.code[i])) * B + b;
-          p.sums[h] += P(i)[b];
-          p.sums[h + B] += U(i, b);
-        }
+      for (int i : w.active) {
+        double* sums = p.sums.data() + 2 * static_cast<std::size_t>(p.code[i]) * B;
+        for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) sums[p0.col[t]] += p0.val[t];
+        for (int t = u.ptr[i]; t < u.ptr[i + 1]; ++t) sums[B + u.col[t]] += u.val[t];
+      }
     };
     sum_pu(outer);
     if (split) sum_pu(inner);
-    for (int i : w.active)
-      for (int b = 0; b < B; ++b) {
-        const std::size_t at = static_cast<std::size_t>(i) * B + b,
-                          h = (2 * static_cast<std::size_t>(outer.code[i])) * B + b;
-        const std::size_t h2 = split ? (2 * static_cast<std::size_t>(inner.code[i])) * B + b : 0;
-        const double own_p = split ? inner.sums[h2] : P(i)[b];
-        const double own_u = split ? inner.sums[h2 + B] : U(i, b);
-        w.KP[at] = (outer.sums[h] - own_p) - w.KP[at];
-        w.KU[at] = (outer.sums[h + B] - own_u) - w.KU[at];
+    for (int i : w.active) {
+      double* kp_i = KP(i);
+      double* ku_i = KU(i);
+      const double* sums = outer.sums.data() + 2 * static_cast<std::size_t>(outer.code[i]) * B;
+      if (split) {
+        const double* own = inner.sums.data() + 2 * static_cast<std::size_t>(inner.code[i]) * B;
+        for (int b = 0; b < B; ++b) {
+          kp_i[b] = (sums[b] - own[b]) - kp_i[b];
+          ku_i[b] = (sums[B + b] - own[B + b]) - ku_i[b];
+        }
+      } else {
+        for (int b = 0; b < B; ++b) {
+          kp_i[b] = sums[b] - kp_i[b];
+          ku_i[b] = sums[B + b] - ku_i[b];
+        }
+        for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) kp_i[p0.col[t]] -= p0.val[t];
+        for (int t = u.ptr[i]; t < u.ptr[i + 1]; ++t) ku_i[u.col[t]] -= u.val[t];
       }
+    }
   }
-  // Every burden and cross form P'K P, U'K U and U'diag(degree) U in one
-  // pass over the rows K pairs, each summed over them in order; KP and KU
-  // are zero again after it, for the gene's next kernel.
+  // Every burden form x_l'K x_l and cross form 2 x_l'K x_r of P0, U and
+  // U'diag(degree) U, each summed over the rows in order; KP and KU are zero
+  // again after it, for the gene's next kernel.
   const int nc = static_cast<int>(d.cross_index.size()), nf = B + nc;
   w.forms.assign(3 * static_cast<std::size_t>(nf), 0.0);
   double* form_p = w.forms.data();
   double* form_u = form_p + nf;
   double* form_d = form_u + nf;
+  // A window kernel's forms are the window's, from the order's sparse rows
+  // and running sums, less the stored pairs'.
   if (windowed) {
-    // P'W P and U'W U from the order's sparse rows and running sums. With
-    // P = P0 - m aU' for aU = U'm, P'W P = P0'W P0 - aU z' - z aU' +
-    // (m'W m) aU aU' for z = P0'W m. The stored pairs' forms follow, with
-    // the opposite sign.
     window_forms(B, w, win.p0, form_p);
     window_forms(B, w, win.u, form_u);
-    std::vector<double>& z = win.z;
-    z.assign(B, 0.0);
-    for (int a = 0; a < win.m; ++a)
-      for (int t = win.p0.ptr[a]; t < win.p0.ptr[a + 1]; ++t)
-        z[win.p0.col[t]] += win.wm[a] * win.p0.val[t];
-    const std::vector<double>& aU = in.aU;
-    for (int b = 0; b < B; ++b) form_p[b] += aU[b] * (aU[b] * mwm - 2.0 * z[b]);
-    for (int c = 0; c < nc; ++c) {
-      const int l = d.cross_left[c], r = d.cross_right[c];
-      form_p[B + c] += aU[l] * (aU[r] * mwm - z[r]) - aU[r] * z[l];
-    }
-    for (int i : w.sparse_rows) {
-      const double* p = p_row(d, in, i);
-      const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
-      double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
-      double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
-      for (int b = 0; b < B; ++b) {
-        form_p[b] -= p[b] * kp_i[b];
-        form_u[b] -= u[b] * ku_i[b];
-      }
-      for (int c = 0; c < nc; ++c) {
-        const int l = d.cross_left[c], r = d.cross_right[c];
-        form_p[B + c] -= p[l] * kp_i[r];
-        form_u[B + c] -= u[l] * ku_i[r];
-      }
-      std::fill(kp_i, kp_i + B, 0.0);
-      std::fill(ku_i, ku_i + B, 0.0);
-    }
-    // U'diag(degree) U from U's nonzero entries.
-    for (int a = 0; a < win.m; ++a) {
-      const double deg = degree(win.member[a]);
-      for (int t = win.u.ptr[a]; t < win.u.ptr[a + 1]; ++t) {
-        const int l = win.u.col[t];
-        const double x = deg * win.u.val[t];
-        form_d[l] += x * win.u.val[t];
-        for (int s = t + 1; s < win.u.ptr[a + 1]; ++s) {
-          const int c = w.cross_of[static_cast<std::size_t>(l) * B + win.u.col[s]];
-          if (c >= 0) form_d[B + c] += x * win.u.val[s];
-        }
-      }
-    }
-  } else {
-    for (int i : w.active) {
-      const double* p = P(i);
-      const double* u = in.U.data() + static_cast<std::size_t>(i) * B;
-      double* kp_i = w.KP.data() + static_cast<std::size_t>(i) * B;
-      double* ku_i = w.KU.data() + static_cast<std::size_t>(i) * B;
-      const double deg = degree(i);
-      for (int b = 0; b < B; ++b) {
-        form_p[b] += p[b] * kp_i[b];
-        form_u[b] += u[b] * ku_i[b];
-        form_d[b] += deg * u[b] * u[b];
-      }
-      for (int c = 0; c < nc; ++c) {
-        const int l = d.cross_left[c], r = d.cross_right[c];
-        form_p[B + c] += p[l] * kp_i[r];
-        form_u[B + c] += u[l] * ku_i[r];
-        form_d[B + c] += deg * u[l] * u[r];
-      }
-      std::fill(kp_i, kp_i + B, 0.0);
-      std::fill(ku_i, ku_i + B, 0.0);
-    }
   }
+  const double sign = windowed ? -1.0 : 1.0;
+  for (int i : windowed ? w.sparse_rows : w.active) {
+    add_forms(w, B, p0, i, KP(i), sign, form_p);
+    add_forms(w, B, u, i, KU(i), sign, form_u);
+    std::fill(KP(i), KP(i) + B, 0.0);
+    std::fill(KU(i), KU(i) + B, 0.0);
+  }
+  std::vector<double>& z = w.z;
+  z.assign(B, 0.0);
+  for (int i : w.active) {
+    add_square_forms(w, B, u, i, degree(i), form_d);
+    for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) z[p0.col[t]] += w.kmu[i] * p0.val[t];
+  }
+  add_rank_one(d, in.aU, z.data(), mkm, form_p);
   const double scale = static_cast<double>(ordered);
   double* covar = pair + static_cast<std::size_t>(last) * width;
-  for (int b = 0; b < B; ++b) {
-    const int k = d.burden_index[b];
-    covar[k] = form_p[b];
-    numer[k] = form_u[b] / scale;
-    denom[k] = form_d[b] / scale;
-  }
-  for (int c = 0; c < nc; ++c) {
-    const int k = d.cross_index[c];
-    covar[k] = 2.0 * form_p[B + c];
-    numer[k] = 2.0 * form_u[B + c] / scale;
-    denom[k] = 2.0 * form_d[B + c] / scale;
+  for (int f = 0; f < nf; ++f) {
+    const int k = f < B ? d.burden_index[f] : d.cross_index[f - B];
+    covar[k] = form_p[f];
+    numer[k] = form_u[f] / scale;
+    denom[k] = form_d[f] / scale;
   }
   if (complete) {
     for (int k = 0; k < nd; ++k) {
@@ -1082,27 +1081,28 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   numer[width - 1] = 1.0;
   if (!kernel.with_indep) return;
 
-  // The diagonal kernel on the paired variants, c = 1[degree > 0].
+  // The diagonal kernel on the paired variants, c = 1[degree > 0], all of
+  // them rows K pairs. Its forms are P'diag(c) P = P0'diag(c) P0 - aU y' -
+  // y aU' + (m'diag(c) m) aU aU' for y = P0'diag(c) m.
   w.member.assign(n, 0.0);
   for (int i = 0; i < n; ++i) w.member[i] = w.degree[i] > 0 ? 1.0 : 0.0;
   const std::vector<double>& c = w.member;
   double* indep = pair;
   double member_mean2 = 0.0, member_dpw = 0.0, member_degree = 0.0;
-  for (int i = 0; i < n; ++i) {
+  std::fill(form_p, form_p + nf, 0.0);
+  z.assign(B, 0.0);
+  for (int i : w.active) {
     if (c[i] == 0.0) continue;
-    double diagonal = 0.0;
-    for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t)
-      if (col[t] == i) diagonal += val[t];
-    trace[0] += diagonal - md[i] * md[i];
+    trace[0] += in.delta[i] - md[i] * md[i];
     quad[0] += beta[i] * beta[i];
     member_mean2 += md[i] * md[i];
     member_dpw += pair_weight(i);
     member_degree += degree(i);
-    const double* p = p_row(d, in, i);
-    for (int b = 0; b < B; ++b) indep[d.burden_index[b]] += p[b] * p[b];
-    for (std::size_t x = 0; x < d.cross_index.size(); ++x)
-      indep[d.cross_index[x]] += 2.0 * p[d.cross_left[x]] * p[d.cross_right[x]];
+    add_square_forms(w, B, p0, i, 1.0, form_p);
+    for (int t = p0.ptr[i]; t < p0.ptr[i + 1]; ++t) z[p0.col[t]] += md[i] * p0.val[t];
   }
+  add_rank_one(d, in.aU, z.data(), member_mean2, form_p);
+  for (int f = 0; f < nf; ++f) indep[f < B ? d.burden_index[f] : d.cross_index[f - B]] = form_p[f];
   // sum_uv c_u R_uv^2 x_v for x each diagonal column and c itself.
   std::vector<double> squared(nd + 1, 0.0), crossed(nd + 1, 0.0), weighted(in.wmd2);
   weighted.push_back(member_mean2);
