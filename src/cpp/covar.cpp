@@ -1073,13 +1073,15 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
       members.clear();
       for (int64_t i = 0; i < n; ++i)
         if (group[off + i] >= 0) members.push_back(static_cast<int32_t>(i));
-      std::sort(members.begin(), members.end(), [&](int32_t a, int32_t b) {
+      const auto before = [&](int32_t a, int32_t b) {
         const int64_t x = off + a, y = off + b;
         if (group[x] != group[y]) return group[x] < group[y];
         if (position[x] != position[y]) return position[x] < position[y];
         if (reach[x] != reach[y]) return reach[x] < reach[y];
         return a < b;
-      });
+      };
+      if (!std::is_sorted(members.begin(), members.end(), before))
+        std::sort(members.begin(), members.end(), before);
       rank.assign(n, -1);
       for (std::size_t k = 0; k < members.size(); ++k) {
         const int64_t x = off + members[k];
