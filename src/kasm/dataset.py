@@ -259,6 +259,46 @@ class Dataset:
         """Float64 gene covariate values in dataset gene order. Read-only."""
         return _numeric_values(self._gene_columns, columns, slice(None), "gene_df")
 
+    def with_variant_columns(self, columns: Mapping[str, object]) -> Dataset:
+        """This dataset with numeric variant columns added or replaced.
+
+        ``columns`` maps each name to one finite number or Boolean per
+        variant, in dataset order; a replaced ``se_col`` must stay positive.
+        The result keeps this dataset's variants, genes, gene table, sample
+        size and LD, and shares its aligned LD once loaded, so it skips the
+        checks and LD alignment of a new ``Dataset``. Simulation replicates
+        and added indicator columns are built this way.
+        """
+        if not isinstance(columns, Mapping) or not columns:
+            raise ValueError("columns must be a non-empty mapping of names to values")
+        added = []
+        for name, values in columns.items():
+            if not isinstance(name, str) or name in INDEX_NAMES:
+                raise ValueError(f"cannot set variant column {name!r}")
+            if name in self._variant_df.columns and name not in self._variant_columns:
+                raise ValueError(f"variant column {name!r} is not numeric")
+            values = np.asarray(values)
+            if values.shape != (self.n_variants,):
+                raise ValueError(
+                    f"variant column {name!r} has shape {values.shape}, "
+                    f"expected {(self.n_variants,)}"
+                )
+            if values.dtype.kind not in "biuf":
+                raise ValueError(f"variant column {name!r} must be numeric")
+            values = np.array(values, dtype=np.float64, copy=True)
+            if not np.isfinite(values).all():
+                raise ValueError(f"variant column {name!r} must be finite")
+            if name == self.se_col and (values <= 0).any():
+                raise ValueError(f"{self.se_col!r} must be positive and finite")
+            added.append(pl.Series(name, values))
+        derived = object.__new__(Dataset)
+        derived.__dict__.update(self.__dict__)
+        derived._variant_df = self._variant_df.with_columns(added)
+        derived._variant_columns = _float_columns(derived._variant_df)
+        derived._ldm_loader = None
+        derived._derived = {}
+        return derived
+
     @property
     def beta(self) -> np.ndarray:
         return self.variant_values(self.beta_col)

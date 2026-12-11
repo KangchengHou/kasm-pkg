@@ -362,6 +362,69 @@ def test_polars_frames_are_independent_snapshots(synthetic_dataset):
         synthetic_dataset.ldm_source = None
 
 
+def test_added_variant_columns_give_the_dataset_a_new_table_would(test_dataset):
+    rng = np.random.default_rng(0)
+    beta = rng.normal(scale=0.01, size=test_dataset.n_variants)
+    flag = rng.random(test_dataset.n_variants) < 0.3
+    blocks = test_dataset._panel_blocks()
+    derived = test_dataset.with_variant_columns({"BETA": beta, "flag": flag})
+    fresh = Dataset(
+        test_dataset.variant_df().with_columns(BETA=beta, flag=flag),
+        gene_df=test_dataset.gene_df(),
+        beta_col="BETA",
+        se_col="SE",
+        sample_size=test_dataset.sample_size,
+        ldm=test_dataset.ldm_source,
+    )
+    assert derived.variant_df().equals(fresh.variant_df())
+    assert derived.gene_df().equals(fresh.gene_df())
+    assert derived.genes == fresh.genes
+    assert derived._panel_blocks() is blocks
+    np.testing.assert_array_equal(derived.beta, beta)
+    assert not derived.variant_values("flag").flags.writeable
+    assert np.shares_memory(
+        derived.variant_values("flag"),
+        derived.variant_df()["flag"].to_numpy(allow_copy=False),
+    )
+    assert "flag" not in test_dataset.variant_df().columns
+    assert not np.array_equal(test_dataset.beta, beta)
+    options = kasm.KernelOptions(maf_col="AF", burden_cols=["constant", "flag"])
+    derived_stats = kasm.Model(derived, options).compute_suffstats().suffstats
+    fresh_stats = kasm.Model(fresh, options).compute_suffstats().suffstats
+    np.testing.assert_array_equal(derived_stats.quadform, fresh_stats.quadform)
+    np.testing.assert_array_equal(derived_stats.pair_trace(), fresh_stats.pair_trace())
+
+
+@pytest.mark.parametrize(
+    ("name", "values", "message"),
+    [
+        ("variant", np.zeros(3), "cannot set variant column"),
+        ("label", np.zeros(3), "is not numeric"),
+        ("score", np.zeros(2), "has shape"),
+        ("score", np.array(["a", "b", "c"]), "must be numeric"),
+        ("score", np.array([0.0, np.nan, 1.0]), "must be finite"),
+        ("se", np.array([0.1, 0.0, 0.1]), "must be positive"),
+    ],
+)
+def test_added_variant_columns_are_checked(name, values, message):
+    dataset = Dataset(
+        pl.DataFrame(
+            {
+                "variant": ["1:1:A:G", "1:2:C:T", "1:3:A:C"],
+                "gene": ["G", "G", "H"],
+                "beta": [0.1, 0.2, 0.3],
+                "se": [0.1, 0.1, 0.1],
+                "label": ["a", "b", "c"],
+            }
+        ),
+        beta_col="beta",
+        se_col="se",
+        sample_size=100.0,
+    )
+    with pytest.raises(ValueError, match=message):
+        dataset.with_variant_columns({name: values})
+
+
 def test_boolean_annotations_are_numeric_dataset_columns(synthetic):
     variants = synthetic.variant_df.with_columns((pl.col("score") > 0.5).alias("flag"))
     genes = synthetic.gene_df.with_columns(

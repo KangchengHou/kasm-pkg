@@ -278,6 +278,12 @@ dataset.n_genes, len(dataset.genes)
    position, reference, and alternate. `sort_variant_df(frame, *by)` sorts by
    optional leading keys, then genomic position; `gene_col="gene"` orders genes
    by their first variant and keeps each gene contiguous.
+5. **New columns.** `dataset.with_variant_columns({name: values})` adds or
+   replaces numeric variant columns, one finite value per variant in dataset
+   order. The result keeps the variants, genes, gene table, sample size, and
+   LD, and shares the aligned LD once loaded, so it skips the checks and LD
+   alignment of a new `Dataset`: use it for simulation replicates and added
+   indicators.
 
 ```python
 kasm.parse_variant_ids(missense_df["variant"].head(2))
@@ -615,6 +621,7 @@ source_fit = kasm.fit_random_effects(
 np.random.seed(0)
 causal_effects = kasm.simulate_burden_effects(source_model, source_fit, n_sim=2)
 betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0])
+replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
 ```
 
 1. `simulate_burden_effects()` draws structured per-gene burden effects,
@@ -627,6 +634,8 @@ betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0
 4. Coefficients transfer between observed-SE and MAF-scaled models as unscaled
    per-allele effects, which does not preserve heritability. Define simulation
    truth from the transported effects.
+5. `with_variant_columns()` gives each replicate a dataset on the source
+   dataset's variants and LD without rebuilding either.
 
 ## Covar: effect concordance
 
@@ -728,17 +737,7 @@ indicator-defined pairs from an existing fit, without refitting.
 ```python
 missense_class = dataset.variant_df()["am.pathogenicity"] > 0.564
 covar_indicator_model = kasm.Model(
-    kasm.Dataset(
-        dataset.variant_df().with_columns(
-            high=missense_class.cast(pl.Float64),
-            other=(~missense_class).cast(pl.Float64),
-        ),
-        gene_df=gene_df,
-        beta_col="BETA",
-        se_col="SE",
-        sample_size=dataset.sample_size,
-        ldm=f"{DATA}/exome.ldm",
-    ),
+    dataset.with_variant_columns({"high": missense_class, "other": ~missense_class}),
     baseline,
 ).compute_suffstats()
 indicator_fit = kasm.fit_random_effects(
