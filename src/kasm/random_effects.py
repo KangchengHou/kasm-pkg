@@ -303,7 +303,7 @@ class RandomFit:
             value = getattr(self, name)
             if value is not None:
                 stored[name] = self._frame_bytes(value)
-        np.savez_compressed(path, **stored)
+        np.savez(path, **stored)
 
     @classmethod
     def load(cls, path) -> RandomFit:

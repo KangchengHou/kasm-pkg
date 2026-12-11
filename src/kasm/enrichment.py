@@ -124,7 +124,7 @@ class EnrichResult:
                 }
             )
         )
-        np.savez_compressed(path, **stored)
+        np.savez(path, **stored)
 
     @classmethod
     def load(cls, path) -> EnrichResult:

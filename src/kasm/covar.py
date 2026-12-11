@@ -42,7 +42,7 @@ class CovarResult:
             raise ValueError("point/jk moments must be finite")
 
     def save(self, path) -> None:
-        np.savez_compressed(
+        np.savez(
             path,
             point=self.point,
             jk=self.jk,

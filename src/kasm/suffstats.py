@@ -792,7 +792,7 @@ class SuffStats:
         )
         _save_maf(payload, self)
         _save_extensions(payload, self)
-        np.savez_compressed(path, **payload)
+        np.savez(path, **payload)
 
     @classmethod
     def load(cls, path) -> SuffStats:
@@ -951,7 +951,7 @@ class JKSuffStats:
         )
         _save_maf(arrays, self)
         _save_extensions(arrays, self)
-        np.savez_compressed(path, **arrays)
+        np.savez(path, **arrays)
 
     @classmethod
     def load(cls, path, *, exclude_genes=None, n_jk_blocks=None):
