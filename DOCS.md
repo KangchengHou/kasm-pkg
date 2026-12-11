@@ -630,7 +630,10 @@ betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0
 A covar kernel selects variant pairs; fitting it measures whether those pairs
 share effects. Define covar kernels inside a kernel group with a module-level
 function that takes one gene's variant table and returns a mapping of names to
-binary, symmetric, zero-diagonal sparse matrices.
+binary, symmetric, zero-diagonal sparse matrices. CSR matrices with float64
+values are read as they are; any other SciPy sparse format or dense array is
+converted once per gene, and duplicate entries are summed. A kernel that fails
+a check raises an error naming its gene.
 
 ```python
 from scipy import sparse
