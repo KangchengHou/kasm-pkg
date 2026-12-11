@@ -1545,11 +1545,17 @@ def compute_jk_suffstats(
             n_blocks=n_jk_blocks,
         )
     else:
+        # A pair is retained where the groups of both its kernels are: mask
+        # one copy of the kept genes' pairs by their pair of groups.
+        groups = gene_group_mask[keep]
+        kernel_groups = np.asarray(layout.kernel_groups, dtype=np.intp)
         upper = np.triu_indices(suffstats.n_kernels)
+        pair_trace = suffstats.pair_trace_upper[keep]
+        pair_trace *= (groups[:, :, None] & groups[:, None, :]).reshape(
+            len(groups), -1
+        )[:, kernel_groups[upper[0]] * groups.shape[1] + kernel_groups[upper[1]]]
         blocks = fitting.annotation_block_sums(
-            suffstats.pair_trace_upper[keep]
-            * kept_mask[:, upper[0]]
-            * kept_mask[:, upper[1]],
+            pair_trace,
             suffstats.trace[keep] * kept_mask,
             suffstats.quadform[keep] * kept_mask,
             annot,
@@ -1670,10 +1676,10 @@ def _aggregate_extensions(suffstats, base, *, gene_annot, gene_group_mask):
                     base.n_jk_blocks,
                 )
             else:
+                pair_rows = pair_rows[keep]
+                pair_rows *= new_gene_kernel_mask[:, :, None] & columns[:, None, :]
                 enrich_ext = fitting.annotation_block_sums(
-                    pair_rows[keep]
-                    * new_gene_kernel_mask[:, :, None]
-                    * columns[:, None, :],
+                    pair_rows,
                     ext.trace[keep] * new_gene_kernel_mask,
                     ext.quadform[keep] * new_gene_kernel_mask,
                     annot,
