@@ -1342,35 +1342,15 @@ def _target_slice(target, g0, g1):
 
 def _covar_suffstats(model, beta_tilde):
     """Covar extensions: each gene's kernels from the caller's function, then
-    each kernel's moments against every gene's scaled LD in one compiled pass."""
+    each kernel's checks and moments against every gene's scaled LD, a chunk
+    of genes at a time, in one compiled pass."""
     if not model.options.extra_covar_kernel_functions():
         return {}, {}
     from kasm import _core
-    from kasm.covar import _covar_extension_inputs
+    from kasm.covar import _checked_covar_kernels, _gene_covar_kernels
 
     dataset, layout = model.dataset, model.layout
-    kernels, covar_groups, with_indep = {}, {}, {}
-    covar_names = None
-    for gene in dataset.genes:
-        emitted = []
-        for name, covar_ext in _covar_extension_inputs(model, gene):
-            emitted.append(name)
-            if covar_names is None:
-                kernels[name] = []
-                covar_groups[name] = covar_ext["kernel_group"]
-                with_indep[name] = covar_ext["with_indep"]
-            elif name not in kernels or covar_groups[name] != covar_ext["kernel_group"]:
-                raise ValueError(
-                    "covar extension names or groups changed between genes"
-                )
-            kernels[name].append(covar_ext["kernel"])
-        if covar_names is None:
-            covar_names = tuple(emitted)
-        elif tuple(emitted) != covar_names:
-            raise ValueError(
-                "extra_covar_kernel_fun must return the same kernel names in the same order for every gene"
-            )
-
+    names, groups, parts = _gene_covar_kernels(model)
     index = KernelIndex.from_layout(layout)
     diagonal_position = {k: p for p, k in enumerate(layout.diagonal_indices)}
     independent = layout.independent_indices
@@ -1386,15 +1366,19 @@ def _covar_suffstats(model, beta_tilde):
             independent_column=[diagonal_position[k] for k in independent],
         ).items()
     }
+    genes = dataset.genes
     n_genes, n_base = dataset.n_genes, layout.n_kernels
     blocks = dataset._panel_blocks()
     scale = model.variant_scale()
     gene_offset = np.asarray(
-        [0, *(dataset.gene_slice(gene).stop for gene in dataset.genes)], dtype=np.int64
+        [0, *(dataset.gene_slice(gene).stop for gene in genes)], dtype=np.int64
     )
     covar_arrays = {}
-    for name in covar_names:
-        added = 2 if with_indep[name] else 1
+    for name, group, name_parts in zip(names, groups, parts, strict=True):
+        options = model.options.kernel_groups[group]
+        with_indep = options["extra_covar_with_indep"]
+        support = dataset.variant_values(options["independent_col"]).astype(bool)
+        added = 2 if with_indep else 1
         width = n_base + added
         out = covar_arrays[name] = {
             "pair_trace": np.empty((n_genes, added, width)),
@@ -1405,34 +1389,30 @@ def _covar_suffstats(model, beta_tilde):
             "pair_counts": np.empty(n_genes, dtype=np.int64),
             "eligible": np.empty(n_genes, dtype=np.uint8),
         }
-        row_counts = np.concatenate([np.diff(k.indptr) for k in kernels[name]])
-        kernel_indptr = np.concatenate(([0], np.cumsum(row_counts))).astype(np.int64)
-        kernel_indices = np.concatenate(
-            [k.indices for k in kernels[name]] or [np.zeros(0)]
-        ).astype(np.int32)
         for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
             rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
+            chunk_offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
+            kernel_indptr, kernel_indices = _checked_covar_kernels(
+                name, name_parts[g0:g1], chunk_offset, genes[g0:g1], support[rows]
+            )
             _core.covar_moments(
                 dict(
                     _sweep_ld(blocks, g0, g1, rows),
                     **positions,
-                    gene_offset=gene_offset[g0 : g1 + 1] - gene_offset[g0],
+                    gene_offset=chunk_offset,
                     scale=np.ascontiguousarray(scale[rows]),
                     beta=np.ascontiguousarray(beta_tilde[rows]),
                     burden=model._design(layout.burden_indices, None, rows).T,
                     diag=model._design(layout.diagonal_indices, None, rows).T,
-                    kernel_indptr=kernel_indptr[rows.start : rows.stop + 1]
-                    - kernel_indptr[rows.start],
-                    kernel_indices=kernel_indices[
-                        kernel_indptr[rows.start] : kernel_indptr[rows.stop]
-                    ],
+                    kernel_indptr=kernel_indptr,
+                    kernel_indices=kernel_indices,
                     n_base=n_base,
-                    with_indep=with_indep[name],
+                    with_indep=with_indep,
                     **{key: value[g0:g1] for key, value in out.items()},
                 )
             )
         out["eligible"] = out["eligible"].astype(bool)
-    return covar_arrays, covar_groups
+    return covar_arrays, dict(zip(names, groups, strict=True))
 
 
 def _normalize_excluded_genes(exclude_genes, genes, kernel_group_names):

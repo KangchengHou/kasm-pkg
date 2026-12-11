@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from types import SimpleNamespace
 
 import numpy as np
@@ -73,7 +74,13 @@ def empty_covar_kernels(frame):
     return {"empty": sparse.csr_matrix((len(frame), len(frame)), dtype=float)}
 
 
-def _covar_model(dataset, *, maf_scaled=False, burden_cols=("constant", "score")):
+def _covar_model(
+    dataset,
+    *,
+    maf_scaled=False,
+    burden_cols=("constant", "score"),
+    kernel_fun=distance_covar_kernels,
+):
     frame = dataset.variant_df().with_columns(
         (pl.col("gene").cum_count().over("gene") - 1)
         .cast(pl.Float64)
@@ -96,7 +103,7 @@ def _covar_model(dataset, *, maf_scaled=False, burden_cols=("constant", "score")
                 "all": {
                     "burden_cols": list(burden_cols),
                     "independent_col": "constant",
-                    "extra_covar_kernel_fun": distance_covar_kernels,
+                    "extra_covar_kernel_fun": kernel_fun,
                 }
             },
             variant_variance_from_maf=maf_scaled,
@@ -195,11 +202,162 @@ def test_random_suffstats_never_materialize_dense_ld(
     )
 
 
-def test_covariance_kernels_must_be_binary():
-    weighted = sparse.csr_matrix([[0.0, 0.5], [0.5, 0.0]])
+def _covar_payload(model):
+    return {
+        name: (
+            extension.trace,
+            extension.quadform,
+            extension.pair_trace,
+            extension.payload.numerator_weights,
+            extension.payload.denominator_weights,
+            extension.payload.n_genes,
+            extension.payload.n_pairs,
+        )
+        for name, extension in model.suffstats.covar_extensions.items()
+    }
 
-    with pytest.raises(ValueError, match="must be binary"):
-        kasm.covar._validate_covar_kernel(weighted, 2, "weighted", "g")
+
+def _split_entries(matrix):
+    """The same kernel as CSR with every entry stored twice as halves, in
+    descending column order."""
+    matrix = sparse.csr_matrix(matrix)
+    indices = np.concatenate(
+        [
+            np.repeat(matrix.indices[start:stop][::-1], 2)
+            for start, stop in zip(matrix.indptr[:-1], matrix.indptr[1:])
+        ]
+    )
+    indptr = np.r_[0, np.cumsum(2 * np.diff(matrix.indptr))]
+    return sparse.csr_matrix(
+        (np.full(len(indices), 0.5), indices, indptr), shape=matrix.shape
+    )
+
+
+FAR_LAYOUTS = {
+    "GENE_A": sparse.coo_matrix,
+    "GENE_B": lambda kernel: kernel.toarray().astype(bool),
+    "GENE_C": sparse.csc_array,
+    "GENE_D": sparse.csr_array,
+    "GENE_E": sparse.coo_array,
+}
+
+
+def mixed_layout_covar_kernels(frame):
+    kernels = distance_covar_kernels(frame)
+    return {
+        "near": _split_entries(kernels["near"]),
+        "far": FAR_LAYOUTS[frame["gene"][0]](kernels["far"]),
+    }
+
+
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 3, 7])
+def test_covar_kernels_in_any_sparse_layout_give_the_same_statistics(
+    synthetic_dataset, monkeypatch, sweep_variants
+):
+    from kasm import suffstats
+
+    reference = _covar_model(synthetic_dataset)
+    reference.compute_suffstats()
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = _covar_model(synthetic_dataset, kernel_fun=mixed_layout_covar_kernels)
+    model.compute_suffstats()
+    expected = _covar_payload(reference)
+    for name, arrays in _covar_payload(model).items():
+        for value, reference_value in zip(arrays, expected[name], strict=True):
+            np.testing.assert_array_equal(value, reference_value)
+
+
+def _adjacent_pairs(n, value=1.0):
+    left = np.arange(n - 1)
+    return sparse.csr_matrix(
+        (
+            np.full(2 * (n - 1), value),
+            (np.r_[left, left + 1], np.r_[left + 1, left]),
+        ),
+        shape=(n, n),
+    )
+
+
+def gene_d_defect_kernels(frame, *, defect):
+    n = len(frame)
+    if frame["gene"][0] != "GENE_D":
+        return {"k": _adjacent_pairs(n)}
+    defects = {
+        "shape": lambda: sparse.csr_matrix((n + 1, n + 1)),
+        "nan": lambda: _adjacent_pairs(n, np.nan),
+        "negative": lambda: _adjacent_pairs(n, -1.0),
+        "weighted": lambda: _adjacent_pairs(n, 0.5),
+        "diagonal": lambda: sparse.identity(n, format="csr"),
+        "one_sided": lambda: sparse.triu(_adjacent_pairs(n)),
+        # SciPy accepts a column index past the matrix without a full check.
+        "past_gene": lambda: sparse.csr_matrix(
+            (np.ones(1), np.array([n]), np.r_[0, np.ones(n, dtype=int)]),
+            shape=(n, n),
+        ),
+    }
+    return {"k": defects[defect]()}
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("shape", "has shape"),
+        ("nan", "must be finite"),
+        ("negative", "must be nonnegative"),
+        ("weighted", "must be binary"),
+        ("diagonal", "must have zero diagonal"),
+        ("one_sided", "must be symmetric"),
+        ("past_gene", "has columns outside"),
+    ],
+)
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 7])
+def test_covar_kernel_checks_name_the_offending_gene(
+    synthetic_dataset_no_ld, monkeypatch, defect, message, sweep_variants
+):
+    from kasm import suffstats
+
+    # Seven variants per chunk place GENE_D second in a later chunk.
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": functools.partial(
+                        gene_d_defect_kernels, defect=defect
+                    ),
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match=f"covar kernel 'all:k' for 'GENE_D' {message}"
+    ):
+        model.compute_suffstats()
+
+
+def renamed_on_gene_c_kernels(frame):
+    name = "other" if frame["gene"][0] == "GENE_C" else "k"
+    return {name: _adjacent_pairs(len(frame))}
+
+
+def test_covar_kernel_names_must_not_change_between_genes(synthetic_dataset_no_ld):
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": renamed_on_gene_c_kernels,
+                }
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="same kernel names in the same order"):
+        model.compute_suffstats()
 
 
 def test_grouped_random_covar_has_aligned_additive_moments(
