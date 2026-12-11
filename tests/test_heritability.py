@@ -779,6 +779,42 @@ def test_score_variants_is_aligned_and_reuses_the_fit(fitted, test_dataset, tmp_
     assert_frame_equal(RandomFit.load(path).score_variants(test_dataset), scores)
 
 
+def test_score_variants_sums_each_variants_kernels_in_runs(
+    fitted, test_dataset, monkeypatch
+):
+    """Scoring a few variants at a time gives every variant the kernel sum of
+    whole design columns, in the same order."""
+    from kasm import random_effects
+
+    fitted.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
+    result = estimate_random_hsq(fitted, exclude_genes=[], n_jk_blocks=2)
+    scores = result.score_variants(test_dataset)
+
+    layout = fitted.layout
+    coefficient = dict(zip(result.kernel_labels, result.kernel_coef, strict=True))
+    burden = fitted.burden_wgts()
+    expected = np.zeros(test_dataset.n_variants)
+    for column, kernel in enumerate(layout.burden_indices):
+        expected += (
+            coefficient[layout.kernel_ids[kernel].label] * burden[:, column] ** 2
+        )
+    assert layout.cross_indices
+    for kernel, (left, right) in zip(
+        layout.cross_indices, layout.cross_pairs, strict=True
+    ):
+        expected += coefficient[layout.kernel_ids[kernel].label] * (
+            2.0 * burden[:, left] * burden[:, right]
+        )
+    diagonal = fitted.diag_kernel_weights()
+    for kernel in layout.independent_indices:
+        position = layout.diagonal_indices.index(kernel)
+        expected += coefficient[layout.kernel_ids[kernel].label] * diagonal[:, position]
+    np.testing.assert_array_equal(scores["effsq"].to_numpy(), expected)
+
+    monkeypatch.setattr(random_effects, "_SCORE_ROWS", 7)
+    assert_frame_equal(result.score_variants(test_dataset), scores)
+
+
 def test_score_variants_does_not_depend_on_declared_bin_order(fitted, test_dataset):
     """Regression: the fit's coefficients must be paired by label, not position.
 

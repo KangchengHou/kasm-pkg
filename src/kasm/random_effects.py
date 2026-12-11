@@ -23,6 +23,9 @@ from kasm import fitting
 from kasm._logging import logger
 from kasm._npz import read_npz
 
+# Variants scored per pass: a run whose kernel columns stay in cache.
+_SCORE_ROWS = 1 << 15
+
 
 @dataclass(frozen=True)
 class RandomFit:
@@ -407,7 +410,6 @@ class RandomFit:
 
         options = KernelOptions.from_recorded(self.kernel_options)
         model = Model(dataset, options)
-        burden_wgts = model.burden_wgts()
         # Match coefficients by label to support reordered MAF bins.
         layout = model.layout
         scoring_indices = (
@@ -422,21 +424,40 @@ class RandomFit:
         if missing:
             raise ValueError(f"this fit has no coefficient for kernels {missing}")
 
-        effsq = np.zeros(burden_wgts.shape[0])
+        def coefficient(kernel):
+            return coefficients[layout.kernel_ids[kernel].label]
 
-        def accumulate(kernel: int, values: np.ndarray) -> None:
-            effsq[:] += coefficients[layout.kernel_ids[kernel].label] * values
-
-        for column, kernel in enumerate(layout.burden_indices):
-            accumulate(kernel, burden_wgts[:, column] ** 2)
-        for kernel, (left, right) in zip(layout.cross_indices, layout.cross_pairs):
-            accumulate(kernel, 2.0 * burden_wgts[:, left] * burden_wgts[:, right])
-        diagonal_wgts = model.diag_kernel_weights()
-        diagonal_position = {
-            index: position for position, index in enumerate(layout.diagonal_indices)
-        }
-        for index in layout.independent_indices:
-            accumulate(index, diagonal_wgts[:, diagonal_position[index]])
+        burden = [coefficient(kernel) for kernel in layout.burden_indices]
+        cross = [
+            (coefficient(kernel), left, right)
+            for kernel, (left, right) in zip(
+                layout.cross_indices, layout.cross_pairs, strict=True
+            )
+        ]
+        independent = [coefficient(kernel) for kernel in layout.independent_indices]
+        # Kernel by kernel, a cache-sized run of variants at a time: each
+        # variant sums its kernels' terms in the same order as whole columns
+        # would, without the full design or a temporary per kernel.
+        n_variants = dataset.n_variants
+        effsq = np.zeros(n_variants)
+        term = np.empty(min(_SCORE_ROWS, n_variants))
+        for start in range(0, n_variants, _SCORE_ROWS):
+            rows = slice(start, min(start + _SCORE_ROWS, n_variants))
+            total, part = effsq[rows], term[: rows.stop - rows.start]
+            weights = model._design(layout.burden_indices, None, rows)
+            for column, value in enumerate(burden):
+                np.square(weights[:, column], out=part)
+                np.multiply(value, part, out=part)
+                np.add(total, part, out=total)
+            for value, left, right in cross:
+                np.multiply(2.0, weights[:, left], out=part)
+                np.multiply(part, weights[:, right], out=part)
+                np.multiply(value, part, out=part)
+                np.add(total, part, out=total)
+            weights = model._design(layout.independent_indices, None, rows)
+            for column, value in enumerate(independent):
+                np.multiply(value, weights[:, column], out=part)
+                np.add(total, part, out=total)
 
         return (
             dataset.variant_df()
