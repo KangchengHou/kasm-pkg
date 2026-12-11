@@ -595,14 +595,25 @@ def _block_eigen(sparse: sps.csr_matrix, vectors):
     position[order] = np.arange(n) - np.repeat(starts, sizes)
     entries = sparse.tocoo()
     entry_size = sizes[labels[entries.row]]
-    by_size = np.argsort(entry_size, kind="stable")
-    bounds = np.searchsorted(entry_size[by_size], np.unique(sizes[sizes > 1]))
-    # A block's slot among the blocks of its size; each size reads only its own.
+    # The blocks of more than one row and their entries, each grouped by
+    # size in their own order, so that each size reads only its own.
+    blocks_by_size = np.flatnonzero(sizes > 1)
+    blocks_by_size = blocks_by_size[np.argsort(sizes[blocks_by_size], kind="stable")]
+    block_sizes, first_block = np.unique(sizes[blocks_by_size], return_index=True)
+    block_bounds = np.append(first_block, len(blocks_by_size))
+    entries_by_size = np.flatnonzero(entry_size > 1)
+    entries_by_size = entries_by_size[
+        np.argsort(entry_size[entries_by_size], kind="stable")
+    ]
+    entry_bounds = np.searchsorted(
+        entry_size[entries_by_size], np.append(block_sizes, sizes.max() + 1)
+    )
+    # A block's slot among the blocks of its size.
     slot = np.empty(len(sizes), dtype=np.intp)
-    for size, first in zip(np.unique(sizes[sizes > 1]), bounds):
-        blocks = np.flatnonzero(sizes == size)
+    for k, size in enumerate(block_sizes):
+        blocks = blocks_by_size[block_bounds[k] : block_bounds[k + 1]]
         slot[blocks] = np.arange(len(blocks))
-        chosen = by_size[first : first + np.count_nonzero(entry_size == size)]
+        chosen = entries_by_size[entry_bounds[k] : entry_bounds[k + 1]]
         rows, cols = entries.row[chosen], entries.col[chosen]
         dense = np.zeros((len(blocks), size, size))
         dense[slot[labels[rows]], position[rows], position[cols]] = entries.data[chosen]
