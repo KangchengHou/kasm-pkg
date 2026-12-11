@@ -326,29 +326,30 @@ def compute_random_covar(
     if not keep.any():
         raise ValueError("no eligible genes for the requested covariance readout")
     annot = model.gene_annot_matrix()
-    heritable = np.isin(fit.kernel_labels, fit.heritable_labels)
-
-    def contract(gene_coef, kernel_coef, selected):
-        eta = (annot @ np.asarray(gene_coef, dtype=float)) * gene_group_mask
-        scales = np.zeros((len(genes), model.n_kernels))
-        scales[:, heritable] = eta[:, kernel_groups[heritable]]
-        return np.einsum(
-            "gk,gks,k->s",
-            scales[selected],
-            projection[selected],
-            np.asarray(kernel_coef, dtype=float),
-        )
-
-    point = contract(fit.gene_coef, fit.kernel_coef, keep)
-    jk = np.stack(
-        [
-            contract(
-                fit.gene_coef_jk[block],
-                fit.kernel_coef_jk[block],
-                keep & ((fit.n_jk_blocks == 1) | (block_of != block)),
-            )
-            for block in range(fit.n_jk_blocks)
-        ]
+    heritable = np.flatnonzero(np.isin(fit.kernel_labels, fit.heritable_labels))
+    groups = kernel_groups[heritable]
+    # Each block's kept genes, summed against every gene annotation, so the
+    # point is the total and a replicate is the total less its block.
+    weighted = projection[:, heritable] * gene_group_mask[:, groups, None]
+    n_blocks = fit.n_jk_blocks
+    sums = np.empty((n_blocks, annot.shape[1], weighted[0].size))
+    for block in range(n_blocks):
+        rows = np.flatnonzero(keep & (block_of == block))
+        sums[block] = annot[rows].T @ weighted[rows].reshape(len(rows), sums.shape[2])
+    sums = sums.reshape(n_blocks, annot.shape[1], *weighted.shape[1:])
+    total = sums.sum(axis=0)
+    delete = total[None] if n_blocks == 1 else total - sums
+    point = np.einsum(
+        "ak,k,aks->s",
+        np.asarray(fit.gene_coef, dtype=float)[:, groups],
+        np.asarray(fit.kernel_coef, dtype=float)[heritable],
+        total,
+    )
+    jk = np.einsum(
+        "bak,bk,baks->bs",
+        np.asarray(fit.gene_coef_jk, dtype=float)[:, :, groups],
+        np.asarray(fit.kernel_coef_jk, dtype=float)[:, heritable],
+        delete,
     )
     return CovarResult(point, jk, int(keep.sum()), int(pair_counts[keep].sum()))
 
