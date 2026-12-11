@@ -27,6 +27,8 @@ struct Grouping {
 // One gene's inputs that every kernel shares, built when the first kernel
 // with pairs in the gene needs them: its aligned LD (row_ptr, col, val), the
 // LD's diagonal delta, whether each row has LD off the diagonal (linked),
+// those rows in order (links) and each row's place among them (link_id, -1
+// for none),
 // the scaled mean md, the designs U and W variant-major, m'U,
 // sum_v W_vk m_v^2, and, a row at a time as kernels reach them, P = R U and
 // Q = (D S D)(W o m).
@@ -34,9 +36,55 @@ struct GeneInputs {
   int n = 0;
   int64_t off = 0;
   bool ready = false;
-  std::vector<int> inv, row_ptr, col;
+  std::vector<int> inv, row_ptr, col, links, link_id;
   std::vector<double> val, delta, md, U, W, aU, wmd2, P, Q;
   std::vector<char> linked, has_p, has_q;
+};
+
+// hi + lo += x, keeping hi + lo exact as a sum of two doubles can.
+inline void add_exact(double& hi, double& lo, double x) {
+  const double sum = hi + x, back = sum - hi;
+  lo += (hi - (sum - back)) + (x - back);
+  hi = sum;
+}
+
+// A gene's LD off the diagonal in a window's member columns: each linked
+// row's entries, the k-th linked row's at [ptr[k], ptr[k + 1]), sorted by
+// their columns' ranks, and the row's running sums as hi + lo, the first j
+// entries of row k at k + ptr[k] + j, so that a row's sum over a range of
+// ranks costs two searches and keeps its precision.
+struct WindowRows {
+  std::vector<int> ptr, rank;
+  std::vector<double> value, hi, lo;
+  std::vector<std::pair<int, double>> row;
+
+  // Linked row k's sum over the members of ranks [from, to).
+  double sum(int k, int from, int to) const {
+    if (from >= to || ptr[k] == ptr[k + 1]) return 0.0;
+    const int* first = rank.data() + ptr[k];
+    const int* last = rank.data() + ptr[k + 1];
+    const int* a = std::lower_bound(first, last, from);
+    const int* b = std::lower_bound(a, last, to);
+    const std::size_t i = static_cast<std::size_t>(a - rank.data()) + k,
+                      j = static_cast<std::size_t>(b - rank.data()) + k;
+    return (hi[j] - hi[i]) + (lo[j] - lo[i]);
+  }
+};
+
+// A window kernel's members in one gene, in the kernel's order (by group,
+// position and reach), with their positions, starts and reaches, each
+// variant's rank in that order (-1 off the members), and each member's
+// pairs as the ranges [l0, l1) before it and [r0, r1) after it in that
+// order; every range end is nondecreasing in rank. rows lists the ranks of
+// the members with LD off the diagonal to other members, in order. Running
+// sums along the order are kept as hi + lo pairs, so that a range's sum
+// keeps its precision however large the running sum grows.
+struct Window {
+  int m = 0;
+  std::vector<int> member, rank, group, l0, l1, r0, r1, rows;
+  std::vector<double> position, start, reach, values, hi, lo, row_hi, row_lo;
+  WindowRows ld;
+  std::vector<double> tree_hi, tree_lo, block_hi, block_lo;
 };
 
 // Per-kernel scratch; KP, KU, ks and kd stay zero outside the kernel in use.
@@ -46,6 +94,7 @@ struct Scratch {
   std::vector<double> KP, KU, kmu, Ak, dpw, ks, kd, member, diag_sums, forms;
   std::vector<char> near_mark;
   Grouping outer, inner;
+  Window window;
 };
 
 // Rows [off, off + n) of a column-major (columns x n_rows) array, variant-major.
@@ -65,13 +114,20 @@ void prepare(const CovarData& d, int g, GeneInputs& in, Scratch& w) {
   align_gene(d.panel, g, n, in.off, in.inv, in.row_ptr, in.col, in.val, in.md);
   in.delta.assign(n, 0.0);
   in.linked.assign(n, 0);
-  for (int i = 0; i < n; ++i)
+  in.links.clear();
+  in.link_id.assign(n, -1);
+  for (int i = 0; i < n; ++i) {
     for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
       if (in.col[t] == i)
         in.delta[i] += in.val[t];
       else
         in.linked[i] = 1;
     }
+    if (in.linked[i]) {
+      in.link_id[i] = static_cast<int>(in.links.size());
+      in.links.push_back(i);
+    }
+  }
   gather(d.burden, B, d.n_rows, n, in.off, in.U);
   gather(d.diag, d.n_diag, d.n_rows, n, in.off, in.W);
   in.aU.assign(B, 0.0);
@@ -250,6 +306,213 @@ double row_square(const Grouping& p, int v) {
   return sum;
 }
 
+// Gene g's window members and each one's ranges: the members of a group
+// form a run, and as position, start and reach do not decrease along it,
+// every range end moves forward with the member.
+void load_window(const CovarKernel& k, int64_t off, int n, Window& win) {
+  win.rank.assign(n, -1);
+  win.member.clear();
+  for (int i = 0; i < n && k.order[off + i] >= 0; ++i) win.member.push_back(k.order[off + i]);
+  const int m = win.m = static_cast<int>(win.member.size());
+  win.group.resize(m);
+  win.position.resize(m);
+  win.start.resize(m);
+  win.reach.resize(m);
+  for (int a = 0; a < m; ++a) {
+    const int64_t x = off + win.member[a];
+    win.rank[win.member[a]] = a;
+    win.group[a] = k.group[x];
+    win.position[a] = k.position[x];
+    win.start[a] = k.start[x];
+    win.reach[a] = k.reach[x];
+  }
+  win.l0.resize(m);
+  win.l1.resize(m);
+  win.r0.resize(m);
+  win.r1.resize(m);
+  for (int g0 = 0, g1; g0 < m; g0 = g1) {
+    for (g1 = g0; g1 < m && win.group[g1] == win.group[g0];) ++g1;
+    // Before a: the members whose reach passes a's position and whose
+    // start does not; after it, those from its start up to its reach.
+    int before = g0, upto = g0, from = g0, to = g0;
+    for (int a = g0; a < g1; ++a) {
+      const double p = win.position[a];
+      while (before < a && win.reach[before] <= p) ++before;
+      while (upto < a && win.start[upto] <= p) ++upto;
+      from = std::max(from, a + 1);
+      while (from < g1 && win.position[from] < win.start[a]) ++from;
+      to = std::max(to, from);
+      while (to < g1 && win.position[to] < win.reach[a]) ++to;
+      win.l0[a] = before;
+      win.l1[a] = std::max(before, upto);
+      win.r0[a] = from;
+      win.r1[a] = to;
+    }
+  }
+}
+
+// Running sums along the window's order of each member's `width` values,
+// rows of `values` by variant: hi + lo after the first a members, at row a.
+void running_sums(const Window& win, const double* values, int width, std::vector<double>& hi,
+                  std::vector<double>& lo) {
+  const std::size_t w = static_cast<std::size_t>(width);
+  hi.assign((win.m + 1) * w, 0.0);
+  lo.assign((win.m + 1) * w, 0.0);
+  for (int a = 0; a < win.m; ++a) {
+    const double* x = values + static_cast<std::size_t>(win.member[a]) * w;
+    const double* h = hi.data() + a * w;
+    const double* l = lo.data() + a * w;
+    double* h1 = hi.data() + (a + 1) * w;
+    double* l1 = lo.data() + (a + 1) * w;
+    for (std::size_t c = 0; c < w; ++c) {
+      h1[c] = h[c];
+      l1[c] = l[c];
+      add_exact(h1[c], l1[c], x[c]);
+    }
+  }
+}
+
+// Column c's sum over the members in [from, to).
+inline double range_sum(const std::vector<double>& hi, const std::vector<double>& lo, int width,
+                        int c, int from, int to) {
+  const std::size_t f = static_cast<std::size_t>(from) * width + c,
+                    t = static_cast<std::size_t>(to) * width + c;
+  return (hi[t] - hi[f]) + (lo[t] - lo[f]);
+}
+
+// Column c's sum over member a's window.
+inline double window_sum(const Window& win, const std::vector<double>& hi,
+                         const std::vector<double>& lo, int width, int c, int a) {
+  return range_sum(hi, lo, width, c, win.l0[a], win.l1[a]) +
+         range_sum(hi, lo, width, c, win.r0[a], win.r1[a]);
+}
+
+// Column c's sum over the members that both a's and b's windows hold.
+double shared_sum(const Window& win, int width, int c, int a, int b) {
+  const int ranges[2][4] = {{win.l0[a], win.l1[a], win.r0[a], win.r1[a]},
+                            {win.l0[b], win.l1[b], win.r0[b], win.r1[b]}};
+  double sum = 0.0;
+  for (int u = 0; u < 4; u += 2)
+    for (int v = 0; v < 4; v += 2) {
+      const int from = std::max(ranges[0][u], ranges[1][v]),
+                to = std::min(ranges[0][u + 1], ranges[1][v + 1]);
+      if (from < to) sum += range_sum(win.hi, win.lo, width, c, from, to);
+    }
+  return sum;
+}
+
+// The window's LD rows: each linked row's entries in member columns by
+// rank, and the members with any.
+void load_window_rows(const GeneInputs& in, Window& win) {
+  WindowRows& ld = win.ld;
+  const int links = static_cast<int>(in.links.size());
+  ld.ptr.resize(links + 1);
+  ld.ptr[0] = 0;
+  ld.rank.clear();
+  ld.value.clear();
+  for (int k = 0; k < links; ++k) {
+    const int v = in.links[k];
+    ld.row.clear();
+    for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) {
+      const int c = in.col[t];
+      if (c != v && win.rank[c] >= 0) ld.row.emplace_back(win.rank[c], in.val[t]);
+    }
+    std::sort(ld.row.begin(), ld.row.end());
+    for (const auto& [r, x] : ld.row) {
+      ld.rank.push_back(r);
+      ld.value.push_back(x);
+    }
+    ld.ptr[k + 1] = static_cast<int>(ld.rank.size());
+  }
+  ld.hi.assign(ld.rank.size() + links, 0.0);
+  ld.lo.assign(ld.rank.size() + links, 0.0);
+  for (int k = 0; k < links; ++k)
+    for (int t = ld.ptr[k]; t < ld.ptr[k + 1]; ++t) {
+      const std::size_t j = static_cast<std::size_t>(t) + k;
+      ld.hi[j + 1] = ld.hi[j];
+      ld.lo[j + 1] = ld.lo[j];
+      add_exact(ld.hi[j + 1], ld.lo[j + 1], ld.value[t]);
+    }
+  win.rows.clear();
+  for (int a = 0; a < win.m; ++a) {
+    const int k = in.link_id[win.member[a]];
+    if (k >= 0 && ld.ptr[k] < ld.ptr[k + 1]) win.rows.push_back(a);
+  }
+}
+
+// Linked row k's sum over member a's window, (O W)_va for O the LD off the
+// diagonal and v the row.
+inline double window_row(const Window& win, int k, int a) {
+  return win.ld.sum(k, win.l0[a], win.l1[a]) + win.ld.sum(k, win.r0[a], win.r1[a]);
+}
+
+// tr(W O W O), for O the LD off the diagonal: the sum over O's entries
+// (y, x) of O_yx times O's sum over the block W(y) x W(x) of rows and
+// columns. A block's sum is a difference of sums over the rows before a
+// rank, which one sweep over the members' rows takes as it adds each to a
+// Fenwick tree over the columns: as the windows' range ends do not
+// decrease with rank, each row's entries are reached once per range end.
+// All sums are kept as hi + lo.
+double window_square(const GeneInputs& in, Window& win) {
+  const WindowRows& ld = win.ld;
+  const std::vector<int>& rows = win.rows;
+  const std::size_t n_rows = rows.size();
+  const int m = win.m;
+  win.tree_hi.assign(m + 1, 0.0);
+  win.tree_lo.assign(m + 1, 0.0);
+  win.block_hi.assign(ld.rank.size(), 0.0);
+  win.block_lo.assign(ld.rank.size(), 0.0);
+  // hi + lo += sign times the sum over the columns of ranks below k.
+  auto prefix = [&](int k, double sign, double& hi, double& lo) {
+    for (; k > 0; k -= k & -k) {
+      add_exact(hi, lo, sign * win.tree_hi[k]);
+      lo += sign * win.tree_lo[k];
+    }
+  };
+  const std::vector<int>* ends[4] = {&win.l0, &win.l1, &win.r0, &win.r1};
+  std::size_t next[4] = {0, 0, 0, 0};
+  for (std::size_t i = 0;; ++i) {
+    // The rows of ranks below a are in the tree: take the sums for the
+    // windows' row ranges that start (less) or end (plus) at or before a.
+    const int a = i < n_rows ? rows[i] : m;
+    for (int s = 0; s < 4; ++s) {
+      const std::vector<int>& end = *ends[s];
+      const std::vector<int>& other = *ends[s ^ 1];
+      const double sign = s & 1 ? 1.0 : -1.0;
+      for (; next[s] < n_rows && end[rows[next[s]]] <= a; ++next[s]) {
+        const int ry = rows[next[s]];
+        if (end[ry] == other[ry]) continue;
+        const int y = in.link_id[win.member[ry]];
+        for (int t = ld.ptr[y]; t < ld.ptr[y + 1]; ++t) {
+          const int rx = ld.rank[t];
+          double& hi = win.block_hi[t];
+          double& lo = win.block_lo[t];
+          if (win.l0[rx] < win.l1[rx]) {
+            prefix(win.l1[rx], sign, hi, lo);
+            prefix(win.l0[rx], -sign, hi, lo);
+          }
+          if (win.r0[rx] < win.r1[rx]) {
+            prefix(win.r1[rx], sign, hi, lo);
+            prefix(win.r0[rx], -sign, hi, lo);
+          }
+        }
+      }
+    }
+    if (i == n_rows) break;
+    const int u = in.link_id[win.member[a]];
+    for (int t = ld.ptr[u]; t < ld.ptr[u + 1]; ++t)
+      for (int k = ld.rank[t] + 1; k <= m; k += k & -k)
+        add_exact(win.tree_hi[k], win.tree_lo[k], ld.value[t]);
+  }
+  double square = 0.0;
+  for (const int a : rows) {
+    const int y = in.link_id[win.member[a]];
+    for (int t = ld.ptr[y]; t < ld.ptr[y + 1]; ++t)
+      square += ld.value[t] * (win.block_hi[t] + win.block_lo[t]);
+  }
+  return square;
+}
+
 void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneInputs& in,
                     Scratch& w) {
   const int B = d.n_burden, nd = d.n_diag, nb = d.n_base;
@@ -271,13 +534,23 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   // A grouped gene's K is C - (its stored rows) for C the outer grouping's
   // complete kernel or, split by an inner grouping that refines it with the
   // same members, the pairs of an outer group that are apart in the inner
-  // one: C = A A' - A2 A2'. Every moment of C costs a pass over the LD.
+  // one: C = A A' - A2 A2'. Every moment of C costs a pass over the LD. A
+  // window kernel's grouped gene has the window's pairs W in place of C,
+  // whose moments cost a pass over its members and its LD.
   Grouping& outer = w.outer;
   Grouping& inner = w.inner;
-  const bool grouped = kernel.grouped != nullptr && kernel.grouped[g];
+  Window& win = w.window;
+  const bool complete = kernel.grouped != nullptr && kernel.grouped[g];
+  const bool windowed = complete && kernel.order != nullptr;
+  const bool grouped = complete && !windowed;
   bool split = false;
   w.degree.assign(n, 0);
-  if (grouped) {
+  if (windowed) {
+    load_window(kernel, off, n, win);
+    for (int a = 0; a < win.m; ++a)
+      w.degree[win.member[a]] = (win.l1[a] - win.l0[a]) + (win.r1[a] - win.r0[a]);
+    for (int i = 0; i < n; ++i) w.degree[i] -= kp[i + 1] - kp[i];
+  } else if (grouped) {
     count_groups(outer, kernel.group + off, n);
     if (kernel.subgroup != nullptr) {
       count_groups(inner, kernel.subgroup + off, n);
@@ -312,10 +585,10 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   w.sparse_rows.clear();
   for (int i = 0; i < n; ++i)
     if (kp[i + 1] > kp[i]) w.sparse_rows.push_back(i);
-  if (grouped) {
+  if (complete) {
     w.active.clear();
     for (int i = 0; i < n; ++i)
-      if (outer.member(i)) w.active.push_back(i);
+      if (windowed ? win.rank[i] >= 0 : outer.member(i)) w.active.push_back(i);
   } else {
     w.active = w.sparse_rows;
   }
@@ -324,7 +597,7 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   // rows.
   const std::vector<double>& delta = in.delta;
   w.kmu.assign(n, 0.0);
-  double mkm = 0.0, bkb = 0.0, diagonal_pair = 0.0;
+  double mkm = 0.0, bkb = 0.0, diagonal_pair = 0.0, window_pair = 0.0;
   for (int i : w.sparse_rows) {
     double km = 0.0, kb = 0.0, kd = 0.0;
     for (int64_t t = kp[i]; t < kp[i + 1]; ++t) {
@@ -413,6 +686,31 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     mkm = mcm - mkm;
     bkb = bcb - bkb;
     stored = stored_c - stored;
+  } else if (windowed) {
+    // W v for v = m, b and delta from running sums along the window, less
+    // the stored rows, and tr(W S) from S's entries off the diagonal.
+    win.values.resize(3 * static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      win.values[3 * i] = md[i];
+      win.values[3 * i + 1] = beta[i];
+      win.values[3 * i + 2] = delta[i];
+    }
+    running_sums(win, win.values.data(), 3, win.hi, win.lo);
+    double mwm = 0.0, bwb = 0.0, stored_w = 0.0;
+    window_pair = 0.0;
+    for (int a = 0; a < win.m; ++a) {
+      const int i = win.member[a];
+      const double km = window_sum(win, win.hi, win.lo, 3, 0, a);
+      mwm += md[i] * km;
+      bwb += beta[i] * window_sum(win, win.hi, win.lo, 3, 1, a);
+      window_pair += delta[i] * window_sum(win, win.hi, win.lo, 3, 2, a);
+      w.kmu[i] = km - w.kmu[i];
+    }
+    load_window_rows(in, win);
+    for (const int a : win.rows) stored_w += window_row(win, in.link_id[win.member[a]], a);
+    mkm = mwm - mkm;
+    bkb = bwb - bkb;
+    stored = stored_w - stored;
   }
   trace[last] = stored - mkm;
   quad[last] = bkb;
@@ -420,7 +718,7 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
   // A = (D S D) K m. An explicit kernel's K m is zero off its rows, and only
   // its rows of A are read; its diagonal pair weights take the rest from Q.
   w.Ak.assign(n, 0.0);
-  if (grouped) {
+  if (complete) {
     for (int i = 0; i < n; ++i)
       for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) w.Ak[i] += val[t] * w.kmu[col[t]];
   } else {
@@ -462,16 +760,57 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
       }
       w.dpw[v] = scs - w.dpw[v];
     }
+  } else if (windowed) {
+    // With O_xy = S_xy off the diagonal, tr(W S W S) = sum_i delta_i
+    // (W delta)_i + 2 sum_xy O_xy (W diag(delta) W)_xy + tr(W O W O); only
+    // entries between members count.
+    const WindowRows& ld = win.ld;
+    const std::vector<int>& link_id = in.link_id;
+    double wsws = window_pair + window_square(in, win);
+    for (const int a : win.rows) {
+      const int x = link_id[win.member[a]];
+      for (int t = ld.ptr[x]; t < ld.ptr[x + 1]; ++t)
+        wsws += 2.0 * ld.value[t] * shared_sum(win, 3, 2, a, ld.rank[t]);
+    }
+    // tr(W S Ks S) sums (S W S)_uv = delta_u delta_v + delta_u (W O)_uv +
+    // (O W)_uv delta_v + (O W O)_uv over the stored pairs (u, v), all of
+    // which W pairs; over these symmetric pairs the middle terms sum alike,
+    // and only rows u with LD off the diagonal have (O W)_uv.
+    double wsks = diagonal_pair;
+    for (int u : w.sparse_rows) {
+      const int ku = link_id[u];
+      if (ku < 0) continue;
+      for (int64_t s = kp[u]; s < kp[u + 1]; ++s) {
+        const int v = kc[s], kv = link_id[v];
+        wsks += 2.0 * delta[v] * window_row(win, ku, win.rank[v]);
+        if (kv < 0) continue;
+        for (int t = ld.ptr[ku]; t < ld.ptr[ku + 1]; ++t)
+          wsks += ld.value[t] * window_row(win, kv, ld.rank[t]);
+      }
+    }
+    self_pair = wsws - 2.0 * wsks + self_pair;
+    // (S W S)_vv = 2 delta_v (O W)_vv + (O W O)_vv, zero unless S_v has LD
+    // off the diagonal.
+    for (int v = 0; v < n; ++v) {
+      const int k = link_id[v];
+      double sws = 0.0;
+      if (k >= 0) {
+        if (win.rank[v] >= 0) sws = 2.0 * delta[v] * window_row(win, k, win.rank[v]);
+        for (int t = ld.ptr[k]; t < ld.ptr[k + 1]; ++t)
+          sws += ld.value[t] * window_row(win, k, ld.rank[t]);
+      }
+      w.dpw[v] = sws - w.dpw[v];
+    }
   }
   double akk = 0.0;
   for (int i : w.active) akk += w.Ak[i] * w.kmu[i];
   self_pair += -2.0 * akk + mkm * mkm;
   // The diagonal pair weights are dpw_v - 2 m_v A_v + m_v^2 m'K m; dpw is
-  // whole for a grouped kernel and holds only its stored part otherwise.
-  if (grouped)
+  // whole in a grouped gene and holds only its stored part otherwise.
+  if (complete)
     for (int v = 0; v < n; ++v) w.dpw[v] += -2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
   auto pair_weight = [&](int v) {
-    return grouped ? w.dpw[v] : w.dpw[v] - 2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
+    return complete ? w.dpw[v] : w.dpw[v] - 2.0 * md[v] * w.Ak[v] + md[v] * md[v] * mkm;
   };
 
   // P = R U on the rows K pairs, and P'K P for the burden and cross kernels.
@@ -508,6 +847,19 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
         w.KP[at] = (outer.sums[h] - own_p) - w.KP[at];
         w.KU[at] = (outer.sums[h + B] - own_u) - w.KU[at];
       }
+  } else if (windowed) {
+    // W X for X = P and U from running sums along the window, less the
+    // stored rows.
+    std::vector<double>& hi = win.row_hi;
+    std::vector<double>& lo = win.row_lo;
+    for (int pass = 0; pass < 2; ++pass) {
+      running_sums(win, pass ? in.U.data() : in.P.data(), B, hi, lo);
+      std::vector<double>& out = pass ? w.KU : w.KP;
+      for (int a = 0; a < win.m; ++a) {
+        double* row = out.data() + static_cast<std::size_t>(win.member[a]) * B;
+        for (int b = 0; b < B; ++b) row[b] = window_sum(win, hi, lo, B, b, a) - row[b];
+      }
+    }
   }
   // Every burden and cross form P'K P, U'K U and U'diag(degree) U in one
   // pass over the rows K pairs, each summed over them in order; KP and KU
@@ -551,7 +903,7 @@ void kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneIn
     numer[k] = 2.0 * form_u[B + c] / scale;
     denom[k] = 2.0 * form_d[B + c] / scale;
   }
-  if (grouped) {
+  if (complete) {
     for (int k = 0; k < nd; ++k) {
       double sum = 0.0;
       for (int v = 0; v < n; ++v) sum += W(v, k) * w.dpw[v];
@@ -643,16 +995,21 @@ void covar_moments(const CovarData& data) {
 KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const KernelRows& pairs,
                                  const KernelRows* minus, const uint8_t* support,
                                  const uint8_t* grouped, const int32_t* group,
-                                 const int32_t* subgroup, std::vector<int64_t>& out_indptr,
-                                 std::vector<int32_t>& out_indices) {
+                                 const int32_t* subgroup, const double* position,
+                                 const double* start, const double* reach,
+                                 std::vector<int64_t>& out_indptr,
+                                 std::vector<int32_t>& out_indices, std::vector<int32_t>& out_order) {
   const int64_t rows = gene_offset[n_genes];
   int64_t stored = pairs.offset(rows) - pairs.offset(0);
   if (minus != nullptr) stored += minus->offset(rows) - minus->offset(0);
   out_indptr.assign(static_cast<std::size_t>(rows) + 1, 0);
   out_indices.clear();
   out_indices.reserve(static_cast<std::size_t>(stored));
+  const bool window = position != nullptr;
+  out_order.assign(window ? static_cast<std::size_t>(rows) : 0, -1);
   std::vector<std::pair<int64_t, double>> entries;
   std::vector<int64_t> cursor;
+  std::vector<int32_t> members, rank;
   for (int g = 0; g < n_genes; ++g) {
     const int64_t off = gene_offset[g], n = gene_offset[g + 1] - off;
     const bool is_grouped = grouped != nullptr && grouped[g];
@@ -660,6 +1017,37 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
     const KernelRows& kernel = is_grouped ? *minus : pairs;
     const KernelRows* empty = is_grouped ? &pairs : minus;
     const int misplaced = is_grouped ? kPairsInGroups : kOutsideGroups;
+    const bool windowed = window && is_grouped;
+    if (windowed) {
+      // The members by group, position and reach, which must not decrease
+      // along a group, and each one's rank in that order.
+      members.clear();
+      for (int64_t i = 0; i < n; ++i)
+        if (group[off + i] >= 0) members.push_back(static_cast<int32_t>(i));
+      std::sort(members.begin(), members.end(), [&](int32_t a, int32_t b) {
+        const int64_t x = off + a, y = off + b;
+        if (group[x] != group[y]) return group[x] < group[y];
+        if (position[x] != position[y]) return position[x] < position[y];
+        if (reach[x] != reach[y]) return reach[x] < reach[y];
+        return a < b;
+      });
+      rank.assign(n, -1);
+      for (std::size_t k = 0; k < members.size(); ++k) {
+        const int64_t x = off + members[k];
+        if (k > 0 && group[off + members[k - 1]] == group[x] && reach[x] < reach[off + members[k - 1]])
+          return {kWindowOrder, x};
+        rank[members[k]] = static_cast<int32_t>(k);
+        out_order[off + k] = members[k];
+      }
+    }
+    // Whether the window pairs the gene's variants x and y.
+    auto in_window = [&](int64_t x, int64_t y) {
+      int64_t a = rank[x], b = rank[y];
+      if (a < 0 || b < 0 || group[off + x] != group[off + y]) return false;
+      if (a > b) std::swap(a, b);
+      const int64_t u = off + members[a], v = off + members[b];
+      return position[v] >= start[u] && position[v] < reach[u];
+    };
     for (int64_t i = 0; i < n; ++i) {
       const int64_t r = off + i, begin = kernel.offset(r), end = kernel.offset(r + 1);
       if (is_grouped && group[r] >= 0 && !support[r]) return {kOutsideSupport, r};
@@ -677,10 +1065,13 @@ KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const 
         if (value != 1.0) return int{kNotBinary};
         if (column == i) return int{kOnDiagonal};
         if (!support[r]) return int{kOutsideSupport};
-        if (is_grouped && (group[r] < 0 || group[off + column] != group[r] ||
-                           (subgroup != nullptr && subgroup[r] >= 0 &&
-                            subgroup[off + column] == subgroup[r])))
+        if (windowed) {
+          if (!in_window(i, column)) return int{kOutsideWindow};
+        } else if (is_grouped && (group[r] < 0 || group[off + column] != group[r] ||
+                                  (subgroup != nullptr && subgroup[r] >= 0 &&
+                                   subgroup[off + column] == subgroup[r]))) {
           return int{kOutsideGroups};
+        }
         out_indices.push_back(static_cast<int32_t>(column));
         return int{kKernelValid};
       };

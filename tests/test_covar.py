@@ -442,6 +442,289 @@ def test_group_pairs_match_the_explicit_pairs_they_stand_for(
             np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-12 * scale)
 
 
+def _explicit_window(kernel):
+    """The explicit pairs a WindowPairs stands for."""
+    codes = np.asarray(kernel.groups)
+    if codes.dtype == bool:
+        codes = np.where(codes, 0, -1)
+    position = np.asarray(kernel.position, dtype=float)
+    high = np.broadcast_to(np.asarray(kernel.high, dtype=float), position.shape)
+    p, q = position[:, None], position[None, :]
+    lower_high = np.where(p <= q, high[:, None], high[None, :])
+    distance = np.abs(p - q)
+    pairs = _within_groups(codes) & (distance >= kernel.low) & (distance < lower_high)
+    pairs = pairs.astype(float)
+    if kernel.minus is not None:
+        pairs -= sparse.csr_matrix(kernel.minus).toarray()
+    return sparse.csr_matrix(pairs)
+
+
+def window_covar_kernels(frame, *, explicit, mixed=True):
+    """Distance kernels as WindowPairs, or as the explicit pairs they stand
+    for; mixed, some genes give explicit pairs either way."""
+    n = len(frame)
+    position = frame["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
+    missense = frame["variant_class"].to_numpy() == "missense"
+    exon = np.where(missense, 7 * frame["cds_exon"].cast(pl.Int64).to_numpy() + 3, -1)
+    window = functools.partial(kasm.WindowPairs, position=position)
+    # A band whose reach steps up with position, as overlapping fragments
+    # give; within a step every variant reaches the same point.
+    reach = (position // 40 + 1) * 40 + 60
+    close = np.abs(position[:, None] - position[None, :]) < 25
+    np.fill_diagonal(close, False)
+    kernels = {
+        "near": window(missense, high=30),
+        "mid": window(missense, low=30, high=300),
+        "far": window(
+            np.ones(n, dtype=bool),
+            low=10,
+            minus=sparse.csr_matrix(
+                close & (np.abs(position[:, None] - position[None, :]) >= 10),
+                dtype=float,
+            ),
+        ),
+        "exon_band": window(pl.Series(exon), high=reach - position),
+        # Many variants share a position; in opposite order to the gene's.
+        "codon": kasm.WindowPairs(missense, -(position // 9), high=2.0),
+        "codon_apart": kasm.WindowPairs(missense, position // 9, low=1, high=4),
+        # Variants at one position reach differently far.
+        "codon_band": kasm.WindowPairs(
+            missense, position // 9, high=3 + np.arange(n) % 2
+        ),
+        "nobody": window(np.zeros(n, dtype=bool)),
+    }
+    if explicit or (mixed and n % 5 == 0):
+        kernels = {name: _explicit_window(kernel) for name, kernel in kernels.items()}
+    return kernels
+
+
+def stacked_window_covar_kernels(frame, *, explicit):
+    """window_covar_kernels for every gene at once."""
+    genes = [
+        window_covar_kernels(gene_frame, explicit=explicit, mixed=False)
+        for gene_frame in frame.partition_by("gene", maintain_order=True)
+    ]
+    stacked = {}
+    for name in genes[0]:
+        kernels = [gene[name] for gene in genes]
+        if explicit:
+            stacked[name] = sparse.block_diag(kernels, format="csr")
+            continue
+        sizes = [len(kernel.position) for kernel in kernels]
+        stacked[name] = kasm.WindowPairs(
+            np.concatenate([np.asarray(kernel.groups) for kernel in kernels]),
+            np.concatenate([np.asarray(kernel.position) for kernel in kernels]),
+            low=kernels[0].low,
+            high=np.concatenate(
+                [
+                    np.broadcast_to(np.asarray(kernel.high, dtype=float), size)
+                    for kernel, size in zip(kernels, sizes, strict=True)
+                ]
+            ),
+            minus=None
+            if kernels[0].minus is None
+            else sparse.block_diag([kernel.minus for kernel in kernels], format="csr"),
+        )
+    return stacked
+
+
+@pytest.mark.parametrize("with_indep", [False, True])
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 2000])
+@pytest.mark.parametrize("per_gene", [True, False])
+def test_window_pairs_match_the_explicit_pairs_they_stand_for(
+    test_dataset, monkeypatch, with_indep, sweep_variants, per_gene
+):
+    from kasm import suffstats
+
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    payloads = []
+    for explicit in (True, False):
+        if per_gene:
+            option = "extra_covar_kernel_fun"
+            function = functools.partial(window_covar_kernels, explicit=explicit)
+        else:
+            option = "extra_covar_dataset_kernel_fun"
+            function = functools.partial(
+                stacked_window_covar_kernels, explicit=explicit
+            )
+        model = kasm.Model(
+            test_dataset,
+            kasm.KernelOptions(
+                maf_col="AF",
+                burden_by_maf=False,
+                kernel_groups={
+                    "all": {
+                        "burden_cols": ["constant", "am.pathogenicity", "netsurfp.rsa"],
+                        "independent_col": "constant",
+                        option: function,
+                        "extra_covar_with_indep": with_indep,
+                    }
+                },
+            ),
+        )
+        model.compute_suffstats()
+        payloads.append(_covar_payload(model))
+    expected, actual = payloads
+    assert not expected["all:nobody"][5].any()
+    for name in (
+        "near",
+        "mid",
+        "far",
+        "exon_band",
+        "codon",
+        "codon_apart",
+        "codon_band",
+    ):
+        assert expected[f"all:{name}"][5].any()
+    for name, arrays in expected.items():
+        for value, reference in zip(actual[name], arrays, strict=True):
+            scale = np.max(np.abs(reference), initial=0.0)
+            np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-12 * scale)
+
+
+def spread_window_kernels(frame, *, explicit):
+    # Each gene's first two variants sit far from the rest and each other.
+    index = np.arange(len(frame))
+    position = np.where(index < 2, -1e6 * (index + 1), index)
+    kernel = kasm.WindowPairs(np.ones(len(frame), dtype=bool), position, high=2)
+    return {"near": _explicit_window(kernel) if explicit else kernel}
+
+
+def test_window_pairs_sum_values_of_any_size_precisely(test_dataset):
+    """A window's sums run along its members: a gene's first members' 1e12
+    burden weights, which pair with nothing, leave the others' sums whole."""
+    frame = test_dataset.variant_df()
+    rank = frame.select(pl.int_range(pl.len()).over("gene")).to_series().to_numpy()
+    dataset = kasm.Dataset(
+        frame.with_columns(
+            spread=pl.Series(np.where(rank < 2, 1e12 * np.pi, 1 / (3 + rank)))
+        ),
+        gene_df=test_dataset.gene_df(),
+        beta_col=test_dataset.beta_col,
+        se_col=test_dataset.se_col,
+        sample_size=test_dataset.sample_size,
+        ldm=test_dataset.ldm_source,
+    )
+    payloads = []
+    for explicit in (True, False):
+        model = kasm.Model(
+            dataset,
+            kasm.KernelOptions(
+                maf_col="AF",
+                burden_by_maf=False,
+                kernel_groups={
+                    "all": {
+                        "burden_cols": ["constant", "spread"],
+                        "independent_col": "constant",
+                        "extra_covar_kernel_fun": functools.partial(
+                            spread_window_kernels, explicit=explicit
+                        ),
+                    }
+                },
+            ),
+        )
+        model.compute_suffstats()
+        payloads.append(_covar_payload(model)["all:near"])
+    for value, reference in zip(*payloads[::-1], strict=True):
+        np.testing.assert_allclose(value, reference, rtol=1e-12)
+
+
+def gene_d_window_defect_kernels(frame, *, defect):
+    n = len(frame)
+    everyone, index = np.ones(n, dtype=bool), np.arange(n)
+    if frame["gene"][0] != "GENE_D":
+        return {"k": kasm.WindowPairs(everyone, index)}
+    defects = {
+        "groups_shape": lambda: kasm.WindowPairs(np.ones(n + 1, dtype=bool), index),
+        "position_shape": lambda: kasm.WindowPairs(everyone, np.arange(n + 1)),
+        "position_dtype": lambda: kasm.WindowPairs(everyone, index.astype(str)),
+        "position_nan": lambda: kasm.WindowPairs(
+            everyone, np.where(index == 1, np.nan, index)
+        ),
+        "low": lambda: kasm.WindowPairs(everyone, index, low=-1),
+        "low_shape": lambda: kasm.WindowPairs(everyone, index, low=np.zeros(n)),
+        "high": lambda: kasm.WindowPairs(everyone, index, low=2, high=2),
+        "high_shape": lambda: kasm.WindowPairs(everyone, index, high=np.ones(n + 1)),
+        "outside": lambda: kasm.WindowPairs(
+            everyone, index, low=2, minus=_adjacent_pairs(n)
+        ),
+        "order": lambda: kasm.WindowPairs(
+            everyone, index, high=np.where(index == 0, 10.0, 1.0)
+        ),
+        "weighted": lambda: kasm.WindowPairs(
+            everyone, index, minus=_adjacent_pairs(n, 0.5)
+        ),
+    }
+    return {"k": defects[defect]()}
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("groups_shape", "has groups of shape"),
+        ("position_shape", "has position of shape"),
+        ("position_dtype", "must have numeric position"),
+        ("position_nan", "must have finite positions for its members"),
+        ("low", "must have a finite nonnegative low"),
+        ("low_shape", "must have a finite nonnegative low"),
+        ("high", "must have high greater than low for its members"),
+        ("high_shape", "has high of shape"),
+        ("outside", "has minus pairs that its window does not pair"),
+        ("order", "must have position \\+ high nondecreasing in position"),
+        ("weighted", "must be binary"),
+    ],
+)
+def test_window_pairs_checks_name_the_offending_gene(
+    synthetic_dataset_no_ld, defect, message
+):
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": functools.partial(
+                        gene_d_window_defect_kernels, defect=defect
+                    ),
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match=f"covar kernel 'all:k' for 'GENE_D' {message}"
+    ):
+        model.compute_suffstats()
+
+
+def group_or_window_kernels(frame):
+    everyone = np.ones(len(frame), dtype=bool)
+    if frame["gene"][0] == "GENE_D":
+        return {"k": kasm.GroupPairs(everyone)}
+    return {"k": kasm.WindowPairs(everyone, np.arange(len(frame)))}
+
+
+def test_a_kernel_is_not_a_group_and_a_window_kernel(synthetic_dataset_no_ld):
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": group_or_window_kernels,
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError,
+        match="covar kernel 'all:k' cannot be a GroupPairs for some genes and a "
+        "WindowPairs for others",
+    ):
+        model.compute_suffstats()
+
+
 def gene_d_group_defect_kernels(frame, *, defect):
     n = len(frame)
     if frame["gene"][0] != "GENE_D":

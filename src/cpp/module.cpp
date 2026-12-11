@@ -6,6 +6,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -448,6 +449,47 @@ kasm::CovarKernel covar_kernel(const nb::dict& k, const kasm::CovarData& data) {
       owner[sub[i]] = group[i];
     }
   }
+  // A window kernel: its grouped genes' members, each once and then -1,
+  // in order of group and position with reach nondecreasing along a group.
+  kernel.position = sized<Doubles>(k, "kernel_position", rows, true);
+  kernel.start = sized<Doubles>(k, "kernel_start", rows, kernel.position == nullptr);
+  kernel.reach = sized<Doubles>(k, "kernel_reach", rows, kernel.position == nullptr);
+  kernel.order = sized<Int32s>(k, "kernel_order", rows, kernel.position == nullptr);
+  if (kernel.position == nullptr) {
+    if (kernel.start != nullptr || kernel.reach != nullptr || kernel.order != nullptr)
+      throw std::invalid_argument("covar kernel windows need positions");
+    return kernel;
+  }
+  if (kernel.grouped == nullptr || kernel.subgroup != nullptr)
+    throw std::invalid_argument("covar kernel windows need groups and no subgroups");
+  std::vector<char> seen;
+  for (std::size_t g = 0; g < genes; ++g) {
+    const std::int64_t off = data.gene_offset[g], n = data.gene_offset[g + 1] - off;
+    const std::int32_t* order = kernel.order + off;
+    std::int64_t members = 0;
+    for (std::int64_t i = 0; kernel.grouped[g] && i < n; ++i) members += kernel.group[off + i] >= 0;
+    seen.assign(n, 0);
+    for (std::int64_t k = 0; k < n; ++k) {
+      if (k >= members || !kernel.grouped[g]) {
+        if (order[k] != -1) throw std::invalid_argument("covar kernel window order out of range");
+        continue;
+      }
+      const std::int32_t x = order[k];
+      if (x < 0 || x >= n || seen[x] || kernel.group[off + x] < 0)
+        throw std::invalid_argument("covar kernel window order out of range");
+      seen[x] = 1;
+      const double p = kernel.position[off + x], start = kernel.start[off + x],
+                   reach = kernel.reach[off + x];
+      if (!std::isfinite(p) || !std::isfinite(start) || std::isnan(reach))
+        throw std::invalid_argument("covar kernel window positions must be finite");
+      if (k == 0) continue;
+      const std::int64_t y = off + order[k - 1];
+      if (kernel.group[y] > kernel.group[off + x] ||
+          (kernel.group[y] == kernel.group[off + x] &&
+           (kernel.position[y] > p || kernel.start[y] > start || kernel.reach[y] > reach)))
+        throw std::invalid_argument("covar kernel window order is not sorted");
+    }
+  }
   return kernel;
 }
 
@@ -527,11 +569,6 @@ void dense_ldm(nb::dict d, Writable out) {
   }
 }
 
-// One covar kernel's canonical pattern over consecutive genes, from each
-// gene's (indptr, indices, data) CSR arrays as given: (indptr, gene-local
-// indices, failure, row), where failure is 0 or the first check a row fails.
-// minus (genes) and group (rows), both or neither, mark grouped genes, and
-// subgroup (rows) splits some of them.
 // A CSR triple (indptr, indices, data) over `rows` rows: 32- or 64-bit
 // offsets into 32- or 64-bit columns counted from first_column, and the
 // values. views holds the arrays the rows point into.
@@ -578,13 +615,18 @@ kasm::KernelRows kernel_rows(nb::handle csr, std::size_t rows, std::int64_t firs
   return kernel;
 }
 
-// One covar kernel over consecutive genes: its pairs and, for a grouped
-// kernel, its minus pairs, both CSR triples over the genes' rows with
-// columns counted from first_column; grouped (genes) and group (rows) mark
-// a grouped kernel, and subgroup (rows) splits it.
+// One covar kernel's canonical pattern over consecutive genes: its pairs
+// and, for a grouped kernel, its minus pairs, both CSR triples over the
+// genes' rows with columns counted from first_column; grouped (genes) and
+// group (rows) mark a grouped kernel, subgroup (rows) splits it, and
+// position, start and reach (rows) make it a window kernel. Returns
+// (indptr, gene-local indices, the window's member order or None, failure,
+// row), where failure is 0 or the first check a row fails.
 nb::tuple covar_kernel_pattern(Ints gene_offset, nb::handle pairs, std::int64_t first_column,
                                Bytes support, nb::handle minus, std::optional<Bytes> grouped,
-                               std::optional<Int32s> group, std::optional<Int32s> subgroup) {
+                               std::optional<Int32s> group, std::optional<Int32s> subgroup,
+                               std::optional<Doubles> position, std::optional<Doubles> start,
+                               std::optional<Doubles> reach) {
   if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
     throw std::invalid_argument("invalid gene offsets");
   const std::size_t genes = gene_offset.size() - 1;
@@ -598,23 +640,40 @@ nb::tuple covar_kernel_pattern(Ints gene_offset, nb::handle pairs, std::int64_t 
       (subgroup && !grouped) || (grouped && (grouped->size() != genes || group->size() != rows)) ||
       (subgroup && subgroup->size() != rows))
     throw std::invalid_argument("covar kernel groups must cover every gene");
+  if (position.has_value() != start.has_value() || position.has_value() != reach.has_value() ||
+      (position && (!grouped || subgroup || position->size() != rows || start->size() != rows ||
+                    reach->size() != rows)))
+    throw std::invalid_argument("covar kernel windows must cover every row of a grouped kernel");
+  // A window's members are sorted by position and reach, which must be
+  // numbers.
+  for (std::size_t g = 0; position && g < genes; ++g) {
+    if (!grouped->data()[g]) continue;
+    for (std::int64_t r = gene_offset.data()[g]; r < gene_offset.data()[g + 1]; ++r)
+      if (group->data()[r] >= 0 &&
+          (!std::isfinite(position->data()[r]) || !std::isfinite(start->data()[r]) ||
+           std::isnan(reach->data()[r])))
+        throw std::invalid_argument("covar kernel window positions must be finite");
+  }
   CsrViews pair_views, minus_views;
   const kasm::KernelRows pair_rows = kernel_rows(pairs, rows, first_column, pair_views);
   std::optional<kasm::KernelRows> minus_rows;
   if (!minus.is_none()) minus_rows = kernel_rows(minus, rows, first_column, minus_views);
   std::vector<std::int64_t> out_indptr;
-  std::vector<std::int32_t> out_indices;
+  std::vector<std::int32_t> out_indices, out_order;
   kasm::KernelCheck check;
   {
     nb::gil_scoped_release release;
     check = kasm::covar_kernel_pattern(
         static_cast<int>(genes), gene_offset.data(), pair_rows,
         minus_rows ? &*minus_rows : nullptr, support.data(), grouped ? grouped->data() : nullptr,
-        group ? group->data() : nullptr, subgroup ? subgroup->data() : nullptr, out_indptr,
-        out_indices);
+        group ? group->data() : nullptr, subgroup ? subgroup->data() : nullptr,
+        position ? position->data() : nullptr, start ? start->data() : nullptr,
+        reach ? reach->data() : nullptr, out_indptr, out_indices, out_order);
   }
+  nb::object order = nb::none();
+  if (position) order = nb::cast(owned_vector(std::move(out_order)));
   return nb::make_tuple(owned_vector(std::move(out_indptr)), owned_vector(std::move(out_indices)),
-                        check.failure, check.row);
+                        order, check.failure, check.row);
 }
 
 // Per listed gene, c' R+ c and the rank of R+ for R = diag(d) - z z' on the
@@ -879,7 +938,8 @@ NB_MODULE(_core, m) {
   m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("pairs"),
         nb::arg("first_column"), nb::arg("support"), nb::arg("minus") = nb::none(),
         nb::arg("grouped") = nb::none(), nb::arg("group") = nb::none(),
-        nb::arg("subgroup") = nb::none(),
+        nb::arg("subgroup") = nb::none(), nb::arg("position") = nb::none(),
+        nb::arg("start") = nb::none(), nb::arg("reach") = nb::none(),
         "One covar kernel's canonical pattern over consecutive genes, with its first failure.");
   m.def("rank_one_pinv_quadforms", &rank_one_pinv_quadforms, nb::arg("d"), nb::arg("z"),
         nb::arg("c"), nb::arg("gene_offset"), nb::arg("genes"), nb::arg("rtol"),

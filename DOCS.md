@@ -644,11 +644,11 @@ A covar kernel selects variant pairs; fitting it measures whether those pairs
 share effects. Define covar kernels inside a kernel group with a module-level
 function, `extra_covar_kernel_fun`, that takes one gene's variant table and
 returns a mapping of names to binary, symmetric, zero-diagonal sparse
-matrices, or to `kasm.GroupPairs` (below). With many genes, give every gene's
-kernels in one call instead (below). CSR matrices with float64 values are read
-as they are; any other SciPy sparse format or dense array is converted once,
-and duplicate entries are summed. A kernel that fails a check raises an error
-naming its gene.
+matrices, or to `kasm.GroupPairs` or `kasm.WindowPairs` (below). With many
+genes, give every gene's kernels in one call instead (below). CSR matrices with
+float64 values are read as they are; any other SciPy sparse format or dense
+array is converted once, and duplicate entries are summed. A kernel that fails
+a check raises an error naming its gene.
 
 ```python
 from scipy import sparse
@@ -782,6 +782,59 @@ dataset_covar_model = kasm.Model(
 ).compute_suffstats()
 ```
 
+### Kernels of pairs within a distance
+
+A kernel that pairs the variants of a group lying within a distance of each
+other, such as every two missense variants 45 or more base pairs apart, also has
+too many pairs to list. Return `kasm.WindowPairs(groups, position, low=0,
+high=inf, minus=None)` for it instead: it pairs every two variants of the gene
+that share a group, at positions `p <= q` with `low <= q - p < high`, less the
+pairs in `minus`. `groups` and `minus` are as in `kasm.GroupPairs`, and
+`position` holds one number per variant, finite for the group members. `low`
+is a finite nonnegative number; `high` is a number or one per variant, taken at
+`p`, greater than `low` for the members and possibly infinite, and `position +
+high` must not decrease with position along a group. Variants at one position
+pair when `low` is 0. Its moments cost one pass over the gene's members, its LD
+and its minus pairs, however many pairs the window holds. From
+`extra_covar_dataset_kernel_fun` it holds one value per variant of the dataset;
+from `extra_covar_kernel_fun`, a gene may return a sparse matrix for a kernel
+that other genes return as a `kasm.WindowPairs`, but not a `kasm.GroupPairs`.
+
+```python
+def distance_pairs(variant_df):
+    position = variant_df["variant"].str.split(":").list.get(1).cast(pl.Int64)
+    missense = variant_df["variant_class"] == "missense"
+    return {
+        "near": kasm.WindowPairs(missense, position, low=1, high=45),
+        "far": kasm.WindowPairs(missense, position, low=45),
+    }
+
+
+window_covar_model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        gene_annot_cols=OEBINS,
+        kernel_groups={
+            "missense": {
+                "burden_cols": ["constant", "am.pathogenicity"],
+                "independent_col": "constant",
+                "extra_covar_dataset_kernel_fun": distance_pairs,
+            }
+        },
+    ),
+).compute_suffstats()
+_, far = kasm.fit_random_effects(
+    window_covar_model,
+    exclude_genes=signif_genes,
+    n_jk_blocks=10,
+    extra_covar_kernel="missense:far",
+    init_gene_coef=base_fit.gene_coef_dict,
+    fix_gene_coef=True,
+)
+```
+
+`near` holds the pairs that `near_pairs` lists, since positions are integers.
+
 ### Concordance from a baseline fit
 
 `compute_random_covar(model, fit, ...)` reads covariance moments for
@@ -905,5 +958,5 @@ burden_scale = reloaded.gene_scale(model, burden_col="constant")
 | `EnrichResult`, `pool_enrichment` | enrichment moments and pooling | [Enrichment](#enrichment) |
 | `combine_random_hsq` | sum joint random fits | [Multi-model](#multi-model-fitting) |
 | `simulate_burden_effects`, `simulate_sumstats` | simulation | [Simulation](#simulation) |
-| `CovarResult`, `compute_random_covar`, `covar` | effect concordance | [Covar](#covar-effect-concordance) |
+| `CovarResult`, `GroupPairs`, `WindowPairs`, `compute_random_covar`, `covar` | effect concordance | [Covar](#covar-effect-concordance) |
 | `configure_logging`, `logger` | logging | [Logging](#logging) |

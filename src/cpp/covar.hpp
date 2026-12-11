@@ -12,7 +12,9 @@
 // variants that share a group less its stored rows, so that near-complete
 // kernels cost a pass over the LD rather than over their pairs. A split
 // grouped gene pairs only the variants of a group that its subgroups keep
-// apart. Every kernel of a gene shares one alignment of its LD and designs.
+// apart, and a window kernel's grouped gene only those whose positions lie
+// within its window of each other. Every kernel of a gene shares one
+// alignment of its LD and designs.
 #pragma once
 
 #include <cstdint>
@@ -35,6 +37,15 @@ struct CovarKernel {
   const uint8_t* grouped = nullptr;
   const int32_t* group = nullptr;
   const int32_t* subgroup = nullptr;
+  // Optional, with groups and no subgroups, for a window kernel (n_rows
+  // each): a grouped gene pairs two variants of a group at positions
+  // p <= q when start <= q < reach of the one at p, the earlier in order.
+  // order lists each grouped gene's members by group, position and reach,
+  // with reach nondecreasing along each group, then -1.
+  const double* position = nullptr;
+  const double* start = nullptr;
+  const double* reach = nullptr;
+  const int32_t* order = nullptr;
   // Gene-major outputs, n_added = 1 + with_indep rows (the added diagonal
   // kernel first, K last) and width = n_base + n_added columns.
   double* pair_trace = nullptr;   // n_added x width
@@ -76,6 +87,8 @@ enum KernelFailure : int {
   kOutsideSupport,
   kOutsideGroups,
   kPairsInGroups,
+  kOutsideWindow,
+  kWindowOrder,
 };
 
 struct KernelCheck {
@@ -114,11 +127,17 @@ struct KernelRows {
 // grouped (n_genes), minus and group (rows), a grouped gene's members must
 // be on supported rows, its minus pairs inside its groups and, with
 // subgroup (rows), apart in its subgroups; it has no pairs, and a gene that
-// is not grouped no minus pairs. Stops at the first failure.
+// is not grouped no minus pairs. A window kernel's (position, start and
+// reach, rows) minus pairs must be inside its window, and the reach of a
+// group's members must not decrease with their position; out_order (rows)
+// then lists each grouped gene's members as CovarKernel's order does. Stops
+// at the first failure.
 KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset, const KernelRows& pairs,
                                  const KernelRows* minus, const uint8_t* support,
                                  const uint8_t* grouped, const int32_t* group,
-                                 const int32_t* subgroup, std::vector<int64_t>& out_indptr,
-                                 std::vector<int32_t>& out_indices);
+                                 const int32_t* subgroup, const double* position,
+                                 const double* start, const double* reach,
+                                 std::vector<int64_t>& out_indptr,
+                                 std::vector<int32_t>& out_indices, std::vector<int32_t>& out_order);
 
 }  // namespace kasm

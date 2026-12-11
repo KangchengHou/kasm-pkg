@@ -1408,11 +1408,12 @@ def _covar_suffstats(model, beta_tilde):
         )
         kernels = []
         for name, group, covar_kernel in zip(names, groups, covar_kernels, strict=True):
-            kernel_indptr, kernel_indices, grouped, kernel_group, subgroup = (
+            kernel_indptr, kernel_indices, grouped, kernel_group, subgroup, window = (
                 _checked_covar_kernels(
                     name, covar_kernel, gene_offset, g0, g1, genes, support[group]
                 )
             )
+            position, start, reach, order = window or (None,) * 4
             kernels.append(
                 dict(
                     kernel_indptr=kernel_indptr,
@@ -1420,6 +1421,10 @@ def _covar_suffstats(model, beta_tilde):
                     kernel_grouped=grouped,
                     kernel_group=kernel_group,
                     kernel_subgroup=subgroup,
+                    kernel_position=position,
+                    kernel_start=start,
+                    kernel_reach=reach,
+                    kernel_order=order,
                     with_indep=model.options.kernel_groups[group][
                         "extra_covar_with_indep"
                     ],
