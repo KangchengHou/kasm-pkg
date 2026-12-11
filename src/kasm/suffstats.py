@@ -1373,18 +1373,19 @@ def _covar_suffstats(model, beta_tilde):
 
     index = KernelIndex.from_layout(layout)
     diagonal_position = {k: p for p, k in enumerate(layout.diagonal_indices)}
-    independent = np.asarray(layout.independent_indices, dtype=np.int64)
-    positions = dict(
-        burden_index=np.asarray(index.burden_indices, dtype=np.int64),
-        cross_left=np.asarray(index.cross_left, dtype=np.int64),
-        cross_right=np.asarray(index.cross_right, dtype=np.int64),
-        cross_index=np.asarray(index.cross_indices, dtype=np.int64),
-        diag_index=np.asarray(index.diag_indices, dtype=np.int64),
-        independent_index=independent,
-        independent_column=np.asarray(
-            [diagonal_position[k] for k in independent], dtype=np.int64
-        ),
-    )
+    independent = layout.independent_indices
+    positions = {
+        key: np.ascontiguousarray(value, dtype=np.int64)
+        for key, value in dict(
+            burden_index=index.burden_indices,
+            cross_left=index.cross_left,
+            cross_right=index.cross_right,
+            cross_index=index.cross_indices,
+            diag_index=index.diag_indices,
+            independent_index=independent,
+            independent_column=[diagonal_position[k] for k in independent],
+        ).items()
+    }
     n_genes, n_base = dataset.n_genes, layout.n_kernels
     blocks = dataset._panel_blocks()
     scale = model.variant_scale()

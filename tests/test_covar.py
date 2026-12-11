@@ -73,7 +73,7 @@ def empty_covar_kernels(frame):
     return {"empty": sparse.csr_matrix((len(frame), len(frame)), dtype=float)}
 
 
-def _covar_model(dataset, *, maf_scaled=False):
+def _covar_model(dataset, *, maf_scaled=False, burden_cols=("constant", "score")):
     frame = dataset.variant_df().with_columns(
         (pl.col("gene").cum_count().over("gene") - 1)
         .cast(pl.Float64)
@@ -94,7 +94,7 @@ def _covar_model(dataset, *, maf_scaled=False):
             burden_by_maf=False,
             kernel_groups={
                 "all": {
-                    "burden_cols": ["constant", "score"],
+                    "burden_cols": list(burden_cols),
                     "independent_col": "constant",
                     "extra_covar_kernel_fun": distance_covar_kernels,
                 }
@@ -121,10 +121,14 @@ def _base_dense_kernels(model, gene):
     return kernels
 
 
-def test_covar_statistics_match_dense_matrix_oracles(
-    synthetic_dataset,
-):
-    model = _covar_model(synthetic_dataset)
+# Three burden columns give several cross kernels, whose positions are
+# strided in the kernel index.
+@pytest.mark.parametrize(
+    "burden_cols",
+    [("constant", "score"), ("constant", "score", "position_coordinate")],
+)
+def test_covar_statistics_match_dense_matrix_oracles(synthetic_dataset, burden_cols):
+    model = _covar_model(synthetic_dataset, burden_cols=burden_cols)
     model.compute_suffstats()
     covar = model.suffstats.covar_extensions
 
