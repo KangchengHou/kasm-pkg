@@ -1,0 +1,521 @@
+// Python bindings for the compiled KASM core.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+#include "burden.hpp"
+#include "fit.hpp"
+#include "linalg.hpp"
+#include "panel.hpp"
+#include "sweep.hpp"
+
+namespace nb = nanobind;
+
+using Doubles = nb::ndarray<const double, nb::c_contig, nb::device::cpu>;
+using Ints = nb::ndarray<const std::int64_t, nb::c_contig, nb::device::cpu>;
+using OutDoubles = nb::ndarray<nb::numpy, double>;
+using Int32s = nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>;
+using Writable = nb::ndarray<double, nb::c_contig, nb::device::cpu>;
+
+namespace {
+
+std::vector<int> to_ints(const Ints& values) {
+  std::vector<int> out(values.size());
+  for (std::size_t i = 0; i < values.size(); ++i) out[i] = static_cast<int>(values.data()[i]);
+  return out;
+}
+
+OutDoubles to_array(std::vector<double> values, std::vector<std::size_t> shape) {
+  auto* owned = new std::vector<double>(std::move(values));
+  nb::capsule owner(owned, [](void* p) noexcept { delete static_cast<std::vector<double>*>(p); });
+  return OutDoubles(owned->data(), shape.size(), shape.data(), owner);
+}
+
+// The caller's own array, without implicit conversion: callers keep raw
+// pointers past the cast, which a converted copy would not outlive.
+template <class Array>
+Array exact(nb::handle value, const char* key) {
+  Array array;
+  if (!nb::try_cast<Array>(value, array, false))
+    throw std::invalid_argument(std::string("array ") + key + " has the wrong dtype or layout");
+  return array;
+}
+
+// The shape the fits read an array in, checked because they index it through
+// raw pointers.
+const double* shaped(const Doubles& array, const char* key, std::vector<std::size_t> shape) {
+  bool ok = array.ndim() == shape.size();
+  for (std::size_t i = 0; ok && i < shape.size(); ++i) ok = array.shape(i) == shape[i];
+  if (!ok) throw std::invalid_argument(std::string("fit array ") + key + " has the wrong shape");
+  return array.data();
+}
+
+// models: list of dicts with totals, blocks and index metadata.
+nb::dict fit_jobs(nb::list models_in, int n_parameters, Ints blocks_in, Doubles starts,
+                  bool fix_gene_coef, int max_iter, double tol) {
+  std::vector<kasm::ModelInput> models;
+  std::vector<nb::object> keep_alive;
+  std::vector<int> blocks = to_ints(blocks_in);
+  std::size_t n_start = 0;
+  for (nb::handle item : models_in) {
+    nb::dict d = nb::borrow<nb::dict>(item);
+    kasm::ModelInput m;
+    auto get = [&](const char* key) {
+      Doubles array = exact<Doubles>(d[key], key);
+      keep_alive.push_back(nb::borrow(d[key]));
+      return array;
+    };
+    Doubles tr1 = get("tr1"), btr0 = get("btr0");
+    if (tr1.ndim() != 2 || btr0.ndim() != 2)
+      throw std::invalid_argument("fit arrays tr1 and btr0 must be matrices");
+    const std::size_t K = tr1.shape(0), A = tr1.shape(1), n_blocks = btr0.shape(0);
+    m.K = static_cast<int>(K);
+    m.A = static_cast<int>(A);
+    m.n_blocks = static_cast<int>(n_blocks);
+    m.pt0 = shaped(get("pt0"), "pt0", {K, K});
+    m.pt1 = shaped(get("pt1"), "pt1", {K, K, A});
+    m.tr0 = shaped(get("tr0"), "tr0", {K});
+    m.tr1 = tr1.data();
+    m.qf0 = shaped(get("qf0"), "qf0", {K});
+    m.qf1 = shaped(get("qf1"), "qf1", {K, A});
+    m.bpt0 = shaped(get("bpt0"), "bpt0", {n_blocks, K, K});
+    m.bpt1 = shaped(get("bpt1"), "bpt1", {n_blocks, K, K, A});
+    m.btr0 = shaped(btr0, "btr0", {n_blocks, K});
+    m.btr1 = shaped(get("btr1"), "btr1", {n_blocks, K, A});
+    m.bqf0 = shaped(get("bqf0"), "bqf0", {n_blocks, K});
+    m.bqf1 = shaped(get("bqf1"), "bqf1", {n_blocks, K, A});
+    m.kernel_group = to_ints(nb::cast<Ints>(d["kernel_group"]));
+    m.overdispersion = to_ints(nb::cast<Ints>(d["overdispersion"]));
+    m.loc = to_ints(nb::cast<Ints>(d["kernel_coef_loc"]));
+    m.sample_size = nb::cast<double>(d["sample_size"]);
+    m.weight = nb::cast<double>(d["weight"]);
+    if (K == 0 || A == 0 || m.kernel_group.size() != K || m.loc.size() != K)
+      throw std::invalid_argument("kernel groups and locations must cover every kernel");
+    std::vector<char> is_od(K, 0);
+    for (int i : m.overdispersion) {
+      if (i < 0 || static_cast<std::size_t>(i) >= K)
+        throw std::invalid_argument("overdispersion kernel out of range");
+      is_od[i] = 1;
+    }
+    for (std::size_t i = 0; i < K; ++i) {
+      if (m.loc[i] < 0 || m.loc[i] >= n_parameters)
+        throw std::invalid_argument("kernel coefficient location out of range");
+      if (!is_od[i]) {
+        if (m.kernel_group[i] < 0) throw std::invalid_argument("heritable kernel without a group");
+        m.heritable.push_back(static_cast<int>(i));
+      }
+    }
+    m.G = *std::max_element(m.kernel_group.begin(), m.kernel_group.end()) + 1;
+    for (int block : blocks)
+      if (block < -1 || block >= m.n_blocks) throw std::invalid_argument("fit block out of range");
+    n_start += A * static_cast<std::size_t>(m.G);
+    for (int i : m.overdispersion) m.od_params.push_back(m.loc[i]);
+    std::sort(m.od_params.begin(), m.od_params.end());
+    m.od_params.erase(std::unique(m.od_params.begin(), m.od_params.end()), m.od_params.end());
+    models.push_back(std::move(m));
+  }
+  const std::size_t n_jobs = blocks.size();
+  if (n_jobs > 0) shaped(starts, "starts", {n_jobs, n_start});
+  const std::size_t stride = n_start;
+  kasm::FitOptions options{fix_gene_coef, max_iter, tol};
+  std::vector<kasm::JobResult> results;
+  {
+    nb::gil_scoped_release release;
+    kasm::run_jobs(models, n_parameters, blocks, starts.data(), stride, options, results);
+  }
+  std::size_t n_theta = 0, n_eta = 0;
+  for (const auto& m : models) {
+    n_theta += m.K;
+    n_eta += static_cast<std::size_t>(m.A) * m.G;
+  }
+  std::vector<double> theta(n_jobs * n_theta, 0.0), trace(n_jobs * n_theta, 0.0),
+      eta(n_jobs * n_eta, 0.0), residual(n_jobs * models.size(), 0.0), shift(n_jobs),
+      objective(n_jobs), n_iter(n_jobs), converged(n_jobs), status(n_jobs);
+  nb::list messages, near_singular;
+  for (std::size_t j = 0; j < n_jobs; ++j) {
+    const auto& r = results[j];
+    status[j] = r.status;
+    messages.append(r.message);
+    nb::list conditions;
+    for (double c : r.near_singular) conditions.append(c);
+    near_singular.append(conditions);
+    if (r.status != kasm::kOk) continue;
+    std::copy(r.theta.begin(), r.theta.end(), theta.begin() + j * n_theta);
+    std::copy(r.trace.begin(), r.trace.end(), trace.begin() + j * n_theta);
+    std::copy(r.gene_coef.begin(), r.gene_coef.end(), eta.begin() + j * n_eta);
+    std::copy(r.residual.begin(), r.residual.end(), residual.begin() + j * models.size());
+    shift[j] = r.shift;
+    objective[j] = r.objective;
+    n_iter[j] = r.n_iter;
+    converged[j] = r.converged;
+  }
+  nb::dict out;
+  out["status"] = to_array(std::move(status), {n_jobs});
+  out["message"] = messages;
+  out["near_singular"] = near_singular;
+  out["theta"] = to_array(std::move(theta), {n_jobs, n_theta});
+  out["trace"] = to_array(std::move(trace), {n_jobs, n_theta});
+  out["gene_coef"] = to_array(std::move(eta), {n_jobs, n_eta});
+  out["residual"] = to_array(std::move(residual), {n_jobs, models.size()});
+  out["shift"] = to_array(std::move(shift), {n_jobs});
+  out["objective"] = to_array(std::move(objective), {n_jobs});
+  out["n_iter"] = to_array(std::move(n_iter), {n_jobs});
+  out["converged"] = to_array(std::move(converged), {n_jobs});
+  return out;
+}
+
+// Arrays are borrowed from the caller, which keeps them alive for the call.
+// Every array's size is checked here, since the sweep writes through raw
+// pointers, which outlive the cast (see exact).
+template <class Array>
+auto* sized(const nb::dict& d, const char* key, std::size_t expected, bool optional) {
+  using Pointer = decltype(nb::cast<Array>(d[key]).data());
+  if (!d.contains(key) || d[key].is_none()) {
+    if (optional) return static_cast<Pointer>(nullptr);
+    throw std::invalid_argument(std::string("missing sweep array ") + key);
+  }
+  Array array = exact<Array>(d[key], key);
+  if (array.size() != expected)
+    throw std::invalid_argument(std::string("sweep array ") + key + " has the wrong size");
+  return array.data();
+}
+
+std::vector<int> int32_vector(const nb::dict& d, const char* key) {
+  Int32s values = nb::cast<Int32s>(d[key]);
+  return std::vector<int>(values.data(), values.data() + values.size());
+}
+
+void gene_sweep(nb::dict data_in, nb::list targets_in, bool trace_only) {
+  kasm::SweepData data;
+  Doubles design = nb::cast<Doubles>(data_in["design"]);
+  Doubles diag = nb::cast<Doubles>(data_in["diag"]);
+  Ints gene_offset = nb::cast<Ints>(data_in["gene_offset"]);
+  if (gene_offset.size() < 1 || design.ndim() != 2 || diag.ndim() != 2)
+    throw std::invalid_argument("invalid sweep design");
+  const std::size_t genes = gene_offset.size() - 1;
+  const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
+  if (gene_offset.data()[0] != 0 || design.shape(1) != rows || diag.shape(1) != rows)
+    throw std::invalid_argument("sweep arrays must cover every gene's variants");
+  for (std::size_t g = 0; g < genes; ++g)
+    if (gene_offset.data()[g + 1] < gene_offset.data()[g])
+      throw std::invalid_argument("gene offsets must not decrease");
+  data.n_genes = static_cast<int>(genes);
+  data.n_rows = static_cast<std::int64_t>(rows);
+  data.n_cols = static_cast<int>(design.shape(0));
+  data.n_diag = static_cast<int>(diag.shape(0));
+  data.gene_offset = gene_offset.data();
+  data.design = design.data();
+  data.diag = diag.data();
+  data.located = sized<Int32s>(data_in, "located", rows, false);
+  data.scale = sized<Doubles>(data_in, "scale", rows, false);
+  data.beta = sized<Doubles>(data_in, "beta", rows, false);
+  data.owner = sized<Int32s>(data_in, "owner", data.n_cols, false);
+  data.partition = sized<Int32s>(data_in, "partition", rows, true);
+  if (data_in.contains("annotation") && !data_in["annotation"].is_none()) {
+    Doubles annotation = exact<Doubles>(data_in["annotation"], "annotation");
+    if (annotation.ndim() != 2 || annotation.shape(1) != rows)
+      throw std::invalid_argument("sweep annotations must cover every variant");
+    data.annotation = annotation.data();
+    data.n_annot = static_cast<int>(annotation.shape(0));
+  }
+  Ints row_offset = nb::cast<Ints>(data_in["row_offset"]);
+  if (row_offset.size() < 1) throw std::invalid_argument("invalid panel block offsets");
+  const std::size_t blocks = row_offset.size() - 1;
+  data.block = sized<Int32s>(data_in, "block", genes, false);
+  data.row_offset = row_offset.data();
+  data.indptr_offset = sized<Ints>(data_in, "indptr_offset", blocks + 1, false);
+  data.nnz_offset = sized<Ints>(data_in, "nnz_offset", blocks + 1, false);
+  Int32s indptr = nb::cast<Int32s>(data_in["indptr"]);
+  Int32s indices = nb::cast<Int32s>(data_in["indices"]);
+  Doubles values = nb::cast<Doubles>(data_in["data"]);
+  Doubles mean = nb::cast<Doubles>(data_in["mean"]);
+  data.indptr = indptr.data();
+  data.indices = indices.data();
+  data.data = values.data();
+  data.mean = mean.data();
+  // The blocks genes read must lie inside the concatenated buffers, and every
+  // variant's panel row inside its gene's block.
+  for (std::size_t g = 0; g < genes; ++g) {
+    const std::int32_t b = data.block[g];
+    if (b < 0) {
+      for (std::int64_t i = data.gene_offset[g]; i < data.gene_offset[g + 1]; ++i)
+        if (data.located[i] >= 0) throw std::invalid_argument("panel row out of range");
+      continue;
+    }
+    if (static_cast<std::size_t>(b) >= blocks) throw std::invalid_argument("invalid panel block");
+    const std::int64_t r0 = data.row_offset[b], r1 = data.row_offset[b + 1];
+    const std::int64_t p0 = data.indptr_offset[b], z0 = data.nnz_offset[b];
+    if (r0 < 0 || r1 < r0 || r1 > static_cast<std::int64_t>(mean.size()) || p0 < 0 ||
+        p0 + (r1 - r0) + 1 > static_cast<std::int64_t>(indptr.size()))
+      throw std::invalid_argument("invalid panel block offsets");
+    const std::int64_t n_panel = r1 - r0;
+    const std::int32_t* ip = data.indptr + p0;
+    if (ip[0] != 0 || z0 < 0 || z0 + ip[n_panel] > static_cast<std::int64_t>(values.size()) ||
+        z0 + ip[n_panel] > static_cast<std::int64_t>(indices.size()))
+      throw std::invalid_argument("invalid panel block entries");
+    for (std::int64_t i = data.gene_offset[g]; i < data.gene_offset[g + 1]; ++i)
+      if (data.located[i] >= n_panel) throw std::invalid_argument("panel row out of range");
+  }
+  data.total_het = sized<Writable>(data_in, "total_het", genes, true);
+  data.r_diag = sized<Writable>(data_in, "r_diag", rows, true);
+
+  std::vector<kasm::SweepTarget> targets;
+  for (nb::handle item : targets_in) {
+    nb::dict d = nb::borrow<nb::dict>(item);
+    kasm::SweepTarget t;
+    t.kernels.kind = int32_vector(d, "kind");
+    t.kernels.p = int32_vector(d, "p");
+    t.kernels.q = int32_vector(d, "q");
+    Doubles c = nb::cast<Doubles>(d["c"]);
+    t.kernels.c.assign(c.data(), c.data() + c.size());
+    const int K = t.kernels.K = static_cast<int>(t.kernels.kind.size());
+    if (t.kernels.p.size() != static_cast<std::size_t>(K) ||
+        t.kernels.q.size() != static_cast<std::size_t>(K) || t.kernels.c.size() != static_cast<std::size_t>(K))
+      throw std::invalid_argument("sweep kernels must be aligned");
+    for (int k = 0; k < K; ++k) {
+      const int kind = t.kernels.kind[k];
+      const int limit = kind == 0 ? data.n_cols : data.n_diag;
+      if (kind < 0 || kind > 2 || t.kernels.p[k] < 0 || t.kernels.p[k] >= limit ||
+          (kind == 0 && (t.kernels.q[k] < 0 || t.kernels.q[k] >= limit)))
+        throw std::invalid_argument("sweep kernel out of range");
+    }
+    t.rows = int32_vector(d, "rows");
+    t.columns = int32_vector(d, "columns");
+    t.burden = int32_vector(d, "burden");
+    t.new_burden = int32_vector(d, "new_burden");
+    t.annotation = nb::cast<int>(d["annotation"]);
+    for (int k : t.rows)
+      if (k < 0 || k >= K || t.kernels.kind[k] != 0)
+        throw std::invalid_argument("extension rows must be burden or cross kernels");
+    for (int k : t.columns)
+      if (k < 0 || k >= K) throw std::invalid_argument("sweep column out of range");
+    const std::size_t B = t.burden.size();
+    for (int column : t.burden)
+      if (column < 0 || column >= data.n_cols) throw std::invalid_argument("burden column out of range");
+    for (int position : t.new_burden)
+      if (position < 0 || static_cast<std::size_t>(position) >= B)
+        throw std::invalid_argument("new burden position out of range");
+    if (t.annotation >= data.n_annot) throw std::invalid_argument("annotation out of range");
+    const bool base = t.rows.empty();
+    const std::size_t n_rows = base ? K : t.rows.size();
+    const std::size_t nb = base ? B : t.new_burden.size();
+    t.pair = sized<Writable>(d, "pair",
+                             genes * (base ? K * (K + 1) / 2 : n_rows * t.columns.size()), true);
+    t.trace = sized<Writable>(d, "trace", genes * n_rows, true);
+    t.quad = sized<Writable>(d, "quad", genes * n_rows, true);
+    t.gram = sized<Writable>(d, "gram", genes * (base ? B * (B + 1) / 2 : nb * B), true);
+    t.beta = sized<Writable>(d, "beta", genes * nb, true);
+    if (t.annotation >= 0) {
+      t.total_weights = sized<Writable>(d, "total_weights", genes * K, false);
+      t.annot_weights = sized<Writable>(d, "annot_weights", genes * K, false);
+      t.annot_het = sized<Writable>(d, "annot_het", genes, false);
+    }
+    targets.push_back(std::move(t));
+  }
+  nb::gil_scoped_release release;
+  kasm::gene_sweep(data, targets, trace_only);
+}
+
+using OutInt32s = nb::ndarray<std::int32_t, nb::c_contig, nb::device::cpu>;
+using OutInts = nb::ndarray<std::int64_t, nb::c_contig, nb::device::cpu>;
+using OutBytes = nb::ndarray<std::uint8_t, nb::c_contig, nb::device::cpu>;
+
+// A string list: n + 1 nondecreasing offsets into a buffer.
+std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
+  const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
+  if (n < 0 || offset.data()[0] != 0 || offset.data()[n] != static_cast<std::int64_t>(data.size()))
+    throw std::invalid_argument("string offsets do not match the buffer");
+  for (std::int64_t i = 0; i < n; ++i)
+    if (offset.data()[i + 1] < offset.data()[i])
+      throw std::invalid_argument("string offsets must not decrease");
+  return n;
+}
+
+std::int64_t check_variant_ids(nb::bytes data, Ints offset, OutBytes bad) {
+  const std::int64_t n = string_count(data, offset);
+  if (static_cast<std::int64_t>(bad.size()) != n)
+    throw std::invalid_argument("one flag per ID is required");
+  nb::gil_scoped_release release;
+  return kasm::check_variant_ids(data.c_str(), offset.data(), n, bad.data());
+}
+
+std::int64_t find_repeated_id(nb::bytes data, Ints offset) {
+  const std::int64_t n = string_count(data, offset);
+  nb::gil_scoped_release release;
+  return kasm::find_repeated_id(data.c_str(), offset.data(), n);
+}
+
+void match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
+                     Ints gene_offset, OutInts n_ids, OutInt32s located) {
+  const std::int64_t n = string_count(requested, offset);
+  const std::size_t genes = begin.size();
+  if (end.size() != genes || gene_offset.size() != genes + 1 || n_ids.size() != genes ||
+      static_cast<std::int64_t>(located.size()) != n || gene_offset.data()[0] != 0 ||
+      gene_offset.data()[genes] != n)
+    throw std::invalid_argument("panel ID inputs have inconsistent shapes");
+  const std::int64_t size = static_cast<std::int64_t>(panel.size());
+  for (std::size_t g = 0; g < genes; ++g)
+    if (begin.data()[g] < 0 || end.data()[g] < begin.data()[g] || end.data()[g] > size ||
+        gene_offset.data()[g + 1] < gene_offset.data()[g])
+      throw std::invalid_argument("invalid panel ID ranges");
+  nb::gil_scoped_release release;
+  kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), requested.c_str(),
+                        offset.data(), gene_offset.data(), static_cast<int>(genes), n_ids.data(),
+                        located.data());
+}
+
+void unpack_panel_blocks(nb::list payloads_in, Ints rows, Ints nnz, Ints row_at, Ints indptr_at,
+                         Ints nnz_at, OutInt32s indptr, OutInt32s indices, Writable data,
+                         Writable mean, OutInt32s error) {
+  const std::size_t n = payloads_in.size();
+  if (rows.size() != n || nnz.size() != n || row_at.size() != n || indptr_at.size() != n ||
+      nnz_at.size() != n || error.size() != n || data.size() != indices.size())
+    throw std::invalid_argument("panel block inputs have inconsistent shapes");
+  std::vector<nb::bytes> keep;
+  std::vector<const std::uint8_t*> payloads;
+  for (std::size_t k = 0; k < n; ++k) {
+    nb::bytes payload = nb::cast<nb::bytes>(payloads_in[k]);
+    const std::int64_t r = rows.data()[k], z = nnz.data()[k];
+    // Each payload must hold exactly its block, which must fit its slots.
+    if (r < 0 || z < 0 ||
+        static_cast<std::int64_t>(payload.size()) != 24 + (r + 1 + z) * 4 + (z + r) * 8 ||
+        row_at.data()[k] < 0 || indptr_at.data()[k] < 0 || nnz_at.data()[k] < 0 ||
+        row_at.data()[k] + r > static_cast<std::int64_t>(mean.size()) ||
+        indptr_at.data()[k] + r + 1 > static_cast<std::int64_t>(indptr.size()) ||
+        nnz_at.data()[k] + z > static_cast<std::int64_t>(indices.size()))
+      throw std::invalid_argument("panel blocks do not match their payloads or buffers");
+    payloads.push_back(reinterpret_cast<const std::uint8_t*>(payload.c_str()));
+    keep.push_back(std::move(payload));
+  }
+  nb::gil_scoped_release release;
+  kasm::unpack_panel_blocks(payloads, rows.data(), nnz.data(), row_at.data(), indptr_at.data(),
+                            nnz_at.data(), indptr.data(), indices.data(), data.data(),
+                            mean.data(), error.data());
+}
+
+double burden_derivatives(Doubles beta, Doubles packed, Doubles weights, Writable gradient,
+                          Writable hessian, double rtol) {
+  if (beta.ndim() != 2 || packed.ndim() != 2 || weights.ndim() != 1)
+    throw std::invalid_argument("burden chi-square inputs have the wrong dimensions");
+  const std::size_t B = beta.shape(1);
+  if (weights.size() != B || packed.shape(0) != beta.shape(0) ||
+      packed.shape(1) != B * (B + 1) / 2 || gradient.size() != B || hessian.size() != B * B)
+    throw std::invalid_argument("burden chi-square inputs have inconsistent shapes");
+  double value = 0.0;
+  nb::gil_scoped_release release;
+  kasm::burden_derivatives(beta.data(), packed.data(), static_cast<int>(beta.shape(0)),
+                           static_cast<int>(B), weights.data(), rtol, &value, gradient.data(),
+                           hessian.data());
+  return value;
+}
+
+// A square system and its right-hand side, as vectors.
+std::size_t square(const Doubles& system, const Doubles& right) {
+  const std::size_t n = right.size();
+  if (system.ndim() != 2 || right.ndim() != 1 || system.shape(0) != n || system.shape(1) != n)
+    throw std::invalid_argument("the system must be square and match its right-hand side");
+  return n;
+}
+
+nb::tuple gram_solve_step(Doubles system, Doubles right) {
+  const std::size_t n = square(system, right);
+  std::vector<double> matrix(system.data(), system.data() + n * n),
+      vector(right.data(), right.data() + n), solution, near_singular;
+  int rank = 0;
+  kasm::gram_solve_step(matrix, vector, static_cast<int>(n), solution, rank, near_singular);
+  return nb::make_tuple(to_array(std::move(solution), {n}), rank, near_singular);
+}
+
+OutDoubles simplex_solve_step(Doubles pair, Doubles right, std::vector<std::vector<int>> groups) {
+  const std::size_t n = square(pair, right);
+  std::vector<char> seen(n, 0);
+  if (groups.empty()) throw std::invalid_argument("at least one group is required");
+  for (const auto& group : groups) {
+    if (group.empty()) throw std::invalid_argument("groups must not be empty");
+    for (int i : group) {
+      if (i < 0 || static_cast<std::size_t>(i) >= n || seen[i])
+        throw std::invalid_argument("groups must be distinct in-range indices");
+      seen[i] = 1;
+    }
+  }
+  return to_array(kasm::simplex_solve_step(std::vector<double>(pair.data(), pair.data() + n * n),
+                                           std::vector<double>(right.data(), right.data() + n),
+                                           groups),
+                  {n});
+}
+
+// Bind the fitting core to the LAPACK routines SciPy exports. A routine whose
+// signature differs from the one called here, as in an ILP64 SciPy, would
+// corrupt memory, so it fails the import instead.
+void bind_lapack() {
+  nb::object table = nb::module_::import_("scipy.linalg.cython_lapack").attr("__pyx_capi__");
+  auto bind = [&table](auto& slot, const char* name, const char* signature) {
+    nb::object capsule = table[name];
+    const char* exported = PyCapsule_GetName(capsule.ptr());
+    if (exported == nullptr) throw nb::python_error();
+    // SciPy declares its double as a Cython typedef, `d`.
+    std::string normalized = exported;
+    const std::string typedef_d = "__pyx_t_5scipy_6linalg_13cython_lapack_d";
+    for (std::size_t at; (at = normalized.find(typedef_d)) != std::string::npos;)
+      normalized.replace(at, typedef_d.size(), "double");
+    if (normalized != signature)
+      throw nb::import_error((std::string("scipy.linalg.cython_lapack.") + name +
+                              " has signature '" + exported + "', expected '" + signature + "'")
+                                 .c_str());
+    void* routine = PyCapsule_GetPointer(capsule.ptr(), exported);
+    if (routine == nullptr) throw nb::python_error();
+    slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(routine);
+  };
+  kasm::Lapack& lapack = kasm::lapack;
+  bind(lapack.dpotf2, "dpotf2", "void (char *, int *, double *, int *, int *)");
+  bind(lapack.dpotrs, "dpotrs", "void (char *, int *, int *, double *, int *, double *, int *, int *)");
+  bind(lapack.dpocon, "dpocon",
+       "void (char *, int *, double *, int *, double *, double *, double *, int *, int *)");
+  bind(lapack.dgesv, "dgesv", "void (int *, int *, double *, int *, int *, double *, int *, int *)");
+  bind(lapack.dgesdd, "dgesdd",
+       "void (char *, int *, int *, double *, int *, double *, double *, int *, double *, int *, "
+       "double *, int *, int *, int *)");
+  bind(lapack.dgelsd, "dgelsd",
+       "void (int *, int *, int *, double *, int *, double *, int *, double *, double *, int *, "
+       "double *, int *, int *, int *)");
+}
+
+}  // namespace
+
+NB_MODULE(_core, m) {
+  bind_lapack();
+  m.doc() = "Compiled numerical core for KASM.";
+  m.def("fit_jobs", &fit_jobs, nb::arg("models"), nb::arg("n_parameters"), nb::arg("blocks"),
+        nb::arg("starts"), nb::arg("fix_gene_coef"), nb::arg("max_iter"), nb::arg("tol"),
+        "Run alternating random-effect fits for independent starts or delete blocks.");
+  m.def("gram_solve_step", &gram_solve_step, nb::arg("system"), nb::arg("right"),
+        "The fits' Gram solve alone, for tests: (solution, rank, near-singular conditions).");
+  m.def("simplex_solve_step", &simplex_solve_step, nb::arg("pair"), nb::arg("right"),
+        nb::arg("groups"), "The fits' constrained gene-coefficient solve alone, for tests.");
+  m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
+        nb::arg("bad").noconvert(), "Flag IDs that are not canonical; returns how many.");
+  m.def("find_repeated_id", &find_repeated_id, nb::arg("data"), nb::arg("offset"),
+        "The first row whose ID equals an earlier row's, or -1.");
+  m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),
+        nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids").noconvert(),
+        nb::arg("located").noconvert(),
+        "Match requested IDs to panel rows within each gene.");
+  m.def("unpack_panel_blocks", &unpack_panel_blocks, nb::arg("payloads"), nb::arg("rows"),
+        nb::arg("nnz"), nb::arg("row_at"), nb::arg("indptr_at"), nb::arg("nnz_at"),
+        nb::arg("indptr").noconvert(), nb::arg("indices").noconvert(),
+        nb::arg("data").noconvert(), nb::arg("mean").noconvert(), nb::arg("error").noconvert(),
+        "Copy and validate stored panel blocks into concatenated CSR buffers.");
+  m.def("burden_derivatives", &burden_derivatives, nb::arg("beta"), nb::arg("packed"),
+        nb::arg("weights"), nb::arg("gradient").noconvert(), nb::arg("hessian").noconvert(),
+        nb::arg("rtol"),
+        "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
+  m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
+        "Write per-gene sufficient statistics for every target in one LD pass.");
+}

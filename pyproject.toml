@@ -40,11 +40,27 @@ Repository = "https://github.com/KangchengHou/kasm-pkg"
 Documentation = "https://github.com/KangchengHou/kasm-pkg/blob/main/DOCS.md"
 
 [build-system]
-requires = ["uv_build>=0.9.26,<0.10"]
-build-backend = "uv_build"
+requires = ["scikit-build-core>=0.11", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
 
-[tool.uv.build-backend]
-module-name = "kasm"
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+# The stable-ABI module needs CMake's Development.SABIModule, from 3.26.
+cmake.version = ">=3.26"
+wheel.packages = ["src/kasm"]
+wheel.py-api = "cp312"
+cmake.build-type = "Release"
+
+[tool.uv]
+# Rebuild the C++ core in `uv run` and `uv sync` whenever its sources change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "CMakeLists.txt" }, { file = "src/cpp/**" }]
+
+[tool.cibuildwheel]
+build = "cp312-*"
+skip = "*-musllinux_*"
+# Each wheel runs the whole suite, so every platform's LAPACK binding computes.
+test-extras = ["dev"]
+test-command = "pytest {project}/tests -p no:cacheprovider"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

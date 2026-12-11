@@ -11,7 +11,7 @@ powerful as possible across a significant-gene set.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 
 import clarabel
@@ -28,6 +28,9 @@ from kasm._logging import logger
 # from a rank-deficient gene — and turn it into an enormous z-score. Several
 # real genes have rank-deficient burden covariance, so this is live geometry.
 VARIANCE_RTOL = 1e-10
+# The joint burden test ignores eigen-directions of a gene's burden covariance
+# this far below its largest eigenvalue.
+JOINT_RTOL = 1e-6
 ANNOTATION_BLOCK_KEYS = (
     "pt0",
     "pt1",
@@ -104,39 +107,143 @@ def burden_full_statistics(
     chisq = np.zeros(len(burden_beta))
     dof = np.zeros(len(burden_beta))
     for position, (score, covariance) in enumerate(zip(burden_beta, burden_cov)):
-        inverse, rank = linalg.pinvh(covariance, return_rank=True, rtol=1e-6)
+        inverse, rank = linalg.pinvh(covariance, return_rank=True, rtol=JOINT_RTOL)
         chisq[position] = float(score @ inverse @ score * sample_size)
         dof[position] = float(rank)
     return {"chisq": chisq, "dof": dof, "pvalue": stats.chi2.sf(chisq, dof)}
 
 
-def _objective_and_gradient(weights, burden_beta, burden_cov, scale=1.0):
-    """Negated total chi-square and its exact gradient.
+def _covariance_range(burden_beta, burden_cov):
+    """Each gene's burden scores without their part along its null directions,
+    with its joint chi-square ``b_g' G_g^+ b_g`` and the weights ``G_g^+ b_g``
+    that attain it.
 
-    ``f(w) = sum_g (w'b_g)^2 / (w'G_g w)``, the total per-gene burden
-    chi-square. Its gradient is written out rather than differentiated
-    numerically or by an autodiff dependency:
-
-        d/dw = sum_g 2 t_g / d_g * (b_g - t_g / d_g * G_g w)
-
-    for ``t_g = b_g'w`` and ``d_g = w'G_g w``.
-
-    ``scale`` multiplies both, so the optimizer's absolute tolerances see an
-    O(1) problem whatever the units of the data.
+    The variance floor treats an eigen-direction of ``G_g`` whose variance is
+    below ``VARIANCE_RTOL`` times its scale, ``sum_i v_i^2 G_ii``, as roundoff.
+    ``b_g`` has covariance ``G_g / N``, so its part along such a direction is
+    roundoff too, or a mismatch between the LD panel and the summary statistics.
+    Left in, it sends ``(w'b_g)^2 / (w'G_g w)`` toward infinity as ``w`` nears the
+    direction, held back only by the floor, and the weight search finds that
+    pole. Dropping it leaves every gene's term bounded. A gene of full numerical
+    rank keeps its scores exactly. The joint statistic uses the pseudo-inverse
+    of :func:`burden_full_statistics`.
     """
-    projected = burden_beta @ weights
-    covariance_weights = burden_cov @ weights  # (n_genes, n_burden)
-    variance = covariance_weights @ weights  # (n_genes,)
-    # Relative floor: keeps the ratio bounded for near-singular directions
-    # instead of letting it reach 1e297 and overflow when squared.
-    variance = np.maximum(
-        variance, VARIANCE_RTOL * _variance_scale(burden_cov, weights)
-    )
+    eigenvalues, eigenvectors = np.linalg.eigh(burden_cov)
+    scales = np.einsum("gii,gij->gj", burden_cov, eigenvectors * eigenvectors)
+    null = eigenvalues <= VARIANCE_RTOL * scales
+    deficient = np.flatnonzero(null.any(axis=1))
+    projected = burden_beta.copy()
+    if deficient.size:
+        basis = eigenvectors[deficient] * null[deficient, None, :]
+        projected[deficient] -= np.einsum(
+            "gij,gkj,gk->gi", basis, basis, burden_beta[deficient]
+        )
+    # A column with no variance in a gene is null there exactly; rounding in the
+    # eigenvectors must not leave it a score that no variance can divide.
+    projected[np.einsum("gii->gi", burden_cov) == 0] = 0.0
+    magnitude = np.abs(eigenvalues)
+    kept = magnitude > JOINT_RTOL * magnitude.max(axis=1, keepdims=True)
+    inverse = np.divide(1.0, eigenvalues, out=np.zeros_like(eigenvalues), where=kept)
+    components = np.einsum("gij,gi->gj", eigenvectors, projected) * inverse
+    optima = np.einsum("gij,gj->gi", eigenvectors, components)
+    return projected, np.einsum("gi,gi->g", projected, optima), optima
 
-    ratio = projected / variance
-    value = float(projected @ ratio)
-    gradient = 2.0 * (ratio @ burden_beta - (ratio * ratio) @ covariance_weights)
-    return -value * scale, -gradient * scale
+
+def _objective_derivatives(weights, burden_beta, packed):
+    """Total chi-square with its gradient and exact Hessian.
+
+    With ``r_g = t_g / d_g``, ``u_g = G_g w`` and ``v_g = b_g - 2 r_g u_g``, the
+    Hessian of ``sum_g t_g^2 / d_g`` is ``sum_g 2 v_g v_g' / d_g - 2 r_g^2 G_g``.
+    Each ``d_g`` is floored at ``VARIANCE_RTOL`` times :func:`_variance_scale`,
+    which keeps the ratio bounded for near-singular directions; a gene on the
+    floor takes the floor's derivatives, with ``diag(G_g)`` scaled by
+    ``VARIANCE_RTOL`` in place of ``G_g``. A gene with no variance at all along
+    ``w``, whose columns ``w`` leaves empty, adds nothing.
+
+    ``packed`` holds each ``G_g``'s upper triangle row by row
+    (:func:`_packed_covariances`).
+    """
+    from kasm import _core
+
+    weights = np.ascontiguousarray(weights, dtype=np.float64)
+    gradient = np.empty(len(weights))
+    hessian = np.empty((len(weights), len(weights)))
+    value = _core.burden_derivatives(
+        burden_beta, packed, weights, gradient, hessian, VARIANCE_RTOL
+    )
+    return value, gradient, hessian
+
+
+def _packed_covariances(burden_cov):
+    """Each gene's covariance as its upper triangle, row by row."""
+    rows, cols = np.triu_indices(burden_cov.shape[1])
+    return np.ascontiguousarray(burden_cov[:, rows, cols])
+
+
+def _local_maximum(start, derivatives):
+    """Climb from a start to its local maximum of the total chi-square.
+
+    Newton's method with the exact Hessian. A trust region (scipy's
+    ``trust-exact``) reaches the maximum's neighborhood in a few dozen steps,
+    and a root solve for a zero gradient (MINPACK's hybrj, through
+    ``scipy.optimize.root``) then pins the maximum down to rounding, below
+    where value-based tests can see progress. Short exact paths keep the basin
+    a start reaches insensitive to rounding, which hundreds of first-order steps
+    on this flat objective do not. The objective is scale-invariant; the penalty
+    ``(|w|^2 - 1)^2`` fixes the scale and keeps the Hessian nonsingular. A
+    stationary point below the trust region's result, a saddle say, is rejected.
+    The objective is divided by its value at the start, because the convergence
+    tests are absolute and the raw objective can be O(1e-4); the climb then
+    depends on nothing but its start.
+
+    ``derivatives`` maps one weight vector to its value, gradient and Hessian.
+    Returns unit-norm weights and their total chi-square.
+    """
+    start = start / np.linalg.norm(start)
+    identity = np.eye(len(start))
+    initial = derivatives(start)
+    scale = 1.0 / initial[0] if initial[0] > 0 else 1.0
+    cache = {}
+
+    def penalize(w, value, gradient, hessian):
+        excess = w @ w - 1.0
+        cache.clear()
+        cache[w.tobytes()] = (
+            -scale * value + excess * excess,
+            -scale * gradient + 4.0 * excess * w,
+            -scale * hessian + 8.0 * np.outer(w, w) + 4.0 * excess * identity,
+            value,
+        )
+
+    def penalized(w):
+        if w.tobytes() not in cache:
+            penalize(w, *derivatives(w))
+        return cache[w.tobytes()]
+
+    penalize(start, *initial)
+    climbed = optimize.minimize(
+        lambda w: penalized(w)[0],
+        start,
+        jac=lambda w: penalized(w)[1],
+        hess=lambda w: penalized(w)[2],
+        method="trust-exact",
+        options={"gtol": 1e-8, "maxiter": 1000},
+    )
+    weights = climbed.x / np.linalg.norm(climbed.x)
+    value = penalized(weights)[3]
+    root = optimize.root(
+        lambda w: penalized(w)[1:3],
+        weights,
+        jac=True,
+        method="hybr",
+        options={"xtol": 1e-12},
+    )
+    if np.isfinite(root.x).all() and np.any(root.x):
+        refined = root.x / np.linalg.norm(root.x)
+        refined_value = penalized(refined)[3]
+        if refined_value >= value * (1 - 1e-12):
+            return refined, refined_value
+    return weights, value
 
 
 def _generalized_eigenvector_start(burden_beta, burden_cov):
@@ -181,25 +288,25 @@ def optimal_1d_weights(
     burden_cov: np.ndarray,
     *,
     n_random_starts: int = 16,
+    n_gene_starts: int = 4,
     seed: int = 0,
 ) -> np.ndarray:
     """Burden weights maximizing total per-gene chi-square.
 
-    Maximizes ``sum_g (w'b_g)^2 / (w'G_g w)`` over the significant-gene set. The
-    objective is scale- and sign-invariant, so the result is normalized.
+    Maximizes ``sum_g (w'b_g)^2 / (w'G_g w)`` over the gene set. The objective
+    is scale- and sign-invariant, so the result is normalized.
 
-    Deterministic: the starting points are the closed-form pooled solution, the
-    unit vector, and a fixed seeded set of random directions.
-
-    Two numerical points, both of which cost real accuracy if skipped. The
-    objective is rescaled to O(1) before optimizing, because L-BFGS-B's
-    convergence tests are absolute and the raw objective can be O(1e-4) — the
-    answer would otherwise depend on the units of the input. And the search
-    genuinely needs many starts: on ill-conditioned problems six starts can miss
-    the optimum by several percent, and because this objective is flat near its
-    maximum a small objective gap can mean a nearly orthogonal weight vector.
-    For a small significant-gene set the maximizer is weakly identified whatever
-    the search.
+    Deterministic: the starts are the closed-form pooled solution, the unit
+    vector, a fixed seeded set of random directions, and the weights at which
+    each of the genes strongest in the joint burden test reaches its joint
+    chi-square. Each climbs exactly to its local maximum (:func:`_local_maximum`),
+    and the highest wins. A strong gene can hold a narrow maximum that no
+    generic start reaches, hence its own start. A weak signal makes the
+    objective flat, with local maxima within a percent of each other; exact
+    climbs keep each start's maximum, and so the winner, independent of rounding
+    and gene order, which first-order searches on this surface are not. The
+    maximizer can still be weakly identified, for a small gene set or on a flat
+    objective.
 
     Parameters
     ----------
@@ -207,6 +314,8 @@ def optimal_1d_weights(
     burden_cov : ndarray, shape (n_genes, n_burden, n_burden)
     n_random_starts, seed : int
         Extra starting points and the seed that fixes them.
+    n_gene_starts : int
+        How many of the strongest genes start a climb at their own optimum.
 
     Returns
     -------
@@ -234,63 +343,71 @@ def optimal_1d_weights(
     if n_burden == 1:
         return np.ones(1)
 
+    # A column with no variance in any gene, such as an empty MAF bin, does not
+    # enter the objective: its scores lie along null directions and are
+    # dropped. It gets weight 0 rather than whatever its start gave it, and
+    # the climbs run on the other columns.
+    live = np.einsum("gii->i", burden_cov) > 0
     rng = np.random.default_rng(seed)
+    random_starts = [
+        rng.standard_normal(n_burden)[live] for _ in range(n_random_starts)
+    ]
+    burden_cov = burden_cov[:, live][:, :, live]
+    burden_beta, joint, optima = _covariance_range(burden_beta[:, live], burden_cov)
+    burden_beta = np.ascontiguousarray(burden_beta)
+    weights = np.zeros(n_burden)
+    if live.sum() == 1:
+        weights[live] = 1.0
+        return weights
+    packed = _packed_covariances(burden_cov)
+    strongest = np.argsort(-joint, kind="stable")[:n_gene_starts]
     starts = [
-        _generalized_eigenvector_start(burden_beta, burden_cov),
-        np.ones(n_burden),
-        *(rng.standard_normal(n_burden) for _ in range(n_random_starts)),
+        start
+        for start in (
+            _generalized_eigenvector_start(burden_beta, burden_cov),
+            np.ones(burden_beta.shape[1]),
+            *random_starts,
+            *optima[strongest[joint[strongest] > 0]],
+        )
+        if np.isfinite(start).all() and np.any(start)
     ]
 
-    # Put the objective on an O(1) scale so absolute tolerances mean something.
-    reference = abs(
-        _objective_and_gradient(np.ones(n_burden), burden_beta, burden_cov)[0]
-    )
-    scale = 1.0 / reference if reference > 0 else 1.0
+    def derivatives(weights):
+        return _objective_derivatives(weights, burden_beta, packed)
 
-    results, failures = [], []
-    for index, start in enumerate(starts):
-        if not np.isfinite(start).all() or not np.any(start):
-            failures.append(f"start {index}: degenerate")
+    maxima = []
+    for start in starts:
+        # A start on another gene's null direction meets that gene's variance
+        # floor, where the Hessian can reach 1e40; SciPy's trust-exact then
+        # fails outright (an UnboundLocalError in SciPy 1.18). Main's search
+        # likewise dropped a start that gave no finite answer.
+        try:
+            weights_at, value = _local_maximum(start, derivatives)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError, UnboundLocalError):
             continue
-        result = optimize.minimize(
-            _objective_and_gradient,
-            normalize_weights(start),
-            args=(burden_beta, burden_cov, scale),
-            jac=True,
-            method="L-BFGS-B",
-            options={"ftol": 1e-14, "gtol": 1e-12, "maxiter": 1000},
-        )
-        if not np.isfinite(result.fun) or not np.isfinite(result.x).all():
-            failures.append(f"start {index}: non-finite result")
-            continue
-        results.append(result)
-
-    if not results:
-        raise RuntimeError(
-            "optimal_1d_weights failed to converge from any start "
-            f"({'; '.join(failures)})"
-        )
-
-    results.sort(key=lambda result: float(result.fun))
-    return normalize_weights(results[0].x)
+        if np.isfinite(value) and np.isfinite(weights_at).all():
+            maxima.append((weights_at, value))
+    if not maxima:
+        raise RuntimeError("optimal_1d_weights failed to converge from any start")
+    weights[live] = max(maxima, key=lambda maximum: maximum[1])[0]
+    return normalize_weights(weights)
 
 
 def total_chisq(burden_beta, burden_cov, weights) -> float:
-    """``sum_g (w'b_g)^2 / (w'G_g w)`` — the objective, for diagnostics."""
-    return -_objective_and_gradient(
-        np.asarray(weights, dtype=float),
-        np.asarray(burden_beta, dtype=float),
-        np.asarray(burden_cov, dtype=float),
-    )[0]
+    """``sum_g (w'b_g)^2 / (w'G_g w)`` as :func:`optimal_1d_weights` maximizes it."""
+    return _objective_derivatives(weights, *_search_inputs(burden_beta, burden_cov))[0]
 
 
 def total_chisq_gradient(burden_beta, burden_cov, weights) -> np.ndarray:
     """Gradient of :func:`total_chisq`, for convergence checks."""
-    return -_objective_and_gradient(
-        np.asarray(weights, dtype=float),
-        np.asarray(burden_beta, dtype=float),
-        np.asarray(burden_cov, dtype=float),
-    )[1]
+    return _objective_derivatives(weights, *_search_inputs(burden_beta, burden_cov))[1]
+
+
+def _search_inputs(burden_beta, burden_cov):
+    """The scores and packed covariances the weight search sees."""
+    burden_cov = np.asarray(burden_cov, dtype=float)
+    burden_beta = _covariance_range(np.asarray(burden_beta, dtype=float), burden_cov)[0]
+    return np.ascontiguousarray(burden_beta), _packed_covariances(burden_cov)
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +541,9 @@ def annotation_weighted_sums(values, gene_annot, block_of_gene, n_blocks):
         rows = np.flatnonzero(block_of_gene == block)
         if not rows.size:
             continue
-        selected = values[rows]
+        # A block of consecutive genes is read in place rather than copied.
+        contiguous = rows[-1] - rows[0] + 1 == rows.size
+        selected = values[rows[0] : rows[-1] + 1] if contiguous else values[rows]
         plain[block] = selected.sum(axis=0)
         weighted[block] = (
             selected.reshape(len(rows), -1).T @ gene_annot[rows]
@@ -700,49 +819,298 @@ def alternating_fit(
     Each model contributes this profiled objective with its explicit weight;
     the augmented system's arbitrary N-squared scale must not enter pooling.
     """
-    if init_gene_coef is None and not fix_gene_coef and inputs:
-        shapes = [
-            (
-                item.totals["tr1"].shape[1],
-                int(np.max(np.asarray(item.kernel_group))) + 1,
-            )
-            for item in inputs
-        ]
-        starts = gene_coef_starts(shapes)
-        if len(starts) > 1:
-            best, best_value = None, np.inf
-            for index, start in enumerate(starts):
-                try:
-                    results = _alternating_fit_once(
+    multistart = init_gene_coef is None and not fix_gene_coef and inputs
+    starts = (
+        gene_coef_starts(
+            [
+                (
+                    item.totals["tr1"].shape[1],
+                    int(np.max(np.asarray(item.kernel_group))) + 1,
+                )
+                for item in inputs
+            ]
+        )
+        if multistart
+        else [init_gene_coef]
+    )
+    if _uses_python_solver(inputs):
+        jobs = []
+        for index, start in enumerate(starts):
+            try:
+                jobs.append(
+                    _alternating_fit_once(
                         inputs,
                         init_gene_coef=start,
-                        fix_gene_coef=False,
+                        fix_gene_coef=fix_gene_coef,
                         max_iter=max_iter,
                         tol=tol,
                     )
-                except (np.linalg.LinAlgError, RuntimeError):
-                    if index == 0:
-                        raise
-                    continue
-                value = moment_objective(inputs, results)
-                if best is None or value < best_value - 1e-12 * abs(best_value):
-                    best, best_value = results, value
-            for fit in best:
-                fit["objective"] = best_value
-                fit["n_starts"] = len(starts)
-            return best
-    results = _alternating_fit_once(
+                )
+            except (np.linalg.LinAlgError, RuntimeError) as error:
+                if index == 0 or len(starts) == 1:
+                    raise
+                jobs.append(error)
+        objectives = [
+            None if isinstance(job, Exception) else moment_objective(inputs, job)
+            for job in jobs
+        ]
+    else:
+        jobs, objectives = _compiled_fits(
+            inputs,
+            None,
+            [None] * len(starts),
+            starts,
+            fix_gene_coef=fix_gene_coef,
+            max_iter=max_iter,
+            tol=tol,
+        )
+        if isinstance(jobs[0], Exception):
+            raise jobs[0]
+    best, best_value = None, np.inf
+    for results, value in zip(jobs, objectives, strict=True):
+        if isinstance(results, Exception):
+            continue
+        if best is None or value < best_value - 1e-12 * abs(best_value):
+            best, best_value = results, value
+    for fit in best:
+        fit["objective"] = best_value
+        fit["n_starts"] = len(starts)
+    return best
+
+
+def alternating_fit_deletes(
+    inputs: list[RandomEffectsInput],
+    block_moments: list[dict],
+    n_blocks: int,
+    init_gene_coef: list[np.ndarray],
+    *,
+    fix_gene_coef: bool = False,
+    max_iter: int = 50,
+    tol: float = 1e-6,
+) -> list[list[dict]]:
+    """Refit after deleting each block in turn, every replicate from one start.
+
+    ``block_moments`` holds each model's per-block moments with a leading block
+    axis; replicate ``b`` fits the totals minus block ``b``. Errors are raised
+    for the first failing block.
+    """
+    if _uses_python_solver(inputs):
+        replicates = []
+        for block in range(n_blocks):
+            deleted = [
+                replace(
+                    item,
+                    totals={
+                        key: total - moments[key][block]
+                        for key, total in item.totals.items()
+                    },
+                )
+                for item, moments in zip(inputs, block_moments, strict=True)
+            ]
+            try:
+                replicates.append(
+                    alternating_fit(
+                        deleted,
+                        init_gene_coef=init_gene_coef,
+                        fix_gene_coef=fix_gene_coef,
+                        max_iter=max_iter,
+                        tol=tol,
+                    )
+                )
+            except np.linalg.LinAlgError as error:
+                raise np.linalg.LinAlgError(
+                    f"random fit JK block {block}: {error}"
+                ) from error
+        return replicates
+    jobs, objectives = _compiled_fits(
         inputs,
-        init_gene_coef=init_gene_coef,
+        block_moments,
+        list(range(n_blocks)),
+        [init_gene_coef] * n_blocks,
         fix_gene_coef=fix_gene_coef,
         max_iter=max_iter,
         tol=tol,
     )
-    value = moment_objective(inputs, results)
-    for fit in results:
-        fit["objective"] = value
-        fit["n_starts"] = 1
-    return results
+    for block, (results, value) in enumerate(zip(jobs, objectives, strict=True)):
+        if isinstance(results, np.linalg.LinAlgError):
+            raise np.linalg.LinAlgError(
+                f"random fit JK block {block}: {results}"
+            ) from results
+        if isinstance(results, Exception):
+            raise results
+        for fit in results:
+            fit["objective"] = value
+            fit["n_starts"] = 1
+    return jobs
+
+
+def _uses_python_solver(inputs) -> bool:
+    """PSD-constrained kernel solves need the conic solver in Python."""
+    return any(item.psd_kernel_basis is not None for item in inputs)
+
+
+_COMPILED_KEYS = ("pt0", "pt1", "tr0", "tr1", "qf0", "qf1")
+
+
+def _compiled_fits(
+    inputs,
+    block_moments,
+    blocks,
+    starts,
+    *,
+    fix_gene_coef,
+    max_iter,
+    tol,
+):
+    """Run independent alternating fits in the compiled core.
+
+    Returns one entry per job, either the per-model result dictionaries of
+    :func:`_alternating_fit_once` or the exception it would have raised, and
+    each job's pooled moment objective.
+    """
+    from kasm import _core
+
+    shapes, models = [], []
+    kernel_coef_locs = []
+    for position, item in enumerate(inputs):
+        n_kernels, n_annotations = item.totals["tr1"].shape
+        n_groups = int(np.max(np.asarray(item.kernel_group))) + 1
+        shapes.append((n_annotations, n_groups))
+        _validate_fit_input(item)
+        kernel_coef_locs.append(np.asarray(item.kernel_coef_loc, dtype=np.intp))
+        # The core reads every moment at its full shape, so broadcast here as
+        # the Python solver's arithmetic would.
+        full = {
+            "pt0": (n_kernels, n_kernels),
+            "pt1": (n_kernels, n_kernels, n_annotations),
+            "tr0": (n_kernels,),
+            "tr1": (n_kernels, n_annotations),
+            "qf0": (n_kernels,),
+            "qf1": (n_kernels, n_annotations),
+        }
+        model = {
+            key: np.ascontiguousarray(
+                np.broadcast_to(item.totals[key], full[key]), dtype=np.float64
+            )
+            for key in _COMPILED_KEYS
+        }
+        for key in _COMPILED_KEYS:
+            moments = (
+                np.zeros((0, *full[key]))
+                if block_moments is None or block_moments[position][key] is None
+                else np.asarray(block_moments[position][key])
+            )
+            model["b" + key] = np.ascontiguousarray(
+                np.broadcast_to(moments, (len(moments), *full[key])), dtype=np.float64
+            )
+        model.update(
+            kernel_group=np.ascontiguousarray(item.kernel_group, dtype=np.int64),
+            overdispersion=np.ascontiguousarray(
+                np.arange(n_kernels)[np.asarray(item.overdispersion, dtype=np.intp)],
+                dtype=np.int64,
+            ),
+            kernel_coef_loc=np.ascontiguousarray(item.kernel_coef_loc, dtype=np.int64),
+            sample_size=float(item.sample_size),
+            weight=float(item.weight),
+        )
+        models.append(model)
+    kernel_coef_loc = np.unique(np.concatenate(kernel_coef_locs))
+    if not np.array_equal(kernel_coef_loc, np.arange(len(kernel_coef_loc))):
+        raise ValueError("kernel_coef_loc must form one global contiguous mapping")
+    flat_starts = np.empty((len(starts), sum(a * g for a, g in shapes)))
+    for row, start in enumerate(starts):
+        if fix_gene_coef and start is None:
+            raise ValueError("fixed grouped gene coefficients require init_gene_coef")
+        if start is not None and len(start) != len(inputs):
+            raise ValueError("init_gene_coef must have one array per input")
+        values = []
+        for position, (n_annotations, n_groups) in enumerate(shapes):
+            eta = (
+                np.ones((n_annotations, n_groups))
+                if start is None
+                else np.asarray(start[position], float)
+            )
+            if (
+                eta.shape != (n_annotations, n_groups)
+                or not np.isfinite(eta).all()
+                or np.any(eta < 0)
+            ):
+                raise ValueError(
+                    "init_gene_coef must have finite nonnegative shape "
+                    f"{(n_annotations, n_groups)}"
+                )
+            values.append(eta.ravel())
+        flat_starts[row] = np.concatenate(values)
+    output = _core.fit_jobs(
+        models,
+        len(kernel_coef_loc),
+        np.asarray([-1 if block is None else block for block in blocks], np.int64),
+        flat_starts,
+        bool(fix_gene_coef),
+        int(max_iter),
+        float(tol),
+    )
+    jobs, objectives = [], []
+    for job in range(len(blocks)):
+        for condition in output["near_singular"][job]:
+            logger.warning(
+                "event=near_singular_moment_system condition_number=%.6g", condition
+            )
+        status = int(output["status"][job])
+        if status:
+            error = (np.linalg.LinAlgError if status == 1 else RuntimeError)(
+                output["message"][job]
+            )
+            jobs.append(error)
+            objectives.append(None)
+            continue
+        results, theta_at, eta_at = [], 0, 0
+        for position, item in enumerate(inputs):
+            n_kernels = item.totals["tr0"].shape[0]
+            n_annotations, n_groups = shapes[position]
+            size = n_annotations * n_groups
+            results.append(
+                {
+                    "theta": output["theta"][
+                        job, theta_at : theta_at + n_kernels
+                    ].copy(),
+                    "residual": float(output["residual"][job, position]),
+                    "gene_coef": output["gene_coef"][job, eta_at : eta_at + size]
+                    .reshape(n_annotations, n_groups)
+                    .copy(),
+                    "trace": output["trace"][
+                        job, theta_at : theta_at + n_kernels
+                    ].copy(),
+                    "n_iter": int(output["n_iter"][job]),
+                    "converged": bool(output["converged"][job]),
+                    "convergence_delta": float(output["shift"][job]),
+                    "psd_min_eigenvalues": np.empty(0),
+                }
+            )
+            theta_at += n_kernels
+            eta_at += size
+        jobs.append(results)
+        objectives.append(float(output["objective"][job]))
+    return jobs, objectives
+
+
+def _validate_fit_input(item) -> None:
+    """Geometry checks shared by every alternating fit of one model."""
+    kernel_groups = np.asarray(item.kernel_group, dtype=np.intp)
+    overdispersion = np.asarray(item.overdispersion, dtype=np.intp)
+    kernel_coef_loc = np.asarray(item.kernel_coef_loc, dtype=np.intp)
+    n_kernels = item.totals["tr0"].shape[0]
+    if not np.isfinite(item.sample_size) or item.sample_size <= 0:
+        raise ValueError("sample_size must be positive and finite")
+    if kernel_groups.shape != (n_kernels,) or kernel_coef_loc.shape != (n_kernels,):
+        raise ValueError("kernel_group/kernel_coef_loc geometry does not match totals")
+    if np.any(kernel_coef_loc < 0) or not np.isfinite(item.weight) or item.weight <= 0:
+        raise ValueError("parameter locations must be nonnegative and weight positive")
+    n_kernel_groups = int(kernel_groups.max()) + 1 if np.any(kernel_groups >= 0) else 0
+    if n_kernel_groups < 1 or np.any(np.delete(kernel_groups, overdispersion) < 0):
+        raise ValueError(
+            "kernel groups must partition heritable and overdispersion kernels"
+        )
 
 
 def _alternating_fit_once(

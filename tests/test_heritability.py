@@ -491,6 +491,8 @@ def test_unconverged_jackknife_retains_finite_standard_errors(fitted, monkeypatc
             result = [{**fit, "converged": False} for fit in result]
         return result
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", force_one_failure)
     fitted.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
     result = estimate_random_hsq(

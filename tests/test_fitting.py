@@ -361,26 +361,47 @@ def random_burden_inputs(n_genes=40, n_burden=3, seed=0, signal=0.3):
 # ---------------------------------------------------------------------------
 
 
-def test_analytic_gradient_matches_finite_differences():
-    """The gradient replaces an autodiff dependency, so it is checked directly."""
-    from kasm.fitting import _objective_and_gradient
+@pytest.mark.parametrize("rtol", [None, 0.3])
+def test_exact_derivatives_match_finite_differences(monkeypatch, rtol):
+    """The refinement's gradient and Hessian, on and off the variance floor.
 
+    A real floor is far too sharp for finite differences, so the floored case
+    raises it until it binds for some genes and not others.
+    """
+    from kasm import fitting
+    from kasm.fitting import _objective_derivatives, _packed_covariances
+
+    if rtol is not None:
+        monkeypatch.setattr(fitting, "VARIANCE_RTOL", rtol)
     burden_beta, burden_cov, _ = random_burden_inputs()
-    rng = np.random.default_rng(1)
-    for _ in range(5):
-        weights = rng.normal(size=burden_beta.shape[1])
-        _, gradient = _objective_and_gradient(weights, burden_beta, burden_cov)
-        numeric = np.zeros_like(gradient)
-        step = 1e-6
-        for position in range(len(weights)):
-            forward, backward = weights.copy(), weights.copy()
-            forward[position] += step
-            backward[position] -= step
-            numeric[position] = (
-                _objective_and_gradient(forward, burden_beta, burden_cov)[0]
-                - _objective_and_gradient(backward, burden_beta, burden_cov)[0]
-            ) / (2 * step)
-        np.testing.assert_allclose(gradient, numeric, rtol=1e-5, atol=1e-6)
+    diagonals = np.einsum("gii->gi", burden_cov)
+    packed = _packed_covariances(burden_cov)
+    weights = np.random.default_rng(2).normal(size=burden_beta.shape[1])
+    variance = np.einsum("i,gij,j->g", weights, burden_cov, weights)
+    floor = fitting.VARIANCE_RTOL * (diagonals @ (weights * weights))
+    floored = variance < floor
+    assert floored.any() == (rtol is not None) and not floored.all()
+
+    def derivatives(w):
+        return _objective_derivatives(w, burden_beta, packed)
+
+    value, gradient, hessian = derivatives(weights)
+    expected = np.sum((burden_beta @ weights) ** 2 / np.maximum(variance, floor))
+    assert value == pytest.approx(expected)
+    step = 1e-6
+    units = np.eye(len(weights))
+    numeric_gradient = [
+        (derivatives(weights + step * u)[0] - derivatives(weights - step * u)[0])
+        / (2 * step)
+        for u in units
+    ]
+    numeric_hessian = [
+        (derivatives(weights + step * u)[1] - derivatives(weights - step * u)[1])
+        / (2 * step)
+        for u in units
+    ]
+    np.testing.assert_allclose(gradient, numeric_gradient, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(hessian, numeric_hessian, rtol=1e-5, atol=1e-6)
 
 
 def test_objective_is_scale_and_sign_invariant():
@@ -431,7 +452,53 @@ def _across_gradient_norm(burden_beta, burden_cov, weights):
 def test_weights_are_a_stationary_point():
     burden_beta, burden_cov, _ = random_burden_inputs()
     weights = optimal_1d_weights(burden_beta, burden_cov)
-    assert _across_gradient_norm(burden_beta, burden_cov, weights) < 1e-6
+    assert _across_gradient_norm(burden_beta, burden_cov, weights) < 1e-10
+
+
+def test_every_point_in_a_basin_climbs_to_the_same_weights():
+    """The choice cannot hinge on where in a basin a start begins."""
+    from kasm.fitting import (
+        _local_maximum,
+        _objective_derivatives,
+        _packed_covariances,
+    )
+
+    burden_beta, burden_cov, _ = random_burden_inputs(n_genes=200)
+    weights = optimal_1d_weights(burden_beta, burden_cov)
+    packed = _packed_covariances(burden_cov)
+
+    def derivatives(w):
+        return _objective_derivatives(w, burden_beta, packed)
+
+    value = total_chisq(burden_beta, burden_cov, weights)
+    rng = np.random.default_rng(5)
+    for size in (1e-6, 1e-3, 1e-2):
+        start = weights * (1 + size * rng.normal(size=len(weights))) * 7.0
+        climbed, climbed_value = _local_maximum(start, derivatives)
+        np.testing.assert_allclose(
+            normalize_weights(climbed), weights, rtol=1e-10, atol=1e-13
+        )
+        assert climbed_value == pytest.approx(value, rel=1e-14)
+
+
+def test_rounding_does_not_change_the_weights():
+    """Last-digit noise in the inputs must not move the search to another basin.
+
+    Many weak genes give a flat objective with several local maxima, where a
+    first-order search lands in rounding-dependent basins.
+    """
+    burden_beta, burden_cov, _ = random_burden_inputs(
+        n_genes=300, n_burden=3, seed=11, signal=0.0
+    )
+    reference = optimal_1d_weights(burden_beta, burden_cov)
+    rng = np.random.default_rng(3)
+    for _ in range(3):
+        noisy = burden_beta * (1 + 1e-15 * rng.normal(size=burden_beta.shape))
+        np.testing.assert_allclose(
+            optimal_1d_weights(noisy, burden_cov), reference, rtol=1e-9, atol=1e-12
+        )
+    reversed_order = optimal_1d_weights(burden_beta[::-1], burden_cov[::-1])
+    np.testing.assert_allclose(reversed_order, reference, rtol=1e-9, atol=1e-12)
 
 
 def brute_force_optimum(
@@ -519,6 +586,22 @@ def test_genes_without_burden_variance_are_ignored():
     )
 
 
+def test_columns_empty_in_every_gene_get_zero_weight():
+    """An empty MAF bin's column is zero in every gene; it cannot be weighted."""
+    burden_beta, burden_cov, _ = random_burden_inputs(n_genes=60, seed=4)
+    reference = optimal_1d_weights(burden_beta, burden_cov)
+
+    padded_beta = np.insert(burden_beta, 1, 0.0, axis=1)
+    padded_cov = np.zeros((len(burden_cov), 4, 4))
+    keep = [0, 2, 3]
+    padded_cov[np.ix_(range(len(burden_cov)), keep, keep)] = burden_cov
+    weights = optimal_1d_weights(padded_beta, padded_cov)
+    assert weights[1] == 0.0
+    np.testing.assert_allclose(
+        normalize_weights(weights[keep]), reference, rtol=1e-9, atol=1e-12
+    )
+
+
 def test_roundoff_variance_is_not_significant():
     """A rank-deficient gene projects to ~0 variance; that is not significance.
 
@@ -560,6 +643,94 @@ def test_small_but_real_variance_is_still_usable():
     )
     assert 1e-6 < ratio < 1e-2, ratio
     assert np.isfinite(statistics["pvalue"][1])
+
+
+def test_a_strong_gene_s_narrow_maximum_is_found():
+    """One gene's sharp optimum beats the broad one the generic starts reach.
+
+    Gene 0 is nearly collinear, so its term peaks at 100 within a few
+    milliradians of (0, 1); 200 weak genes make a broad maximum near (1, 0.2)
+    worth about 52, whose basin holds every generic start.
+    """
+    rng = np.random.default_rng(0)
+    burden_beta = np.vstack(
+        [[0.0, np.sqrt(1e-3)], [0.5, 0.1] + 0.05 * rng.normal(size=(200, 2))]
+    )
+    burden_cov = np.array([np.diag([1.0, 1e-5])] + [np.eye(2)] * 200)
+    peak = np.array([0.0, 1.0])
+
+    generic = optimal_1d_weights(burden_beta, burden_cov, n_gene_starts=0)
+    assert total_chisq(burden_beta, burden_cov, generic) < 60, (
+        "guard the premise: the generic starts miss the narrow maximum"
+    )
+    weights = optimal_1d_weights(burden_beta, burden_cov)
+    assert total_chisq(burden_beta, burden_cov, weights) >= total_chisq(
+        burden_beta, burden_cov, peak
+    )
+
+
+def test_genes_on_disjoint_columns_get_weights():
+    """Each gene's variants in one burden column, as in a small dataset.
+
+    The pooled start then has no variance in some gene's columns; that gene
+    says nothing about it, where 0/0 used to stop the search.
+    """
+    beta = np.array([[1.0, 0.0], [0.0, 2.0], [0.5, 0.0]])
+    cov = np.array([np.diag([1.0, 0.0]), np.diag([0.0, 1.0]), np.diag([2.0, 0.0])])
+    weights = optimal_1d_weights(beta, cov)
+    # Every direction with both weights nonzero attains 1 + 4 + 0.125.
+    assert np.all(weights != 0)
+    np.testing.assert_allclose(total_chisq(beta, cov, weights), 5.125)
+    block = np.zeros((3, 3))
+    block[:2, :2] = [[1.0, 0.3], [0.3, 1.0]]
+    weights = optimal_1d_weights(
+        np.array([[1.0, 0.5, 0.0], [0.0, 0.0, 1.0]]),
+        np.array([block, np.diag([0.0, 0.0, 1.0])]),
+    )
+    assert np.isfinite(weights).all() and weights[2] != 0
+
+
+def test_a_score_along_a_null_direction_makes_no_pole():
+    """LD-panel mismatch can leave a score where its covariance has no variance.
+
+    Gene 2's covariance is singular and its beta has a part along the null
+    direction. The raw objective there rides the variance floor to a huge value;
+    the search must neither see that pole nor climb to it, and the other genes'
+    scores must not change at all.
+    """
+    from kasm.fitting import (
+        _covariance_range,
+        _local_maximum,
+        _objective_derivatives,
+        _packed_covariances,
+        _search_inputs,
+    )
+
+    burden_beta, burden_cov, _ = random_burden_inputs(n_genes=20, seed=41)
+    values, vectors = np.linalg.eigh(burden_cov[2])
+    values[0] = 0.0
+    burden_cov[2] = vectors @ np.diag(values) @ vectors.T
+    null_direction = vectors[:, 0]
+    burden_beta[2] += 0.05 * np.linalg.norm(burden_beta[2]) * null_direction
+
+    joint = burden_full_statistics(burden_beta, burden_cov, 1.0)["chisq"].sum()
+    raw_packed = _packed_covariances(burden_cov)
+    raw = _objective_derivatives(null_direction, burden_beta, raw_packed)[0]
+    assert raw > 1e3 * joint, "guard the premise: the raw objective has a pole"
+
+    assert total_chisq(burden_beta, burden_cov, null_direction) <= joint
+    inputs = _search_inputs(burden_beta, burden_cov)
+    _, climbed = _local_maximum(
+        null_direction, lambda w: _objective_derivatives(w, *inputs)
+    )
+    assert climbed <= joint
+    weights = optimal_1d_weights(burden_beta, burden_cov)
+    assert total_chisq(burden_beta, burden_cov, weights) <= joint
+
+    projected = _covariance_range(burden_beta, burden_cov)[0]
+    others = np.arange(len(burden_beta)) != 2
+    np.testing.assert_array_equal(projected[others], burden_beta[others])
+    assert abs(projected[2] @ null_direction) < 1e-12 * np.linalg.norm(burden_beta[2])
 
 
 def test_non_finite_statistics_are_rejected_up_front():

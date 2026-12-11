@@ -77,6 +77,19 @@ def test_interaction_design_is_the_annotated_subset(fitted):
         )
 
 
+def test_extension_pair_rows_match_the_extended_model(fitted):
+    """Pair rows rebuilt from grams equal the extended model's own LD pass."""
+    extension = fitted.suffstats.burden_extensions[ANNOTATION]
+    extended = fitted._with_burden_column(ANNOTATION).compute_suffstats()
+    assert extension.layout == extended.layout
+    expected = extended.suffstats.pair_trace()[:, extension.new_indices]
+    scale = np.abs(expected).max()
+    np.testing.assert_allclose(
+        extension.pair_trace, expected, rtol=1e-10, atol=1e-12 * scale
+    )
+    assert extension.pair_trace is extension.pair_trace
+
+
 @pytest.mark.parametrize("value", [0.0, 1.0])
 def test_constant_annotations_are_accepted(fitted, value):
     frame = fitted.dataset.variant_df().clone()
@@ -435,6 +448,8 @@ def test_unconverged_random_enrichment_replicate_retains_standard_errors(
             result = [{**fit, "converged": False} for fit in result]
         return result
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", force_one_failure)
     fitted.compute_jk_suffstats(exclude_genes=significant, n_jk_blocks=2)
     fit, result = fit_random_effects(
@@ -776,6 +791,8 @@ def test_enrichment_uses_one_augmented_fit_and_initializes_deletes(
         calls.append(kwargs)
         return solver(*args, **kwargs)
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", record_solver)
     fitted.compute_jk_suffstats(exclude_genes=significant, n_jk_blocks=n_blocks)
     fit, info = fit_random_effects(

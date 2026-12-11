@@ -16,26 +16,27 @@ import kasm
 from kasm import fitting, suffstats
 
 
-def test_one_gene_call_prepares_burden_and_covar_extensions(
+def test_one_pass_prepares_burden_and_covar_extensions(
     synthetic_dataset_no_ld, monkeypatch, tmp_path
 ):
     model = _covar_model(synthetic_dataset_no_ld)
-    reduced, loaded = [], []
-    original = suffstats.compute_gene_suffstats
+    swept, loaded = [], []
+    original = suffstats._core.gene_sweep
     load = model.dataset.load_ldm
 
-    def base(**kwargs):
-        reduced.append(kwargs["index"].n_kernels)
-        return original(**kwargs)
+    def sweep(data, targets, trace_only):
+        swept.append([target["kind"].size for target in targets])
+        return original(data, targets, trace_only)
 
     def ld(gene):
         loaded.append(gene)
         return load(gene)
 
-    monkeypatch.setattr(suffstats, "compute_gene_suffstats", base)
+    monkeypatch.setattr(suffstats._core, "gene_sweep", sweep)
     monkeypatch.setattr(model.dataset, "load_ldm", ld)
     model.compute_suffstats(extra_enrich_cols=["buried"])
-    assert reduced == [model.n_kernels] * len(model.genes)
+    extended = model._with_burden_column("buried")
+    assert swept == [[model.n_kernels, extended.n_kernels]]
     assert loaded == list(model.genes)
     stats = model.suffstats
     assert tuple(stats.burden_extensions) == ("buried",)
@@ -96,6 +97,8 @@ def test_every_augmented_coefficient_matches_dense_point_and_jk(
         aggregations.append(kwargs)
         return original_aggregate(**kwargs)
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", solve)
     monkeypatch.setattr(model, "compute_jk_suffstats", aggregate)
     kwargs = dict(

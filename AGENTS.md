@@ -11,8 +11,14 @@ runnable against `tests/data/n50/` and update it with interface changes.
   code/tests, schema versions, or manifest-based provenance.
 - Prefer reliable established libraries. Check existing dependency APIs and types
   before reimplementing capabilities or adding packages.
-- Use Python, Polars tables, and NumPy/SciPy numerics.
+- Use Python, Polars tables, and NumPy/SciPy numerics. The hot numerical core
+  (the per-gene LD sweep, LD panel loading, alternating random-effect fits and
+  the burden weight objective) is C++17 in `src/cpp/`, bound with nanobind as
+  `kasm._core` and calling SciPy's LAPACK; keep it single-threaded.
   Numerical computations take NumPy arrays and SciPy CSR buffers, not pandas, Dataset, or Model.
+- `kasm.fitting` keeps a Python twin of the compiled fit for PSD-constrained fits;
+  change `src/cpp/fit.cpp` and the twin together (`tests/test_compiled_fits.py`
+  holds them to each other).
 - Run deterministically with one BLAS/OpenMP thread, including tests and benchmarks.
 
 ## Statistical contracts
@@ -38,7 +44,7 @@ runnable against `tests/data/n50/` and update it with interface changes.
 
 - Use `uv run python ...` and `uv run --extra dev pytest ...`; keep each test under one minute.
 - Validate every change with `uv run --extra dev pytest` (committed 50-gene
-  fixture, ~10 s). Before handing off numerical changes, also run
+  fixture, ~10 s); `uv run` rebuilds `kasm._core` when `src/cpp/` changes. Before handing off numerical changes, also run
   `uv run --extra dev pytest --full` (local 1000-gene fixture).
 - Before validation, format only changed Python files with
   `uv run --extra dev ruff format <files>`.
