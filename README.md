@@ -111,6 +111,7 @@ for a in annots:
 columns = ["annotation", "random", "random_se", "fixed", "fixed_se"]
 with pl.Config(tbl_rows=-1, float_precision=2):
     print(pl.DataFrame(rows, schema=columns, orient="row"))
+# interface_pdb: random 3.73 (SE 0.55), fixed 3.58 (SE 0.32)
 # buried: random 2.41 (SE 0.15), fixed 2.35 (SE 0.07)
 # disordered: random 0.24 (SE 0.13), fixed 0.54 (SE 0.05)
 ```
