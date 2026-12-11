@@ -202,6 +202,8 @@ def test_joint_nonconvergence_retains_finite_standard_errors(class_models, monke
             results = [{**result, "converged": False} for result in results]
         return results
 
+    # Observe the per-replicate Python reference solver.
+    monkeypatch.setattr(fitting, "_uses_python_solver", lambda inputs: True)
     monkeypatch.setattr(fitting, "alternating_fit", report_failed_delete_block)
     result = estimate_joint_random_hsq(
         prepare_jk(class_models, [], 3),

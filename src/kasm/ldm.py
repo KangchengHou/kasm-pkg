@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import functools
+import mmap
+import os
 import struct
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
+import polars as pl
 import scipy.sparse as sps
 
 from kasm.dataset import parse_variant_ids
 
 _CHUNK = struct.Struct("<8sQQ")
+_LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
 _CHUNK_MAGIC = b"KASMLD1\0"
 _I4 = np.dtype("<i4")
 _F8 = np.dtype("<f8")
@@ -175,7 +181,8 @@ def _pack_chunk(matrix: sps.spmatrix, vector: np.ndarray) -> bytes:
     )
 
 
-def _unpack_chunk(payload: bytes) -> tuple[sps.csr_matrix, np.ndarray]:
+def _chunk_shape(payload: bytes) -> tuple[int, int]:
+    """A matrix chunk's rows and stored entries, after checking its header."""
     if len(payload) < _CHUNK.size:
         raise ValueError("truncated LDM matrix chunk")
     magic, n, nnz = _CHUNK.unpack_from(payload)
@@ -186,6 +193,11 @@ def _unpack_chunk(payload: bytes) -> tuple[sps.csr_matrix, np.ndarray]:
         raise ValueError(
             f"invalid LDM matrix chunk length: expected {expected}, got {len(payload)}"
         )
+    return n, nnz
+
+
+def _unpack_chunk(payload: bytes) -> tuple[sps.csr_matrix, np.ndarray]:
+    n, nnz = _chunk_shape(payload)
     cursor = _CHUNK.size
     indptr = np.frombuffer(payload, _I4, n + 1, cursor)
     cursor += (n + 1) * 4
@@ -201,6 +213,201 @@ def _unpack_chunk(payload: bytes) -> tuple[sps.csr_matrix, np.ndarray]:
     return sps.csr_matrix((data, indices, indptr), shape=(n, n)), vector
 
 
+def _offsets(counts: np.ndarray) -> np.ndarray:
+    return np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
+
+
+# Messages for the compiled block checks' error codes.
+_BLOCK_ERRORS = {
+    1: "invalid CSR row offsets in LDM matrix chunk",
+    2: "invalid CSR column index in LDM matrix chunk",
+    3: "LDM matrix contains non-finite values for {gene!r}",
+    4: "LDM matrix chunk for {gene!r} needs sorted, distinct, mirrored indices",
+}
+
+
+@dataclass(frozen=True)
+class PanelBlocks:
+    """A panel's stored blocks, concatenated, and where a Dataset reads them.
+
+    Block ``b`` owns rows ``row_offset[b]:row_offset[b + 1]`` of ``mean``,
+    CSR offsets from ``indptr_offset[b]`` and entries from ``nnz_offset[b]``.
+    Dataset gene ``g`` reads block ``block[g]``, none when it is -1, and
+    ``located`` gives each dataset variant's row in its gene's block, or -1
+    off the panel.
+    """
+
+    located: np.ndarray
+    block: np.ndarray
+    row_offset: np.ndarray
+    indptr_offset: np.ndarray
+    nnz_offset: np.ndarray
+    indptr: np.ndarray
+    indices: np.ndarray
+    data: np.ndarray
+    mean: np.ndarray
+
+    @classmethod
+    def identity(cls, n_genes: int, n_variants: int) -> PanelBlocks:
+        offset = np.zeros(1, dtype=np.int64)
+        return cls(
+            located=np.full(n_variants, -1, dtype=np.int32),
+            block=np.full(n_genes, -1, dtype=np.int32),
+            row_offset=offset,
+            indptr_offset=offset,
+            nnz_offset=offset,
+            indptr=np.zeros(0, dtype=np.int32),
+            indices=np.zeros(0, dtype=np.int32),
+            data=np.zeros(0),
+            mean=np.zeros(0),
+        )
+
+
+@dataclass(frozen=True)
+class _PanelIndex:
+    """A panel's gene and variant metadata and its member table."""
+
+    gene_names: tuple[str, ...]
+    gene_position: dict[str, int]
+    byte_offsets: np.ndarray
+    variant_bytes: bytes
+    members: dict[str, ZipInfo]
+
+
+@functools.lru_cache(maxsize=1)
+def _panel_index(path: str, version: tuple[int, ...]) -> _PanelIndex:
+    """Read a panel's metadata once; the most recent panel stays cached.
+
+    Every Dataset on one panel opens its own loader, and the metadata is the
+    costly part of opening. ``version`` holds the file's inode, size and
+    change times, so a rewritten panel is read again.
+    """
+    with ZipFile(path) as archive:
+        gene_names = tuple(archive.read("meta/genes.txt").decode().splitlines())
+        if len(set(gene_names)) != len(gene_names):
+            raise ValueError("LDM metadata contains duplicate gene names")
+        byte_offsets = np.frombuffer(
+            archive.read("meta/gene_byte_offsets.i8"), dtype="<i8"
+        )
+        variant_bytes = archive.read("meta/variant_ids.txt")
+        members = {info.filename: info for info in archive.infolist()}
+    if len(byte_offsets) != len(gene_names) + 1:
+        raise ValueError("LDM metadata offset counts do not match its genes")
+    if (
+        byte_offsets[0] != 0
+        or np.any(byte_offsets[1:] < byte_offsets[:-1])
+        or byte_offsets[-1] != len(variant_bytes)
+    ):
+        raise ValueError("LDM metadata contains invalid offsets")
+    return _PanelIndex(
+        gene_names=gene_names,
+        gene_position={gene: position for position, gene in enumerate(gene_names)},
+        byte_offsets=byte_offsets,
+        variant_bytes=variant_bytes,
+        members=members,
+    )
+
+
+def _read_member(archive: mmap.mmap, members: dict[str, ZipInfo], name: str) -> bytes:
+    """A member's decompressed, CRC-checked payload from a mapped archive."""
+    info = members[name]
+    header = _LOCAL_HEADER.unpack_from(archive, info.header_offset)
+    if header[0] != b"PK\x03\x04":
+        raise BadZipFile(f"bad local file header for {name!r}")
+    start = info.header_offset + _LOCAL_HEADER.size + header[-2] + header[-1]
+    raw = archive[start : start + info.compress_size]
+    if info.compress_type == ZIP_STORED:
+        payload = raw
+    elif info.compress_type == ZIP_DEFLATED:
+        payload = zlib.decompress(raw, -15, info.file_size)
+    else:
+        raise BadZipFile(f"unsupported compression for {name!r}")
+    if len(payload) != info.file_size or zlib.crc32(payload) != info.CRC:
+        raise BadZipFile(f"bad CRC-32 for {name!r}")
+    return payload
+
+
+@dataclass(frozen=True)
+class _StoredBlocks:
+    """Every block of a panel, unpacked in the panel's gene order.
+
+    The arrays are those of :class:`PanelBlocks`, read-only, with block ``b``
+    the panel's gene ``b``. ``failure`` holds, for each block that cannot be
+    read, the error's type and arguments, raised when a Dataset uses it.
+    """
+
+    row_offset: np.ndarray
+    indptr_offset: np.ndarray
+    nnz_offset: np.ndarray
+    indptr: np.ndarray
+    indices: np.ndarray
+    data: np.ndarray
+    mean: np.ndarray
+    failure: dict[int, tuple[type[Exception], tuple]]
+
+
+@functools.lru_cache(maxsize=1)
+def _stored_blocks(path: str, version: tuple[int, ...]) -> _StoredBlocks:
+    """Decompress and check a panel's blocks once; the most recent stays cached.
+
+    Datasets on one panel share these arrays, so a panel is unpacked once per
+    process however many Datasets use it.
+    """
+    from kasm import _core
+
+    index = _panel_index(path, version)
+    n_blocks = len(index.gene_names)
+    rows = np.zeros(n_blocks, dtype=np.int64)
+    nnz = np.zeros(n_blocks, dtype=np.int64)
+    payloads, readable, failure = [], [], {}
+    with open(path, "rb") as file:
+        stat = os.fstat(file.fileno())
+        if (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != version:
+            raise ValueError(f"LD panel {path} changed while in use")
+        archive = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+    with archive:
+        for position, gene in enumerate(index.gene_names):
+            try:
+                payload = _read_member(archive, index.members, f"matrix/{gene}.bin")
+                rows[position], nnz[position] = _chunk_shape(payload)
+            except (BadZipFile, KeyError, ValueError, zlib.error) as error:
+                failure[position] = (type(error), error.args)
+                continue
+            payloads.append(payload)
+            readable.append(position)
+    # A block that cannot be read keeps one CSR offset and no rows.
+    row_offset = _offsets(rows)
+    indptr_offset = _offsets(rows + 1)
+    nnz_offset = _offsets(nnz)
+    indptr = np.zeros(indptr_offset[-1], dtype=np.int32)
+    indices = np.empty(nnz_offset[-1], dtype=np.int32)
+    data = np.empty(nnz_offset[-1])
+    mean = np.empty(row_offset[-1])
+    readable = np.asarray(readable, dtype=np.intp)
+    error = np.empty(len(readable), dtype=np.int32)
+    _core.unpack_panel_blocks(
+        payloads,
+        rows[readable],
+        nnz[readable],
+        row_offset[readable],
+        indptr_offset[readable],
+        nnz_offset[readable],
+        indptr,
+        indices,
+        data,
+        mean,
+        error,
+    )
+    for at in np.flatnonzero(error):
+        position = int(readable[at])
+        message = _BLOCK_ERRORS[int(error[at])].format(gene=index.gene_names[position])
+        failure[position] = (ValueError, (message,))
+    arrays = (row_offset, indptr_offset, nnz_offset, indptr, indices, data, mean)
+    for array in arrays:
+        array.setflags(write=False)
+    return _StoredBlocks(*arrays, failure=failure)
+
+
 class LDMLoader:
     """Load a compact correlation panel and align each gene to a Dataset."""
 
@@ -208,30 +415,20 @@ class LDMLoader:
         self.path = Path(path)
         if self.path.suffix != ".ldm" or not self.path.is_file():
             raise ValueError(f"LD panel must be a .ldm file, got {self.path}")
-        self._zfile = ZipFile(self.path)
-        try:
-            self._gene_names = self._zfile.read("meta/genes.txt").decode().splitlines()
-            if len(set(self._gene_names)) != len(self._gene_names):
-                raise ValueError("LDM metadata contains duplicate gene names")
-            self._gene_position = {
-                gene: position for position, gene in enumerate(self._gene_names)
-            }
-            self._byte_offsets = np.frombuffer(
-                self._zfile.read("meta/gene_byte_offsets.i8"), dtype="<i8"
-            )
-            self._variant_bytes = self._zfile.read("meta/variant_ids.txt")
-            expected_offsets = len(self._gene_names) + 1
-            if len(self._byte_offsets) != expected_offsets:
-                raise ValueError("LDM metadata offset counts do not match its genes")
-            if (
-                self._byte_offsets[0] != 0
-                or np.any(self._byte_offsets[1:] < self._byte_offsets[:-1])
-                or self._byte_offsets[-1] != len(self._variant_bytes)
-            ):
-                raise ValueError("LDM metadata contains invalid offsets")
-        except Exception:
-            self._zfile.close()
-            raise
+        stat = self.path.stat()
+        # Keys the process-wide caches of this panel's metadata and blocks.
+        self._key = (
+            str(self.path.resolve()),
+            (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns),
+        )
+        index = _panel_index(*self._key)
+        self._gene_names = index.gene_names
+        self._gene_position = index.gene_position
+        self._byte_offsets = index.byte_offsets
+        self._variant_bytes = index.variant_bytes
+        self._members = index.members
+        # Held for member reads and released by close().
+        self._file = open(self.path, "rb")  # noqa: SIM115
 
     @property
     def genes(self) -> set[str]:
@@ -260,7 +457,9 @@ class LDMLoader:
                 f"duplicate variant IDs requested for {gene!r}; LD would be structurally singular"
             )
         panel_ids = self._ids(gene)
-        matrix, vector = _unpack_chunk(self._zfile.read(f"matrix/{gene}.bin"))
+        with mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) as archive:
+            payload = _read_member(archive, self._members, f"matrix/{gene}.bin")
+        matrix, vector = _unpack_chunk(payload)
         if matrix.shape[0] != len(panel_ids):
             raise ValueError(f"LDM metadata and matrix disagree for {gene!r}")
         if not np.isfinite(matrix.data).all() or not np.isfinite(vector).all():
@@ -292,8 +491,66 @@ class LDMLoader:
         full_vector[out_positions] = vector[rows]
         return LDM(full, full_vector, n_covered=rows.size)
 
+    def _load_blocks(
+        self, genes, variant_ids: pl.Series, gene_offset: np.ndarray
+    ) -> PanelBlocks:
+        """Align every gene's block at once; genes not in the panel get none.
+
+        ``variant_ids`` are a Dataset's distinct canonical IDs in gene-major
+        order, with gene ``g`` at rows ``gene_offset[g]:gene_offset[g + 1]``.
+        The result matches :meth:`load_gene_ldm` gene by gene.
+        """
+        from kasm import _core
+        from kasm.dataset import _id_buffer
+
+        genes = list(genes)
+        block = np.asarray(
+            [self._gene_position.get(gene, -1) for gene in genes], dtype=np.int32
+        )
+        present = np.flatnonzero(block >= 0)
+        begin = np.zeros(len(genes), dtype=np.int64)
+        end = np.zeros(len(genes), dtype=np.int64)
+        begin[present] = self._byte_offsets[block[present]]
+        end[present] = self._byte_offsets[block[present] + 1]
+        requested, offset = _id_buffer(variant_ids)
+        n_ids = np.empty(len(genes), dtype=np.int64)
+        located = np.empty(len(variant_ids), dtype=np.int32)
+        _core.match_panel_ids(
+            self._variant_bytes,
+            begin,
+            end,
+            requested,
+            offset,
+            np.asarray(gene_offset, dtype=np.int64),
+            n_ids,
+            located,
+        )
+        stored = _stored_blocks(*self._key)
+        if stored.failure:
+            for g in present:
+                if int(block[g]) in stored.failure:
+                    kind, args = stored.failure[int(block[g])]
+                    raise kind(*args)
+        rows = np.diff(stored.row_offset)[block[present]]
+        disagree = present[rows != n_ids[present]]
+        if disagree.size:
+            raise ValueError(
+                f"LDM metadata and matrix disagree for {genes[disagree[0]]!r}"
+            )
+        return PanelBlocks(
+            located=located,
+            block=block,
+            row_offset=stored.row_offset,
+            indptr_offset=stored.indptr_offset,
+            nnz_offset=stored.nnz_offset,
+            indptr=stored.indptr,
+            indices=stored.indices,
+            data=stored.data,
+            mean=stored.mean,
+        )
+
     def close(self) -> None:
-        self._zfile.close()
+        self._file.close()
 
     def __enter__(self):
         return self

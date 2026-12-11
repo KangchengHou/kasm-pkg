@@ -38,9 +38,37 @@ def _variant_series(variant_ids) -> pl.Series:
     return ids
 
 
+def _id_buffer(ids: pl.Series) -> tuple[bytes, np.ndarray]:
+    """IDs as one UTF-8 buffer with n + 1 byte offsets; a null is empty."""
+    offset = np.zeros(len(ids) + 1, dtype=np.int64)
+    np.cumsum(ids.str.len_bytes().fill_null(0).to_numpy(), out=offset[1:])
+    return ids.str.join("").cast(pl.Binary).item(), offset
+
+
+def _check_variant_ids(ids: pl.Series) -> tuple[bytes, np.ndarray]:
+    """Reject nulls and IDs that are not canonical [chr]:[pos]:[ref]:[alt].
+
+    Returns the IDs' buffer and offsets from :func:`_id_buffer`.
+    """
+    from kasm import _core
+
+    buffer = _id_buffer(ids)
+    bad = np.empty(len(ids), dtype=np.uint8)
+    _core.check_variant_ids(*buffer, bad)
+    bad = bad.astype(bool) | ids.is_null().to_numpy()
+    if bad.any():
+        examples = ids.filter(pl.Series(bad)).head(5).to_list()
+        raise ValueError(
+            f"{int(bad.sum())} variant IDs are not canonical "
+            f"[chr]:[pos]:[ref]:[alt]: {examples}"
+        )
+    return buffer
+
+
 def parse_variant_ids(variant_ids) -> pl.DataFrame:
     """Validate and split IDs, including their canonical string spelling."""
     ids = _variant_series(variant_ids)
+    _check_variant_ids(ids)
     fields = ids.str.split_exact(":", 3).struct.unnest()
     chrom = fields["field_0"]
     parsed = fields.with_columns(
@@ -51,23 +79,6 @@ def parse_variant_ids(variant_ids) -> pl.DataFrame:
         pl.col("field_2").alias("ref"),
         pl.col("field_3").alias("alt"),
     )
-    bad = parsed.select(
-        pl.any_horizontal(
-            ids.is_null(),
-            ids.str.count_matches(":") != 3,
-            pl.col("chrom_rank").is_null(),
-            pl.col("pos").is_null(),
-            ~pl.col("field_1").str.contains(r"^[1-9][0-9]*$"),
-            pl.col("ref").is_null() | (pl.col("ref") == ""),
-            pl.col("alt").is_null() | (pl.col("alt") == ""),
-        ).fill_null(True)
-    ).to_series()
-    if bad.any():
-        examples = ids.filter(bad).head(5).to_list()
-        raise ValueError(
-            f"{int(bad.sum())} variant IDs are not canonical "
-            f"[chr]:[pos]:[ref]:[alt]: {examples}"
-        )
     return parsed.select(
         "chrom_rank",
         "pos",
@@ -169,15 +180,21 @@ class Dataset:
         self._sample_size = float(sample_size)
         self._ldm_source = None if ldm is None else str(ldm)
         self._ldm_loader: LDMLoader | None = None
+        self._blocks = None
+        # Read-only arrays derived from the variant columns, shared by every
+        # Model on this Dataset.
+        self._derived: dict = {}
 
         for col in (beta_col, se_col):
             if variant_df.schema[col] != pl.Float64:
                 raise ValueError(f"{col!r} must be numeric")
-        se = variant_df[se_col]
+        variant_columns = _float_columns(variant_df)
+        se = variant_columns[se_col]
+        # Owned Float64 buffers hold nulls as NaN, so finiteness covers both.
         invalid_numeric = [
             column
-            for column, dtype in variant_df.schema.items()
-            if dtype == pl.Float64 and _invalid_numeric(variant_df[column])
+            for column, values in variant_columns.items()
+            if not np.isfinite(values).all()
         ]
         if se_col in invalid_numeric or (se <= 0).any():
             raise ValueError(f"{se_col!r} must be positive and finite")
@@ -190,12 +207,10 @@ class Dataset:
             )
 
         self.n_variants = len(variant_df)
-        gene_labels = np.asarray(variant_df["gene"].to_list(), dtype=object)
-        starts = np.concatenate(
-            [[0], np.flatnonzero(gene_labels[:-1] != gene_labels[1:]) + 1]
-        )
-        ends = np.concatenate([starts[1:], [self.n_variants]])
-        genes = tuple(gene_labels[start] for start in starts)
+        runs = variant_df["gene"].rle().struct.unnest()
+        ends = np.cumsum(runs["len"].to_numpy(), dtype=np.int64)
+        starts = ends - runs["len"].to_numpy()
+        genes = tuple(runs["value"].to_list())
         if len(set(genes)) != len(genes):
             raise ValueError("variant_df rows for each gene must be contiguous")
         gene_slices = {
@@ -205,6 +220,8 @@ class Dataset:
 
         self._variant_df = variant_df
         self._gene_df = aligned_gene_df
+        self._variant_columns = variant_columns
+        self._gene_columns = _float_columns(aligned_gene_df)
         self._genes = genes
         self._gene_slices = MappingProxyType(gene_slices)
         self._variants_per_gene = MappingProxyType(
@@ -233,11 +250,11 @@ class Dataset:
         copy. This keeps the contract independent of the input dtypes.
         """
         rows = slice(None) if gene is None else self._gene_slices[gene]
-        return _numeric_values(self._variant_df, columns, rows, "variant_df")
+        return _numeric_values(self._variant_columns, columns, rows, "variant_df")
 
     def gene_values(self, columns):
         """Float64 gene covariate values in dataset gene order. Read-only."""
-        return _numeric_values(self._gene_df, columns, slice(None), "gene_df")
+        return _numeric_values(self._gene_columns, columns, slice(None), "gene_df")
 
     @property
     def beta(self) -> np.ndarray:
@@ -302,6 +319,31 @@ class Dataset:
             return LDM.identity(self.variants_per_gene[gene])
         return loader.load_gene_ldm(gene, self._gene_variant_ids(gene), _canonical=True)
 
+    def _panel_blocks(self):
+        """Every gene's aligned panel block, loaded once per Dataset."""
+        if self._blocks is None:
+            from kasm.ldm import PanelBlocks
+
+            gene_offset = np.asarray(
+                [0, *(self._gene_slices[gene].stop for gene in self._genes)],
+                dtype=np.int64,
+            )
+            if self.ldm_source is None:
+                self._blocks = PanelBlocks.identity(self.n_genes, self.n_variants)
+                return self._blocks
+            loader = self._get_ldm_loader()
+            for gene in self._genes:
+                if gene not in loader:
+                    logger.warning(
+                        "event=ldm_gene_missing gene=%s source=%s fallback=identity",
+                        gene,
+                        self.ldm_source,
+                    )
+            self._blocks = loader._load_blocks(
+                self._genes, self._variant_df["variant"], gene_offset
+            )
+        return self._blocks
+
     def close(self) -> None:
         """Release the LD panel handle."""
         if self._ldm_loader is not None:
@@ -321,26 +363,29 @@ class Dataset:
         )
 
 
-def _numeric_values(frame, columns, rows, table_name):
+def _float_columns(frame: pl.DataFrame) -> dict[str, np.ndarray]:
+    """Read-only NumPy views of every Float64 column."""
+    columns = {}
+    for name, dtype in frame.schema.items():
+        if dtype == pl.Float64:
+            values = frame[name].to_numpy(writable=False, allow_copy=False)
+            values.flags.writeable = False
+            columns[name] = values
+    return columns
+
+
+def _numeric_values(columns_by_name, columns, rows, table_name):
     """Expose validated Float64 buffers; only multi-column access allocates."""
     names = [columns] if isinstance(columns, str) else columns
-    schema = frame.schema
     for column in names:
-        if schema.get(column) != pl.Float64:
-            available = sorted(
-                name for name, dtype in schema.items() if dtype == pl.Float64
-            )
+        if column not in columns_by_name:
             raise KeyError(
-                f"{table_name} has no numeric column {column!r}; available: {available}"
+                f"{table_name} has no numeric column {column!r}; "
+                f"available: {sorted(columns_by_name)}"
             )
     if isinstance(columns, str):
-        return frame[columns].to_numpy(writable=False, allow_copy=False)[rows]
-    values = np.column_stack(
-        [
-            frame[column].to_numpy(writable=False, allow_copy=False)[rows]
-            for column in names
-        ]
-    )
+        return columns_by_name[columns][rows]
+    values = np.column_stack([columns_by_name[column][rows] for column in names])
     values.flags.writeable = False
     return values
 
@@ -363,26 +408,25 @@ def _float_series(values: pl.Series) -> pl.Series:
 
 def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
     """Validate and canonicalize IDs without changing variant-table row order."""
-    if isinstance(variant_df, pl.DataFrame):
-        frame = variant_df
-        missing = set(INDEX_NAMES) - set(frame.columns)
-        if missing:
-            raise ValueError(
-                "Polars variant_df must contain columns "
-                f"{INDEX_NAMES}, missing {sorted(missing)}"
-            )
-        if frame.height == 0:
-            raise ValueError("variant_df is empty")
-        if frame["variant"].n_unique() != frame.height:
-            raise ValueError("variant_df has duplicate variant IDs")
-    else:
+    if not isinstance(variant_df, pl.DataFrame):
         raise TypeError("variant_df must be a Polars DataFrame")
-
+    frame = variant_df
+    missing = set(INDEX_NAMES) - set(frame.columns)
+    if missing:
+        raise ValueError(
+            "Polars variant_df must contain columns "
+            f"{INDEX_NAMES}, missing {sorted(missing)}"
+        )
+    if frame.height == 0:
+        raise ValueError("variant_df is empty")
     if frame["variant"].dtype != pl.String or frame["gene"].dtype != pl.String:
         raise ValueError("variant and gene labels must be strings")
 
-    # Parsing rejects noncanonical spellings; accepted IDs are unchanged.
-    parse_variant_ids(frame["variant"])
+    # Accepted IDs are canonical and unchanged.
+    from kasm import _core
+
+    if _core.find_repeated_id(*_check_variant_ids(frame["variant"])) >= 0:
+        raise ValueError("variant_df has duplicate variant IDs")
 
     numeric_columns = [
         column for column, dtype in frame.schema.items() if _numeric_dtype(dtype)

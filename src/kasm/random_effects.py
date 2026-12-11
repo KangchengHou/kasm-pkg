@@ -547,34 +547,6 @@ def _burden_psd_constraint_basis(layout):
     return basis
 
 
-def _fit_point_and_deletes(
-    fit_once,
-    delete_blocks,
-    *,
-    point_start,
-    deleted_start,
-    started,
-):
-    """Run one point fit and its delete-block fits with a shared start policy."""
-    point = fit_once(None, point_start)
-    blocks = tuple(delete_blocks)
-    if len(blocks) == 1:
-        return point, [point]
-    start = deleted_start(point)
-    replicates = []
-    for position, block in enumerate(blocks):
-        replicate = fit_once(block, start)
-        replicates.append(replicate)
-        if (position + 1) % 10 == 0:
-            logger.info(
-                "event=fit_jk_progress blocks=%d/%d elapsed_seconds=%.3f",
-                position + 1,
-                len(blocks),
-                time.monotonic() - started,
-            )
-    return point, replicates
-
-
 def _gene_annot_hsq(theta, gene_coef, trace_by_annot, heritable):
     """LD-weighted hsq attributed to each gene-annotation column."""
     return np.asarray(gene_coef) * (
@@ -790,44 +762,25 @@ def _fit_random_effects(
             f"every jackknife block must contain a retained gene; empty blocks: {sorted(missing)}"
         )
 
-    def fit_once(block, start):
-        fit_inputs = (
-            inputs
-            if block is None
-            else [
-                dataclass_replace(
-                    item,
-                    totals={
-                        key: total - stats[name].blocks[key][block]
-                        for key, total in item.totals.items()
-                    },
-                )
-                for name, item in zip(stats, inputs, strict=True)
-            ]
-        )
-        try:
-            return fitting.alternating_fit(
-                fit_inputs,
-                init_gene_coef=start,
-                fix_gene_coef=fix_gene_coef,
-                max_iter=max_iter,
-                tol=tol,
-            )
-        except np.linalg.LinAlgError as error:
-            context = "point" if block is None else f"JK block {block}"
-            raise np.linalg.LinAlgError(f"random fit {context}: {error}") from error
-
     started = time.monotonic()
     logger.info(
         "event=fit_start method=random models=%d jk_blocks=%d", len(stats), n_jk_blocks
     )
-    point, replicates = _fit_point_and_deletes(
-        fit_once,
-        range(n_jk_blocks),
-        point_start=starts,
-        deleted_start=lambda fitted: [fit["gene_coef"] for fit in fitted],
-        started=started,
-    )
+    fit_options = dict(fix_gene_coef=fix_gene_coef, max_iter=max_iter, tol=tol)
+    try:
+        point = fitting.alternating_fit(inputs, init_gene_coef=starts, **fit_options)
+    except np.linalg.LinAlgError as error:
+        raise np.linalg.LinAlgError(f"random fit point: {error}") from error
+    if n_jk_blocks == 1:
+        replicates = [point]
+    else:
+        replicates = fitting.alternating_fit_deletes(
+            inputs,
+            [stats[name].blocks for name in stats],
+            n_jk_blocks,
+            [fit["gene_coef"] for fit in point],
+            **fit_options,
+        )
     logger.info(
         "event=fit_complete method=random iterations=%d converged=%s elapsed_seconds=%.3f",
         point[0]["n_iter"],

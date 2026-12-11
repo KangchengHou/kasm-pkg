@@ -45,8 +45,7 @@ class Model:
         self.layout = kernel_options.layout
 
         _validate_columns(dataset, kernel_options)
-        self._maf_masks = _maf_masks(dataset, kernel_options)
-        self.n_unbinned = _count_unbinned(dataset, kernel_options, self._maf_masks)
+        self._maf_masks, self.n_unbinned = _maf_masks(dataset, kernel_options)
         self.suffstats: SuffStats | None = None
         self.jk_suffstats: JKSuffStats | None = None
         self.burden_1d_wgts: dict[str, float] | None = None
@@ -244,6 +243,26 @@ class Model:
         se = self.dataset.variant_values(self.dataset.se_col, gene)
         return 1.0 / (se * np.sqrt(self.dataset.sample_size))
 
+    def _gene_het(self) -> np.ndarray:
+        """Per-gene sums of squared variant scales, in gene order. Read-only."""
+        key = (
+            "gene_het",
+            self.options.variant_variance_from_maf,
+            self.options.maf_col if self.options.variant_variance_from_maf else None,
+        )
+        het = self.dataset._derived.get(key)
+        if het is None:
+            sizes = np.fromiter(
+                self.dataset.variants_per_gene.values(),
+                dtype=np.intp,
+                count=self.dataset.n_genes,
+            )
+            starts = np.cumsum(sizes) - sizes
+            het = np.add.reduceat(self.variant_scale() ** 2, starts)
+            het.flags.writeable = False
+            self.dataset._derived[key] = het
+        return het
+
     def burden_wgts(self, gene: str | None = None) -> np.ndarray:
         """Burden weights ``U``, shape ``(m, n_burden)``.
 
@@ -253,23 +272,23 @@ class Model:
         return self._design(self.layout.burden_indices, gene)
 
     def burden_partition_codes(self, gene: str | None = None) -> np.ndarray | None:
-        """Integer burden-partition membership, factored independently by gene."""
+        """Integer burden-partition membership, factored independently by gene.
+
+        Codes number each gene's partitions in order of first appearance.
+        """
         column = self.options.within_gene_group_col
         if column is None:
             return None
-        if gene is not None:
-            values = self.dataset.variant_df(gene)[column]
-            levels = values.unique(maintain_order=True)
-            return np.asarray(
-                values.replace_strict(
-                    levels, pl.Series(range(len(levels))), return_dtype=pl.Int64
-                ),
-                dtype=np.intp,
-            )
-        codes = np.empty(self.dataset.n_variants, dtype=np.intp)
-        for name in self.dataset.genes:
-            codes[self.dataset.gene_slice(name)] = self.burden_partition_codes(name)
-        return codes
+        if gene is None:
+            frame = self.dataset.variant_df().select("gene", column)
+        else:
+            frame = self.dataset.variant_df(gene).select("gene", column)
+        first = (
+            frame.with_row_index("row")
+            .select("gene", pl.col("row").min().over("gene", column))
+            .select(pl.col("row").rank("dense").over("gene") - 1)
+        )
+        return first.to_series().to_numpy().astype(np.intp)
 
     def diag_kernel_weights(self, gene: str | None = None) -> np.ndarray:
         """Diagonal kernel weights, shape ``(m, n_diagonal)``.
@@ -301,29 +320,35 @@ class Model:
             ]
         )
 
-    def _design(self, kernel_indices, gene: str | None) -> np.ndarray:
+    def _design(
+        self, kernel_indices, gene: str | None, rows: slice | None = None, out=None
+    ):
         """Stack each kernel's annotation column, masked to its MAF bin.
 
-        Callers that walk every gene should build the whole design once and
-        slice it, rather than asking for one gene at a time: the columns are
-        re-extracted on each call.
+        Rows are one gene's, the given slice, or every variant. Callers that
+        walk every gene should build the design over many genes at once
+        rather than one gene at a time. The result is column-major: the
+        transpose of a (kernels, m) array, ``out`` when given.
         """
-        if gene is None:
-            rows, m = slice(None), self.dataset.n_variants
-        else:
-            rows = self.dataset.gene_slice(gene)
-            m = rows.stop - rows.start
+        if rows is None:
+            rows = slice(None) if gene is None else self.dataset.gene_slice(gene)
+        m = len(range(*rows.indices(self.dataset.n_variants)))
 
-        columns = []
-        for index in kernel_indices:
+        # Filled column by column into a column-major array: each copy is
+        # contiguous, and the transpose is a free row-major (kernels, m) view.
+        columns = np.empty((len(kernel_indices), m)) if out is None else out
+        for position, index in enumerate(kernel_indices):
             kernel_id = self.layout.kernel_ids[index]
-            values = np.asarray(
-                self.dataset.variant_values(kernel_id.col, gene), dtype=float
-            )
-            if kernel_id.maf_label is not None:
-                values = values * self._maf_masks[kernel_id.maf_label][rows]
-            columns.append(values)
-        return np.column_stack(columns) if columns else np.zeros((m, 0))
+            values = self.dataset.variant_values(kernel_id.col)[rows]
+            if kernel_id.maf_label is None:
+                columns[position] = values
+            else:
+                np.multiply(
+                    values,
+                    self._maf_masks[kernel_id.maf_label][rows],
+                    out=columns[position],
+                )
+        return columns.T
 
     def __repr__(self) -> str:
         return (
@@ -399,28 +424,37 @@ def _validate_columns(dataset: Dataset, options: KernelOptions) -> None:
             )
 
 
-def _maf_masks(dataset: Dataset, options: KernelOptions) -> dict[str, np.ndarray]:
-    """Float 0/1 membership mask per MAF bin, over all variants."""
+def _maf_masks(
+    dataset: Dataset, options: KernelOptions
+) -> tuple[dict[str, np.ndarray], int]:
+    """Float 0/1 membership mask per MAF bin, over all variants, and the count
+    of variants in no bin, which contribute to no stratified kernel.
+
+    The masks are read-only, and both are built once per Dataset for each MAF
+    column and binning.
+    """
     if not options.maf_bins:
-        return {}
-    maf = dataset.variant_values(options.maf_col)
-    return {
-        name: ((low <= maf) & (maf < high)).astype(np.float64)
-        for name, (low, high) in options.maf_bins.items()
-    }
-
-
-def _count_unbinned(dataset, options, masks) -> int:
-    """Variants in no MAF bin. They contribute to no stratified kernel."""
-    if not masks:
-        return 0
-    covered = np.zeros(dataset.n_variants, dtype=bool)
-    for mask in masks.values():
-        covered |= mask > 0
-    unbinned = int((~covered).sum())
+        return {}, 0
+    key = (
+        "maf_masks",
+        options.maf_col,
+        tuple((name, *bounds) for name, bounds in options.maf_bins.items()),
+    )
+    if key not in dataset._derived:
+        maf = dataset.variant_values(options.maf_col)
+        masks = {
+            name: ((low <= maf) & (maf < high)).astype(np.float64)
+            for name, (low, high) in options.maf_bins.items()
+        }
+        covered = np.zeros(dataset.n_variants, dtype=bool)
+        for mask in masks.values():
+            mask.flags.writeable = False
+            covered |= mask > 0
+        dataset._derived[key] = masks, int((~covered).sum())
+    masks, unbinned = dataset._derived[key]
     if unbinned == dataset.n_variants:
         raise ValueError(
             f"no variant falls in any MAF bin; check {options.maf_col!r} against "
             f"maf_bins {options.maf_bins}"
         )
-    return unbinned
+    return dict(masks), unbinned
