@@ -24,15 +24,6 @@ _I4 = np.dtype("<i4")
 _F8 = np.dtype("<f8")
 
 
-@dataclass(frozen=True)
-class KernelTraceStats:
-    """Trace quantities for a sparse kernel and an LDM."""
-
-    trace: float
-    self_pair_trace: float
-    diag_pair_weights: np.ndarray
-
-
 def _variant_id_array(variant_ids) -> np.ndarray:
     canonical = parse_variant_ids(variant_ids)["variant"]
     return np.asarray(canonical.to_list(), dtype=object)
@@ -101,46 +92,6 @@ class LDM:
         """Return ``design.T @ self @ design`` with one sparse multiply."""
         design = np.asarray(design)
         return design.T @ (self @ design)
-
-    def diag_pair_trace(
-        self, weights: np.ndarray, right_weights: np.ndarray | None = None
-    ) -> np.ndarray:
-        """Return square or rectangular diagonal-kernel pair traces without densifying."""
-        weights = np.asarray(weights)
-        right_weights = weights if right_weights is None else np.asarray(right_weights)
-        mean_squared = self._mean**2
-        weighted_mean = weights * self._mean[:, None]
-        result = (
-            weights.T @ self._sparse.multiply(self._sparse) @ right_weights
-            - 2.0
-            * (weighted_mean.T @ (self._sparse @ (right_weights * self._mean[:, None])))
-            + np.outer(weights.T @ mean_squared, right_weights.T @ mean_squared)
-        )
-        return np.asarray(result)
-
-    def kernel_trace_stats(self, kernel: sps.spmatrix) -> KernelTraceStats:
-        """Return a kernel's trace and pair-trace inputs without densifying."""
-        kernel_mean = kernel @ self._mean
-        mean_kernel_mean = float(self._mean @ kernel_mean)
-        sparse_kernel_mean = self._sparse @ kernel_mean
-        trace = float(kernel.multiply(self._sparse.T).sum() - mean_kernel_mean)
-
-        pair_trace = 0.0
-        diag_pair_weights = np.zeros(self.shape[0])
-        for start in range(0, self.shape[0], 256):
-            stop = min(start + 256, self.shape[0])
-            kernel_sparse_rows = kernel[start:stop] @ self._sparse
-            pair_trace += float(
-                kernel_sparse_rows.multiply(self._sparse[start:stop] @ kernel).sum()
-            )
-            diag_pair_weights += np.asarray(
-                kernel_sparse_rows.multiply(self._sparse[start:stop]).sum(axis=0)
-            ).ravel()
-        pair_trace -= 2.0 * float(sparse_kernel_mean @ kernel_mean)
-        pair_trace += mean_kernel_mean**2
-        diag_pair_weights -= 2.0 * self._mean * sparse_kernel_mean
-        diag_pair_weights += self._mean**2 * mean_kernel_mean
-        return KernelTraceStats(trace, pair_trace, diag_pair_weights)
 
     def stored_upper_pairs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return stored upper-triangle pair coordinates and LD values.
