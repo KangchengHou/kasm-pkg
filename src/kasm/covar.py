@@ -117,23 +117,36 @@ def _variant_values(values, size, field, name, gene):
     return values
 
 
+def _compact_codes(codes, size):
+    """Codes, negative for none, as int32 with -1 for none and every code
+    below ``size``: kept as they are when they are, else relabelled in order."""
+    members = codes >= 0
+    if members.any() and codes.max() >= size:
+        codes = codes.copy()
+        codes[members] = np.unique(codes[members], return_inverse=True)[1]
+    return np.where(members, codes, -1).astype(np.int32)
+
+
 def _group_codes(kernel, size, name, gene):
-    """A GroupPairs' groups as codes 0 .. G - 1, or -1 for none, and with
-    ``across`` its subgroups: the members' codes 0 .. for each group and
-    ``across`` value, else None."""
-    codes = _variant_values(kernel.groups, size, "groups", name, gene)
-    members = codes if codes.dtype == bool else codes >= 0
-    group = np.full(size, -1, dtype=np.int32)
-    group[members] = np.unique(codes[members], return_inverse=True)[1]
+    """A GroupPairs' groups as codes below the gene's size, -1 for none, and
+    with ``across`` its subgroups: a code for each group and ``across``
+    value among the members, else None."""
+    groups = _variant_values(kernel.groups, size, "groups", name, gene)
+    group = _compact_codes(
+        np.where(groups, 0, -1) if groups.dtype == bool else groups, size
+    )
     if kernel.across is None:
         return group, None
     across = _variant_values(kernel.across, size, "across", name, gene)
-    subgroup = np.full(size, -1, dtype=np.int32)
-    if members.any():
-        value = np.unique(across[members], return_inverse=True)[1]
-        key = group[members].astype(np.int64) * (value.max() + 1) + value
-        subgroup[members] = np.unique(key, return_inverse=True)[1]
-    return group, subgroup
+    members = group >= 0
+    if across.dtype == bool:
+        value, width = across.astype(np.int64), 2
+    else:
+        value = np.zeros(size, dtype=np.int64)
+        value[members] = np.unique(across[members], return_inverse=True)[1]
+        width = int(value.max(initial=0)) + 1
+    key = group.astype(np.int64) * width + value
+    return group, _compact_codes(np.where(members, key, -1), size)
 
 
 def _gene_covar_kernels(model):

@@ -1341,16 +1341,16 @@ def _covar_suffstats(model, beta_tilde):
     gene_offset = np.asarray(
         [0, *(dataset.gene_slice(gene).stop for gene in genes)], dtype=np.int64
     )
-    covar_arrays = {}
-    for name, group, name_parts, name_codes in zip(
-        names, groups, parts, codes, strict=True
-    ):
+    covar_arrays, support = {}, {}
+    for name, group in zip(names, groups, strict=True):
         options = model.options.kernel_groups[group]
-        with_indep = options["extra_covar_with_indep"]
-        support = dataset.variant_values(options["independent_col"]).astype(bool)
-        added = 2 if with_indep else 1
+        if group not in support:
+            support[group] = dataset.variant_values(options["independent_col"]).astype(
+                bool
+            )
+        added = 2 if options["extra_covar_with_indep"] else 1
         width = n_base + added
-        out = covar_arrays[name] = {
+        covar_arrays[name] = {
             "pair_trace": np.empty((n_genes, added, width)),
             "trace": np.empty((n_genes, added)),
             "quadform": np.empty((n_genes, added)),
@@ -1359,9 +1359,24 @@ def _covar_suffstats(model, beta_tilde):
             "pair_counts": np.empty(n_genes, dtype=np.int64),
             "eligible": np.empty(n_genes, dtype=np.uint8),
         }
-        for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
-            rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
-            chunk_offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
+    # A chunk's LD, scales and designs serve every kernel.
+    for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
+        rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
+        chunk_offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
+        chunk = dict(
+            _sweep_ld(blocks, g0, g1, rows),
+            **positions,
+            gene_offset=chunk_offset,
+            scale=np.ascontiguousarray(scale[rows]),
+            beta=np.ascontiguousarray(beta_tilde[rows]),
+            burden=model._design(layout.burden_indices, None, rows).T,
+            diag=model._design(layout.diagonal_indices, None, rows).T,
+            n_base=n_base,
+        )
+        for name, group, name_parts, name_codes in zip(
+            names, groups, parts, codes, strict=True
+        ):
+            out = covar_arrays[name]
             kernel_indptr, kernel_indices, kernel_minus, kernel_group, subgroup = (
                 _checked_covar_kernels(
                     name,
@@ -1369,28 +1384,24 @@ def _covar_suffstats(model, beta_tilde):
                     name_codes[g0:g1],
                     chunk_offset,
                     genes[g0:g1],
-                    support[rows],
+                    support[group][rows],
                 )
             )
             _core.covar_moments(
                 dict(
-                    _sweep_ld(blocks, g0, g1, rows),
-                    **positions,
-                    gene_offset=chunk_offset,
-                    scale=np.ascontiguousarray(scale[rows]),
-                    beta=np.ascontiguousarray(beta_tilde[rows]),
-                    burden=model._design(layout.burden_indices, None, rows).T,
-                    diag=model._design(layout.diagonal_indices, None, rows).T,
+                    chunk,
                     kernel_indptr=kernel_indptr,
                     kernel_indices=kernel_indices,
                     kernel_minus=kernel_minus,
                     kernel_group=kernel_group,
                     kernel_subgroup=subgroup,
-                    n_base=n_base,
-                    with_indep=with_indep,
+                    with_indep=model.options.kernel_groups[group][
+                        "extra_covar_with_indep"
+                    ],
                     **{key: value[g0:g1] for key, value in out.items()},
                 )
             )
+    for out in covar_arrays.values():
         out["eligible"] = out["eligible"].astype(bool)
     return covar_arrays, dict(zip(names, groups, strict=True))
 
