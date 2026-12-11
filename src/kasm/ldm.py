@@ -14,6 +14,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 import numpy as np
 import polars as pl
 import scipy.sparse as sps
+from scipy.linalg import eigh
+from scipy.sparse.csgraph import connected_components
 
 from kasm.dataset import parse_variant_ids
 
@@ -564,3 +566,118 @@ class LDMLoader:
 
     def __contains__(self, gene: str) -> bool:
         return gene in self._gene_position
+
+
+# ---------------------------------------------------------------------------
+# Pseudo-inverse quadratic forms of every gene's LD
+# ---------------------------------------------------------------------------
+
+_EPS = np.finfo(float).eps
+
+
+def _block_eigen(sparse: sps.csr_matrix, vectors):
+    """Eigenvalues of a symmetric sparse matrix and vectors rotated into its
+    eigenbasis, one connected block at a time.
+
+    Eigenpair ``k`` of a block is stored at the block's ``k``-th row, so every
+    position stays inside its block.
+    """
+    n = sparse.shape[0]
+    _, labels = connected_components(sparse, directed=False)
+    sizes = np.bincount(labels)
+    eigenvalues = sparse.diagonal().astype(float)
+    rotated = [np.array(vector, dtype=float) for vector in vectors]
+    if sizes.max(initial=1) == 1:
+        return eigenvalues, rotated
+    order = np.argsort(labels, kind="stable")
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    position = np.empty(n, dtype=np.intp)
+    position[order] = np.arange(n) - np.repeat(starts, sizes)
+    entries = sparse.tocoo()
+    entry_size = sizes[labels[entries.row]]
+    by_size = np.argsort(entry_size, kind="stable")
+    bounds = np.searchsorted(entry_size[by_size], np.unique(sizes[sizes > 1]))
+    for size, first in zip(np.unique(sizes[sizes > 1]), bounds):
+        blocks = np.flatnonzero(sizes == size)
+        slot = np.full(len(sizes), -1)
+        slot[blocks] = np.arange(len(blocks))
+        chosen = by_size[first : first + np.count_nonzero(entry_size == size)]
+        rows, cols = entries.row[chosen], entries.col[chosen]
+        dense = np.zeros((len(blocks), size, size))
+        dense[slot[labels[rows]], position[rows], position[cols]] = entries.data[chosen]
+        values, basis = np.linalg.eigh(dense)
+        members = order[starts[blocks][:, None] + np.arange(size)]
+        eigenvalues[members] = values
+        for out, vector in zip(rotated, vectors):
+            out[members] = np.einsum("bik,bi->bk", basis, vector[members])
+    return eigenvalues, rotated
+
+
+def _dense_pinv_quadform(covariance, vector, rtol):
+    """``vector' R+ vector`` and the retained rank from a dense eigensolve."""
+    values, basis = eigh((covariance + covariance.T) / 2, check_finite=False)
+    scale = np.max(np.abs(values), initial=0.0)
+    support = np.abs(values) > scale * rtol
+    if np.any(values[support] < 0):
+        raise np.linalg.LinAlgError("LD has negative supported eigenvalues")
+    projected = vector @ basis[:, support]
+    return max(float(np.sum(projected**2 / values[support])), 0.0), int(support.sum())
+
+
+def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
+    """Per gene, ``vector' R+ vector`` and the rank of ``R+`` for the gene
+    blocks of ``R = S - m m'``, dropping eigenvalues ``|l| <= rtol max|l|``.
+
+    This is exactly the dense eigendecomposition's answer without forming
+    ``R``. In the eigenbasis of ``S``'s small connected blocks, a gene's ``R``
+    is ``diag(d) - z z'``. Directions where ``z`` vanishes keep their
+    eigenvalue ``d``; on the rest, Sylvester inertia of the secular function
+    ``1 - sum z^2 / (d - s)`` counts the eigenvalues above the cut, and when
+    every one clears it the quadratic form is a Sherman-Morrison solve. A gene
+    whose eigenvalues come too close to the cut for that is solved densely.
+    """
+    sparse = sps.csr_matrix((sparse + sparse.T) / 2)
+    sizes = np.diff(gene_offset)
+    starts = gene_offset[:-1]
+    gene_of = np.repeat(np.arange(len(sizes)), sizes)
+    d, (z, c) = _block_eigen(sparse, (mean, vector))
+    z2 = z * z
+    rho = np.add.reduceat(z2, starts)
+    # The largest eigenvalue lies between max(second d, d_top - z_top^2) and
+    # d_top, so the cut does too.
+    order = np.lexsort((d, gene_of))
+    last = gene_offset[1:] - 1
+    top = order[last]
+    high = d[top]
+    second = np.where(sizes > 1, d[order[np.maximum(last - 1, starts)]], -np.inf)
+    low = np.maximum(second, high - z2[top])
+    cut_high, cut_low = (rtol * high)[gene_of], (rtol * low)[gene_of]
+    largest = np.maximum(np.maximum.reduceat(np.abs(d), starts), rho)
+    negligible = np.sqrt(rho)[gene_of] * np.abs(z) <= (8 * _EPS * largest)[gene_of]
+    dropped = negligible & (np.abs(d) <= cut_high)
+    unsure = dropped != (negligible & (np.abs(d) <= cut_low))
+    keep = ~dropped
+    retained = np.add.reduceat(keep.astype(np.int64), starts)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        kept_z2 = np.where(keep, z2, 0.0)
+        above = np.add.reduceat((keep & (d > cut_high)).astype(np.int64), starts)
+        secular = 1.0 - np.add.reduceat(
+            kept_z2 / np.where(keep, d - cut_high, 1.0), starts
+        )
+        exact = (
+            (high > 0)
+            & ~np.logical_or.reduceat(unsure, starts)
+            & (above + (secular > 0) - 1 == retained)
+        )
+        kept_d = np.where(keep, d, 1.0)
+        kept_c = np.where(keep, c, 0.0)
+        gamma = 1.0 - np.add.reduceat(kept_z2 / kept_d, starts)
+        coupling = np.add.reduceat(np.where(keep, z, 0.0) * kept_c / kept_d, starts)
+        value = np.add.reduceat(kept_c * kept_c / kept_d, starts) + coupling**2 / gamma
+    value = np.maximum(value, 0.0)
+    rank = retained.copy()
+    for gene in np.flatnonzero(~exact):
+        rows = slice(gene_offset[gene], gene_offset[gene + 1])
+        covariance = sparse[rows, rows].toarray() - np.outer(mean[rows], mean[rows])
+        value[gene], rank[gene] = _dense_pinv_quadform(covariance, vector[rows], rtol)
+    return value, rank, int((~exact).sum())

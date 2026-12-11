@@ -5,6 +5,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,14 @@ std::vector<int> to_ints(const Ints& values) {
   std::vector<int> out(values.size());
   for (std::size_t i = 0; i < values.size(); ++i) out[i] = static_cast<int>(values.data()[i]);
   return out;
+}
+
+template <class T>
+nb::ndarray<nb::numpy, T> owned_vector(std::vector<T> values) {
+  auto* owned = new std::vector<T>(std::move(values));
+  nb::capsule owner(owned, [](void* p) noexcept { delete static_cast<std::vector<T>*>(p); });
+  const std::size_t shape[1] = {owned->size()};
+  return nb::ndarray<nb::numpy, T>(owned->data(), 1, shape, owner);
 }
 
 OutDoubles to_array(std::vector<double> values, std::vector<std::size_t> shape) {
@@ -477,6 +486,45 @@ void dense_ldm(nb::dict d, Writable out) {
   }
 }
 
+// Every gene's scaled LD, R = S - m m', aligned to its variants: the sparse
+// part as one block-diagonal CSR over all rows and the rank-one vector m.
+nb::tuple aligned_ld(nb::dict d) {
+  Ints gene_offset = exact<Ints>(d["gene_offset"], "gene_offset");
+  if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
+    throw std::invalid_argument("invalid gene offsets");
+  const std::size_t genes = gene_offset.size() - 1;
+  for (std::size_t g = 0; g < genes; ++g)
+    if (gene_offset.data()[g + 1] < gene_offset.data()[g])
+      throw std::invalid_argument("gene offsets must not decrease");
+  const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
+  if (rows > static_cast<std::size_t>(INT32_MAX))
+    throw std::invalid_argument("too many variants for 32-bit column indices");
+  const kasm::PanelArrays panel = panel_arrays(d, gene_offset.data(), genes, rows);
+  std::vector<std::int64_t> indptr(rows + 1, 0);
+  std::vector<std::int32_t> indices;
+  std::vector<double> values, mean(rows, 0.0);
+  {
+    nb::gil_scoped_release release;
+    std::vector<int> inv, row_ptr, col;
+    std::vector<double> val, md;
+    for (std::size_t g = 0; g < genes; ++g) {
+      const std::int64_t off = gene_offset.data()[g];
+      const int n = static_cast<int>(gene_offset.data()[g + 1] - off);
+      kasm::align_gene(panel, static_cast<int>(g), n, off, inv, row_ptr, col, val, md);
+      for (int i = 0; i < n; ++i) {
+        for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) {
+          indices.push_back(static_cast<std::int32_t>(off + col[t]));
+          values.push_back(val[t]);
+        }
+        indptr[off + i + 1] = static_cast<std::int64_t>(indices.size());
+        mean[off + i] = md[i];
+      }
+    }
+  }
+  return nb::make_tuple(owned_vector(std::move(indptr)), owned_vector(std::move(indices)),
+                        owned_vector(std::move(values)), owned_vector(std::move(mean)));
+}
+
 // A string list: n + 1 nondecreasing offsets into a buffer.
 std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
   const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
@@ -668,6 +716,8 @@ NB_MODULE(_core, m) {
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("covar_moments", &covar_moments, nb::arg("data"),
         "Per-gene moments of one sparse covar kernel against each gene's LD.");
+  m.def("aligned_ld", &aligned_ld, nb::arg("data"),
+        "Every gene's scaled LD as block-diagonal CSR arrays and the rank-one vector.");
   m.def("dense_ldm", &dense_ldm, nb::arg("data"), nb::arg("out").noconvert(),
         "Write one gene's LD from the panel blocks as a dense matrix.");
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),

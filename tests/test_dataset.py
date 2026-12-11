@@ -13,7 +13,7 @@ from conftest import write_ldm
 
 import kasm
 from kasm.dataset import Dataset, parse_variant_ids
-from kasm.ldm import LDM, LDMLoader, _pack_chunk
+from kasm.ldm import LDM, LDMLoader, _dense_pinv_quadform, _pack_chunk, _pinv_quadforms
 
 # ---------------------------------------------------------------------------
 # Variant IDs
@@ -655,6 +655,74 @@ def test_ldm_scale_matches_dense_diagonal_multiplication():
     np.testing.assert_allclose(
         ldm.scale(d).toarray(), np.diag(d) @ ldm.toarray() @ np.diag(d)
     )
+
+
+# ---------------------------------------------------------------------------
+# Pseudo-inverse quadratic forms
+# ---------------------------------------------------------------------------
+
+
+def _dense_reference(model, rtol=1e-6):
+    dataset = model.dataset
+    beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
+    values, ranks = [], []
+    for gene in dataset.genes:
+        rows = dataset.gene_slice(gene)
+        covariance = dataset.load_ldm(gene).scale(model.variant_scale(gene)).toarray()
+        value, rank = _dense_pinv_quadform(covariance, beta_tilde[rows], rtol)
+        values.append(value)
+        ranks.append(rank)
+    return np.array(values), np.array(ranks)
+
+
+@pytest.mark.parametrize("maf_scaled", [False, True])
+def test_ld_pinv_quadform_matches_dense_eigendecomposition(
+    synthetic_dataset, synthetic_dataset_no_ld, test_dataset, maf_scaled
+):
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, test_dataset):
+        maf_col = "af" if "af" in dataset.variant_df().columns else "AF"
+        model = kasm.Model(
+            dataset,
+            kasm.KernelOptions(
+                maf_col=maf_col if maf_scaled else None,
+                burden_cols=["constant"],
+                variant_variance_from_maf=maf_scaled,
+            ),
+        )
+        result = model.compute_ld_pinv_quadform()
+        values, ranks = _dense_reference(model)
+        assert result["gene"].to_list() == dataset.genes
+        np.testing.assert_array_equal(result["rank"].to_numpy(), ranks)
+        np.testing.assert_allclose(result["quadform"].to_numpy(), values, rtol=1e-10)
+
+
+def test_pinv_quadforms_handle_null_directions_and_fall_back_near_the_cut():
+    # Gene 0: two identical variants (a null direction orthogonal to m), solved
+    # without a dense eigensolve. Gene 1: m nearly unit, so R = I - m m' has an
+    # eigenvalue of 1e-9 coupled to m and needs the dense path. Gene 2: a
+    # singleton.
+    sparse = sps.block_diag(
+        [sps.csr_matrix(np.full((2, 2), 1.0)), np.eye(2), np.array([[2.0]])],
+        format="csr",
+    )
+    mean = np.r_[0.2, 0.2, np.sqrt((1 - 1e-9) / 2) * np.ones(2), 0.5]
+    vector = np.array([0.3, -0.1, 0.7, 0.2, 1.1])
+    gene_offset = np.array([0, 2, 4, 5])
+    values, ranks, n_dense = _pinv_quadforms(sparse, mean, vector, gene_offset, 1e-6)
+    assert n_dense == 1
+    dense = sparse.toarray() - np.outer(mean, mean)
+    for gene in range(3):
+        rows = slice(gene_offset[gene], gene_offset[gene + 1])
+        value, rank = _dense_pinv_quadform(dense[rows, rows], vector[rows], 1e-6)
+        assert ranks[gene] == rank
+        assert values[gene] == pytest.approx(value, rel=1e-10)
+    assert list(ranks) == [1, 1, 1]
+
+
+def test_pinv_quadforms_reject_negative_supported_eigenvalues():
+    sparse = sps.csr_matrix(np.array([[1.0, 2.0], [2.0, 1.0]]))
+    with pytest.raises(np.linalg.LinAlgError, match="negative supported"):
+        _pinv_quadforms(sparse, np.zeros(2), np.ones(2), np.array([0, 2]), 1e-6)
 
 
 # ---------------------------------------------------------------------------

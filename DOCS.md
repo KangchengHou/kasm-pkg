@@ -348,6 +348,16 @@ The options are:
 10. `variant_variance_from_maf`: use $2p(1-p)$ instead of the observed-SE
     variant scale. Required for simulation.
 
+`Model.compute_ld_pinv_quadform(rtol=1e-6)` returns, for every gene, the
+pseudo-inverse quadratic form `beta_tilde' R+ beta_tilde` of its scaled LD
+`R = D LD D` and the rank of `R+`, keeping eigenvalues with
+`|l| > rtol max|l|`. It gives a dense eigendecomposition's answer without
+forming any dense matrix, and takes seconds for a whole exome.
+
+```python
+exact = model.compute_ld_pinv_quadform()  # columns: gene, quadform, rank
+```
+
 ## Heritability estimation
 
 Compute sufficient statistics once, find significant genes with the burden
