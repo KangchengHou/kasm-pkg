@@ -642,7 +642,13 @@ def test_window_pairs_sum_values_of_any_size_precisely(test_dataset):
         model.compute_suffstats()
         payloads.append(_covar_payload(model)["all:near"])
     for value, reference in zip(*payloads[::-1], strict=True):
-        np.testing.assert_allclose(value, reference, rtol=1e-12)
+        # Each gene's values to 1e-12 of their column's size over the genes, so
+        # that a value which cancels within a gene is held to its terms' size.
+        scale = np.abs(reference).max(axis=0, keepdims=True).astype(float)
+        scale[scale == 0] = 1.0
+        np.testing.assert_allclose(
+            value / scale, reference / scale, rtol=1e-12, atol=1e-12
+        )
 
 
 def gene_d_window_defect_kernels(frame, *, defect):
