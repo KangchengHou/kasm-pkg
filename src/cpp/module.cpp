@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "aligned.hpp"
@@ -807,28 +808,186 @@ OutDoubles sparse_product(nb::ndarray<const I, nb::c_contig, nb::device::cpu> in
   return to_array(std::move(y), {rows, k});
 }
 
-// A string list: n + 1 nondecreasing offsets into a buffer.
-std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
-  const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
-  if (n < 0 || offset.data()[0] != 0 || offset.data()[n] != static_cast<std::int64_t>(data.size()))
-    throw std::invalid_argument("string offsets do not match the buffer");
-  for (std::int64_t i = 0; i < n; ++i)
-    if (offset.data()[i + 1] < offset.data()[i])
-      throw std::invalid_argument("string offsets must not decrease");
-  return n;
-}
+// The Arrow C data and stream interfaces, as the Arrow specification lays
+// them out.
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+struct ArrowSchema {
+  const char* format;
+  const char* name;
+  const char* metadata;
+  std::int64_t flags;
+  std::int64_t n_children;
+  ArrowSchema** children;
+  ArrowSchema* dictionary;
+  void (*release)(ArrowSchema*);
+  void* private_data;
+};
+struct ArrowArray {
+  std::int64_t length;
+  std::int64_t null_count;
+  std::int64_t offset;
+  std::int64_t n_buffers;
+  std::int64_t n_children;
+  const void** buffers;
+  ArrowArray** children;
+  ArrowArray* dictionary;
+  void (*release)(ArrowArray*);
+  void* private_data;
+};
+#endif
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+struct ArrowArrayStream {
+  int (*get_schema)(ArrowArrayStream*, ArrowSchema*);
+  int (*get_next)(ArrowArrayStream*, ArrowArray*);
+  const char* (*get_last_error)(ArrowArrayStream*);
+  void (*release)(ArrowArrayStream*);
+  void* private_data;
+};
+#endif
 
-std::int64_t check_variant_ids(nb::bytes data, Ints offset, OutBytes bad) {
-  const std::int64_t n = string_count(data, offset);
-  if (static_cast<std::int64_t>(bad.size()) != n)
+// A string column, such as a Polars Series, read in place through its Arrow
+// PyCapsule stream: one view per item, a null read as empty. The views stay
+// valid while this object lives; it must be destroyed holding the GIL.
+class StringColumn {
+ public:
+  explicit StringColumn(nb::handle column) {
+    if (!nb::hasattr(column, "__arrow_c_stream__"))
+      throw std::invalid_argument("expected a string column with an Arrow stream");
+    capsule_ = column.attr("__arrow_c_stream__")();
+    auto* stream = static_cast<ArrowArrayStream*>(
+        PyCapsule_GetPointer(capsule_.ptr(), "arrow_array_stream"));
+    if (stream == nullptr) throw nb::python_error();
+    ArrowSchema schema;
+    if (stream->get_schema(stream, &schema) != 0) fail(stream);
+    const std::string format = schema.format ? schema.format : "";
+    schema.release(&schema);
+    if (format != "vu" && format != "u" && format != "U")
+      throw std::invalid_argument("expected a string column, not Arrow format '" + format + "'");
+    std::size_t total = 0;
+    for (;;) {
+      ArrowArray array;
+      if (stream->get_next(stream, &array) != 0) fail(stream);
+      if (array.release == nullptr) break;
+      arrays_.held.push_back(array);
+      total += static_cast<std::size_t>(array.length);
+    }
+    items_.resize(total);
+    std::string_view* out = items_.data();
+    for (const ArrowArray& array : arrays_.held) {
+      if (format == "vu") read_views(array, out);
+      else if (format == "u") read_offsets<std::int32_t>(array, out);
+      else read_offsets<std::int64_t>(array, out);
+      out += array.length;
+    }
+  }
+
+  const std::string_view* data() const { return items_.data(); }
+  std::int64_t size() const { return static_cast<std::int64_t>(items_.size()); }
+
+ private:
+  // Arrays from the stream, released when the column goes, even if it is
+  // never fully built.
+  struct Held {
+    std::vector<ArrowArray> held;
+    Held() = default;
+    Held(const Held&) = delete;
+    Held& operator=(const Held&) = delete;
+    ~Held() {
+      for (ArrowArray& array : held)
+        if (array.release) array.release(&array);
+    }
+  };
+
+  [[noreturn]] static void fail(ArrowArrayStream* stream) {
+    const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
+    throw std::runtime_error(std::string("cannot read the Arrow stream: ") +
+                             (message ? message : "unknown error"));
+  }
+
+  static bool valid(const ArrowArray& array, std::int64_t at) {
+    const auto* bits = static_cast<const std::uint8_t*>(array.buffers[0]);
+    return array.null_count == 0 || bits == nullptr || ((bits[at >> 3] >> (at & 7)) & 1);
+  }
+
+  // Utf8View: 16-byte views, the string inline when at most 12 bytes long,
+  // else a prefix, a data buffer index and an offset in it.
+  static void read_views(const ArrowArray& array, std::string_view* out) {
+    const std::int64_t n_data = array.n_buffers - 3;
+    if (n_data < 0) throw std::invalid_argument("malformed Arrow string view array");
+    const auto* views = static_cast<const std::uint8_t*>(array.buffers[1]);
+    const auto* sizes = static_cast<const std::int64_t*>(array.buffers[array.n_buffers - 1]);
+    for (std::int64_t i = 0; i < array.length; ++i) {
+      const std::int64_t at = array.offset + i;
+      if (!valid(array, at)) {
+        out[i] = {};
+        continue;
+      }
+      const std::uint8_t* view = views + 16 * at;
+      std::int32_t length;
+      std::memcpy(&length, view, 4);
+      if (length <= 12) {
+        out[i] = {reinterpret_cast<const char*>(view + 4),
+                  static_cast<std::size_t>(std::max(length, 0))};
+        continue;
+      }
+      std::int32_t buffer, offset;
+      std::memcpy(&buffer, view + 8, 4);
+      std::memcpy(&offset, view + 12, 4);
+      if (buffer < 0 || buffer >= n_data || offset < 0 ||
+          static_cast<std::int64_t>(offset) + length > sizes[buffer])
+        throw std::invalid_argument("malformed Arrow string view");
+      out[i] = {static_cast<const char*>(array.buffers[2 + buffer]) + offset,
+                static_cast<std::size_t>(length)};
+    }
+  }
+
+  // Utf8 and LargeUtf8: n + 1 offsets into one data buffer.
+  template <class Offset>
+  static void read_offsets(const ArrowArray& array, std::string_view* out) {
+    const auto* offsets = static_cast<const Offset*>(array.buffers[1]) + array.offset;
+    const char* chars = static_cast<const char*>(array.buffers[2]);
+    for (std::int64_t i = 0; i < array.length; ++i) {
+      if (!valid(array, array.offset + i) || offsets[i + 1] <= offsets[i]) {
+        out[i] = {};
+        continue;
+      }
+      out[i] = {chars + offsets[i], static_cast<std::size_t>(offsets[i + 1] - offsets[i])};
+    }
+  }
+
+  nb::object capsule_;
+  Held arrays_;
+  std::vector<std::string_view> items_;
+};
+
+std::int64_t check_variant_ids(nb::handle ids, OutBytes bad) {
+  const StringColumn column(ids);
+  if (bad.size() != static_cast<std::size_t>(column.size()))
     throw std::invalid_argument("one flag per ID is required");
   nb::gil_scoped_release release;
-  return kasm::check_variant_ids(data.c_str(), offset.data(), n, bad.data());
+  return kasm::check_variant_ids(column.data(), column.size(), bad.data());
 }
 
-void match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested, Ints offset,
+void variant_order(nb::handle ids, std::optional<Int32s> gene, OutInts order) {
+  const StringColumn column(ids);
+  const std::int64_t n = column.size();
+  if (static_cast<std::int64_t>(order.size()) != n ||
+      (gene && static_cast<std::int64_t>(gene->size()) != n))
+    throw std::invalid_argument("one order slot and gene code per ID are required");
+  if (gene)
+    for (std::int64_t i = 0; i < n; ++i)
+      if (gene->data()[i] < -1 || gene->data()[i] >= n)
+        throw std::invalid_argument("gene codes must lie in [-1, n)");
+  nb::gil_scoped_release release;
+  kasm::variant_order(column.data(), n, gene ? gene->data() : nullptr, order.data());
+}
+
+void match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::handle requested,
                      Ints gene_offset, OutInts n_ids, OutInt32s located) {
-  const std::int64_t n = string_count(requested, offset);
+  const StringColumn column(requested);
+  const std::int64_t n = column.size();
   const std::size_t genes = begin.size();
   if (end.size() != genes || gene_offset.size() != genes + 1 || n_ids.size() != genes ||
       static_cast<std::int64_t>(located.size()) != n || gene_offset.data()[0] != 0 ||
@@ -840,8 +999,8 @@ void match_panel_ids(nb::bytes panel, Ints begin, Ints end, nb::bytes requested,
         gene_offset.data()[g + 1] < gene_offset.data()[g])
       throw std::invalid_argument("invalid panel ID ranges");
   nb::gil_scoped_release release;
-  kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), requested.c_str(),
-                        offset.data(), gene_offset.data(), static_cast<int>(genes), n_ids.data(),
+  kasm::match_panel_ids(panel.c_str(), begin.data(), end.data(), column.data(),
+                        gene_offset.data(), static_cast<int>(genes), n_ids.data(),
                         located.data());
 }
 
@@ -1012,10 +1171,13 @@ NB_MODULE(_core, m) {
   m.def("block_sums", &block_sums, nb::arg("values"), nb::arg("weight"), nb::arg("block"),
         nb::arg("n_blocks"), nb::arg("column_class") = nb::none(), nb::arg("keep") = nb::none(),
         "Sum gene rows times their channel weights by jackknife block, in gene order.");
-  m.def("check_variant_ids", &check_variant_ids, nb::arg("data"), nb::arg("offset"),
-        nb::arg("bad").noconvert(), "Flag IDs that are not canonical; returns how many.");
+  m.def("check_variant_ids", &check_variant_ids, nb::arg("ids"), nb::arg("bad").noconvert(),
+        "Flag IDs that are not canonical, nulls included; returns how many.");
+  m.def("variant_order", &variant_order, nb::arg("ids"), nb::arg("gene").none(),
+        nb::arg("order").noconvert(),
+        "Write the rows of canonical IDs in genomic order, optionally grouped by gene.");
   m.def("match_panel_ids", &match_panel_ids, nb::arg("panel"), nb::arg("begin"), nb::arg("end"),
-        nb::arg("requested"), nb::arg("offset"), nb::arg("gene_offset"), nb::arg("n_ids").noconvert(),
+        nb::arg("requested"), nb::arg("gene_offset"), nb::arg("n_ids").noconvert(),
         nb::arg("located").noconvert(),
         "Match requested IDs to panel rows within each gene.");
   m.def("unpack_panel_blocks", &unpack_panel_blocks, nb::arg("payloads"), nb::arg("rows"),

@@ -83,6 +83,63 @@ def test_public_variant_sorting_is_canonical_stable_and_collision_safe():
         kasm.sort_variant_df(frame.with_columns(pl.lit("chr2:3:C:A").alias("variant")))
 
 
+@pytest.mark.parametrize("far", [False, True], ids=["genome", "past_packing"])
+def test_variant_sorting_matches_sorting_the_parsed_keys(far):
+    """Ties at a position go by allele bytes, then gene with nulls first, then
+    row; genes then group in the order of their first variant."""
+    rng = np.random.default_rng(5)
+    rank = {str(c): c for c in range(1, 23)} | {"X": 23, "Y": 24, "MT": 25}
+    chroms, alleles = (
+        ["1", "2", "10", "22", "X", "Y", "MT"],
+        ["A", "AC", "A1", "*", "é"],
+    )
+    n = 400
+    start = 2**62 if far else 1
+    rows = [
+        (
+            str(rng.choice(chroms)),
+            int(start + rng.integers(0, 4)),
+            str(rng.choice(alleles)),
+            str(rng.choice(alleles)),
+            None if rng.random() < 0.1 else f"G{rng.integers(0, 9)}",
+        )
+        for _ in range(n)
+    ]
+    frame = pl.DataFrame(
+        {
+            "variant": [f"{c}:{p}:{r}:{a}" for c, p, r, a, _ in rows],
+            "gene": [g for *_, g in rows],
+            "row": np.arange(n),
+        }
+    )
+
+    def key(i):
+        c, p, r, a, g = rows[i]
+        return (
+            rank[c],
+            p,
+            r.encode(),
+            a.encode(),
+            g is not None,
+            (g or "").encode(),
+            i,
+        )
+
+    genomic = sorted(range(n), key=key)
+    assert kasm.sort_variant_df(frame)["row"].to_list() == sorted(
+        range(n), key=lambda i: key(i)[:4] + (i,)
+    )
+    place = {row: k for k, row in enumerate(genomic)}
+    first = {}
+    for row in genomic:
+        first.setdefault(rows[row][4], place[row])
+    grouped = sorted(
+        genomic,
+        key=lambda i: (-1 if rows[i][4] is None else first[rows[i][4]], place[i]),
+    )
+    assert kasm.sort_variant_df(frame, gene_col="gene")["row"].to_list() == grouped
+
+
 def test_variant_sorting_moves_runs_of_rows_together():
     # Two genes each sorted within, out of genomic order: their rows move as
     # two runs, into one chunk per column.

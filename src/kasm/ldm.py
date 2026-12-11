@@ -588,7 +588,6 @@ class LDMLoader:
         The result matches :meth:`load_gene_ldm` gene by gene.
         """
         from kasm import _core
-        from kasm.dataset import _id_buffer
 
         genes = list(genes)
         block = np.asarray(
@@ -599,15 +598,13 @@ class LDMLoader:
         end = np.zeros(len(genes), dtype=np.int64)
         begin[present] = self._byte_offsets[block[present]]
         end[present] = self._byte_offsets[block[present] + 1]
-        requested, offset = _id_buffer(variant_ids)
         n_ids = np.empty(len(genes), dtype=np.int64)
         located = np.empty(len(variant_ids), dtype=np.int32)
         _core.match_panel_ids(
             self._variant_bytes,
             begin,
             end,
-            requested,
-            offset,
+            variant_ids,
             np.asarray(gene_offset, dtype=np.int64),
             n_ids,
             located,

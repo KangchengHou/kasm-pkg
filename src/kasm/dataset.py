@@ -38,31 +38,17 @@ def _variant_series(variant_ids) -> pl.Series:
     return ids
 
 
-def _id_buffer(ids: pl.Series) -> tuple[bytes, np.ndarray]:
-    """IDs as one UTF-8 buffer with n + 1 byte offsets; a null is empty."""
-    offset = np.zeros(len(ids) + 1, dtype=np.int64)
-    np.cumsum(ids.str.len_bytes().fill_null(0).to_numpy(), out=offset[1:])
-    return ids.str.join("").cast(pl.Binary).item(), offset
-
-
-def _check_variant_ids(ids: pl.Series) -> tuple[bytes, np.ndarray]:
-    """Reject nulls and IDs that are not canonical [chr]:[pos]:[ref]:[alt].
-
-    Returns the IDs' buffer and offsets from :func:`_id_buffer`.
-    """
+def _check_variant_ids(ids: pl.Series) -> None:
+    """Reject nulls and IDs that are not canonical [chr]:[pos]:[ref]:[alt]."""
     from kasm import _core
 
-    buffer = _id_buffer(ids)
     bad = np.empty(len(ids), dtype=np.uint8)
-    _core.check_variant_ids(*buffer, bad)
-    bad = bad.astype(bool) | ids.is_null().to_numpy()
-    if bad.any():
-        examples = ids.filter(pl.Series(bad)).head(5).to_list()
+    if _core.check_variant_ids(ids, bad):
+        examples = ids.filter(pl.Series(bad.astype(bool))).head(5).to_list()
         raise ValueError(
-            f"{int(bad.sum())} variant IDs are not canonical "
+            f"{int(np.count_nonzero(bad))} variant IDs are not canonical "
             f"[chr]:[pos]:[ref]:[alt]: {examples}"
         )
-    return buffer
 
 
 def _split_variant_ids(ids: pl.Series) -> pl.DataFrame:
@@ -93,14 +79,26 @@ def parse_variant_ids(variant_ids) -> pl.DataFrame:
     )
 
 
+def _dense_codes(values: pl.Series) -> np.ndarray:
+    """Int32 codes 0, 1, ... in the values' sort order, and -1 for nulls."""
+    if values.dtype == pl.String:
+        names = values.drop_nulls().unique().sort()
+        values = values.cast(pl.Enum(names)).to_physical()
+    else:
+        values = values.rank("dense") - 1
+    return values.cast(pl.Int32).fill_null(-1).to_numpy()
+
+
 def sort_variant_df(
     frame: pl.DataFrame, *by: str, gene_col: str | None = None
 ) -> pl.DataFrame:
     """Sort variants canonically, optionally grouping genes by genomic position.
 
-    Only the sort keys are sorted; the frame's rows then move once into that
-    order.
+    The order comes from the IDs, gene names and leading keys alone; the
+    frame's rows then move once into that order.
     """
+    from kasm import _core
+
     if not isinstance(frame, pl.DataFrame) or "variant" not in frame.columns:
         raise ValueError("frame must be a Polars DataFrame with a variant column")
     if gene_col is not None:
@@ -108,52 +106,18 @@ def sort_variant_df(
             raise ValueError("gene_col cannot be combined with leading sort keys")
         if gene_col not in frame.columns:
             raise ValueError(f"frame must contain {gene_col!r}")
-    leading = (*by, *(() if gene_col is None else (gene_col,)))
-    names = []
-    for suffix in ("pos", "ref", "alt"):
-        name = f"__kasm_sort_{suffix}"
-        while name in leading or name in names:
-            name = f"_{name}"
-        names.append(name)
-    parsed = _split_variant_ids(_variant_series(frame["variant"]))
-    keys = parsed.select(
-        pl.col(column).alias(name)
-        for column, name in zip(("pos", "ref", "alt"), names, strict=True)
-    ).with_columns(frame.get_column(column) for column in leading)
-    # Genomic order, ties by gene name: sort by position, alleles and gene
-    # name, then stably by chromosome, which has few values.
-    order = (
-        keys.select(
-            pl.int_range(pl.len(), dtype=pl.Int64).sort_by(
-                *names, *(() if gene_col is None else (gene_col,)), maintain_order=True
-            )
-        )
-        .to_series()
-        .to_numpy()
-    )
-    chrom = parsed["chrom_rank"].to_numpy().astype(np.int8)
-    order = order[np.argsort(chrom[order], kind="stable")]
-    if gene_col is not None:
-        # Each gene's variants together, genes in the order of their first
-        # variant there, genes left null first.
-        n = len(order)
-        place = np.empty(n, dtype=np.int64)
-        place[order] = np.arange(n)
-        first = (
-            pl.DataFrame({"gene": keys[gene_col], "place": place})
-            .select(
-                pl.when(pl.col("gene").is_null())
-                .then(-1)
-                .otherwise(pl.col("place").min().over("gene"))
-            )
-            .to_series()
-            .to_numpy()
-        )
-        order = np.argsort(first * n + place)
-    elif by:
+    ids = _variant_series(frame["variant"])
+    _check_variant_ids(ids)
+    # Genomic order, ties by gene name; with a gene column, each gene's
+    # variants together, genes in the order of their first variant there,
+    # genes left null first.
+    gene = None if gene_col is None or ids.is_empty() else _dense_codes(frame[gene_col])
+    order = np.empty(len(ids), dtype=np.int64)
+    _core.variant_order(ids, gene, order)
+    if by:
         # Then stably by the leading keys.
         order = order[
-            keys.select(by)[order]
+            frame.select(by)[order]
             .select(pl.int_range(pl.len()).sort_by(*by, maintain_order=True))
             .to_series()
             .to_numpy()
