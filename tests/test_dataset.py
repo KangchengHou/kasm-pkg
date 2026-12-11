@@ -633,6 +633,19 @@ def test_no_ldm_source_gives_exact_identity(synthetic_dataset_no_ld):
         )
 
 
+def test_dense_panel_ld_equals_the_loaded_ld(
+    synthetic_dataset, synthetic_dataset_no_ld, test_dataset
+):
+    """The compiled dense read covers off-panel, extra-panel and absent LD."""
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, test_dataset):
+        blocks = dataset._panel_blocks()
+        for number, gene in enumerate(dataset.genes):
+            np.testing.assert_array_equal(
+                blocks.dense(number, dataset.gene_slice(gene)),
+                dataset.load_ldm(gene).toarray(),
+            )
+
+
 def test_ldm_scale_matches_dense_diagonal_multiplication():
     ldm = LDM(
         sps.csr_matrix([[2.0, 0.5, 0.0], [0.5, 3.0, 1.0], [0.0, 1.0, 4.0]]),
