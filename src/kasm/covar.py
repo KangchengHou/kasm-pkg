@@ -48,10 +48,12 @@ class WindowPairs:
     holds one number per variant, finite for the group members. Two members
     at positions ``p <= q`` pair when ``low <= q - p < high``, with ``high``
     taken at ``p``: ``low`` is a finite nonnegative number, and ``high`` a
-    number or one per variant, greater than ``low`` for the members and
-    possibly infinite, such that ``position + high`` does not decrease with
-    position along a group. Two members at one position pair when ``low``
-    is 0. ``minus`` is None or a binary, symmetric, zero-diagonal sparse
+    number or one per variant, at least ``low`` for the members and possibly
+    infinite, such that ``position + high`` does not decrease with position
+    along a group. A member whose ``high`` is ``low`` pairs with no member
+    at a larger position, and two members at one position pair when ``low``
+    is 0 and ``high`` exceeds 0 at both. ``minus`` is None or a binary,
+    symmetric, zero-diagonal sparse
     matrix of pairs that the window pairs. Its moments cost a pass over the
     gene's members, its LD and its minus pairs, however many pairs the
     window holds.
@@ -293,10 +295,9 @@ def _window_parts(kernel, size, name, gene=None):
         raise ValueError(
             f"covar kernel {name!r}{where} must have finite positions for its members"
         )
-    if not (high[members] > low).all():
+    if not (high[members] >= low).all():
         raise ValueError(
-            f"covar kernel {name!r}{where} must have high greater than low "
-            "for its members"
+            f"covar kernel {name!r}{where} must have high at least low for its members"
         )
     position = np.where(members, position, 0.0)
     return (

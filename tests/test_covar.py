@@ -450,7 +450,12 @@ def _explicit_window(kernel):
     position = np.asarray(kernel.position, dtype=float)
     high = np.broadcast_to(np.asarray(kernel.high, dtype=float), position.shape)
     p, q = position[:, None], position[None, :]
-    lower_high = np.where(p <= q, high[:, None], high[None, :])
+    # The high of the lower position, or of the lower of two at one position.
+    lower_high = np.where(
+        p < q,
+        high[:, None],
+        np.where(p > q, high[None, :], np.minimum(high[:, None], high[None, :])),
+    )
     distance = np.abs(p - q)
     pairs = _within_groups(codes) & (distance >= kernel.low) & (distance < lower_high)
     pairs = pairs.astype(float)
@@ -490,6 +495,17 @@ def window_covar_kernels(frame, *, explicit, mixed=True):
         # Variants at one position reach differently far.
         "codon_band": kasm.WindowPairs(
             missense, position // 9, high=3 + np.arange(n) % 2
+        ),
+        # Members near a step of the band reach no further than low, so
+        # pair only with members before them.
+        "band_edge": window(
+            missense,
+            low=10,
+            high=np.maximum(np.minimum(25, (position // 40 + 1) * 40 - position), 10),
+        ),
+        # Members of every third codon reach nothing, even at their position.
+        "codon_edge": kasm.WindowPairs(
+            missense, position // 9, high=2 - (position // 9) % 3
         ),
         "nobody": window(np.zeros(n, dtype=bool)),
     }
@@ -643,7 +659,7 @@ def gene_d_window_defect_kernels(frame, *, defect):
         ),
         "low": lambda: kasm.WindowPairs(everyone, index, low=-1),
         "low_shape": lambda: kasm.WindowPairs(everyone, index, low=np.zeros(n)),
-        "high": lambda: kasm.WindowPairs(everyone, index, low=2, high=2),
+        "high": lambda: kasm.WindowPairs(everyone, index, low=2, high=1),
         "high_shape": lambda: kasm.WindowPairs(everyone, index, high=np.ones(n + 1)),
         "outside": lambda: kasm.WindowPairs(
             everyone, index, low=2, minus=_adjacent_pairs(n)
@@ -667,7 +683,7 @@ def gene_d_window_defect_kernels(frame, *, defect):
         ("position_nan", "must have finite positions for its members"),
         ("low", "must have a finite nonnegative low"),
         ("low_shape", "must have a finite nonnegative low"),
-        ("high", "must have high greater than low for its members"),
+        ("high", "must have high at least low for its members"),
         ("high_shape", "has high of shape"),
         ("outside", "has minus pairs that its window does not pair"),
         ("order", "must have position \\+ high nondecreasing in position"),

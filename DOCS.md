@@ -792,9 +792,11 @@ that share a group, at positions `p <= q` with `low <= q - p < high`, less the
 pairs in `minus`. `groups` and `minus` are as in `kasm.GroupPairs`, and
 `position` holds one number per variant, finite for the group members. `low`
 is a finite nonnegative number; `high` is a number or one per variant, taken at
-`p`, greater than `low` for the members and possibly infinite, and `position +
-high` must not decrease with position along a group. Variants at one position
-pair when `low` is 0. Its moments cost one pass over the gene's members, its LD
+`p`, at least `low` for the members and possibly infinite, and `position + high`
+must not decrease with position along a group. A member whose `high` is `low`
+pairs with no member at a larger position, and variants at one position pair
+when `low` is 0 and `high` exceeds 0 at both. Its moments cost one pass over the
+gene's members, its LD
 and its minus pairs, however many pairs the window holds. From
 `extra_covar_dataset_kernel_fun` it holds one value per variant of the dataset;
 from `extra_covar_kernel_fun`, a gene may return a sparse matrix for a kernel
