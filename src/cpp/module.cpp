@@ -486,6 +486,69 @@ void dense_ldm(nb::dict d, Writable out) {
   }
 }
 
+// One covar kernel's canonical pattern over consecutive genes, from each
+// gene's (indptr, indices, data) CSR arrays as given: (indptr, gene-local
+// indices, failure, row), where failure is 0 or the first check a row fails.
+nb::tuple covar_kernel_pattern(Ints gene_offset, nb::list parts,
+                               nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> support) {
+  if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
+    throw std::invalid_argument("invalid gene offsets");
+  const std::size_t genes = gene_offset.size() - 1;
+  for (std::size_t g = 0; g < genes; ++g)
+    if (gene_offset.data()[g + 1] < gene_offset.data()[g])
+      throw std::invalid_argument("gene offsets must not decrease");
+  const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
+  if (parts.size() != genes || support.size() != rows)
+    throw std::invalid_argument("covar kernel parts must cover every gene");
+  // Views on the caller's arrays, which parts keeps alive.
+  std::vector<kasm::KernelRows> kernels(genes);
+  for (std::size_t g = 0; g < genes; ++g) {
+    nb::tuple part = nb::borrow<nb::tuple>(parts[g]);
+    if (part.size() != 3) throw std::invalid_argument("covar kernel parts are CSR triples");
+    kasm::KernelRows& kernel = kernels[g];
+    std::size_t n_offsets = 0, n_indices = 0;
+    Int32s narrow;
+    Ints wide;
+    if (nb::try_cast<Int32s>(part[0], narrow, false)) {
+      kernel.indptr = narrow.data();
+      n_offsets = narrow.size();
+    } else {
+      wide = exact<Ints>(part[0], "indptr");
+      kernel.indptr = wide.data();
+      kernel.wide_indptr = true;
+      n_offsets = wide.size();
+    }
+    if (nb::try_cast<Int32s>(part[1], narrow, false)) {
+      kernel.indices = narrow.data();
+      n_indices = narrow.size();
+    } else {
+      wide = exact<Ints>(part[1], "indices");
+      kernel.indices = wide.data();
+      kernel.wide_indices = true;
+      n_indices = wide.size();
+    }
+    Doubles data = exact<Doubles>(part[2], "data");
+    kernel.data = data.data();
+    const std::int64_t n = gene_offset.data()[g + 1] - gene_offset.data()[g];
+    if (n_offsets != static_cast<std::size_t>(n) + 1 || kernel.offset(0) != 0 ||
+        kernel.offset(n) != static_cast<std::int64_t>(n_indices) || data.size() != n_indices)
+      throw std::invalid_argument("covar kernel CSR arrays are inconsistent");
+    for (std::int64_t i = 0; i < n; ++i)
+      if (kernel.offset(i + 1) < kernel.offset(i))
+        throw std::invalid_argument("covar kernel row offsets must not decrease");
+  }
+  std::vector<std::int64_t> out_indptr;
+  std::vector<std::int32_t> out_indices;
+  kasm::KernelCheck check;
+  {
+    nb::gil_scoped_release release;
+    check = kasm::covar_kernel_pattern(static_cast<int>(genes), gene_offset.data(), kernels.data(),
+                                       support.data(), out_indptr, out_indices);
+  }
+  return nb::make_tuple(owned_vector(std::move(out_indptr)), owned_vector(std::move(out_indices)),
+                        check.failure, check.row);
+}
+
 // Every gene's scaled LD, R = S - m m', aligned to its variants: the sparse
 // part as one block-diagonal CSR over all rows and the rank-one vector m.
 nb::tuple aligned_ld(nb::dict d) {
@@ -716,6 +779,9 @@ NB_MODULE(_core, m) {
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
   m.def("covar_moments", &covar_moments, nb::arg("data"),
         "Per-gene moments of one sparse covar kernel against each gene's LD.");
+  m.def("covar_kernel_pattern", &covar_kernel_pattern, nb::arg("gene_offset"), nb::arg("parts"),
+        nb::arg("support"),
+        "One covar kernel's canonical pattern over consecutive genes, with its first failure.");
   m.def("aligned_ld", &aligned_ld, nb::arg("data"),
         "Every gene's scaled LD as block-diagonal CSR arrays and the rank-one vector.");
   m.def("dense_ldm", &dense_ldm, nb::arg("data"), nb::arg("out").noconvert(),

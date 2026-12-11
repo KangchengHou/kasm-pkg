@@ -46,4 +46,49 @@ struct CovarData {
 
 void covar_moments(const CovarData& data);
 
+// The first check a covar kernel fails, in the order they are made.
+enum KernelFailure : int {
+  kKernelValid = 0,
+  kOutsideGene,
+  kNotFinite,
+  kNegative,
+  kNotBinary,
+  kOnDiagonal,
+  kAsymmetric,
+  kOutsideSupport,
+};
+
+struct KernelCheck {
+  int failure = kKernelValid;
+  int64_t row = -1;  // the row it was found in
+};
+
+// One gene's CSR rows of a covar kernel, as the caller's arrays: 32- or
+// 64-bit row offsets (n + 1) and gene-local columns, and the values.
+struct KernelRows {
+  const void* indptr = nullptr;
+  const void* indices = nullptr;
+  const double* data = nullptr;
+  bool wide_indptr = false, wide_indices = false;
+
+  int64_t offset(int64_t i) const {
+    return wide_indptr ? static_cast<const int64_t*>(indptr)[i]
+                       : static_cast<const int32_t*>(indptr)[i];
+  }
+  int64_t column(int64_t t) const {
+    return wide_indices ? static_cast<const int64_t*>(indices)[t]
+                        : static_cast<const int32_t*>(indices)[t];
+  }
+};
+
+// One covar kernel over consecutive genes: each row's columns sorted,
+// duplicates summed and zeros dropped into out_indptr (offsets over all the
+// genes' rows) and out_indices (gene-local columns). A kernel must be binary
+// and symmetric with a zero diagonal, inside its gene and on rows that
+// support marks. Stops at the first failure.
+KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
+                                 const KernelRows* kernels, const uint8_t* support,
+                                 std::vector<int64_t>& out_indptr,
+                                 std::vector<int32_t>& out_indices);
+
 }  // namespace kasm

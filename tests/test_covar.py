@@ -307,7 +307,7 @@ def gene_d_defect_kernels(frame, *, defect):
         ("weighted", "must be binary"),
         ("diagonal", "must have zero diagonal"),
         ("one_sided", "must be symmetric"),
-        ("past_gene", "has columns outside"),
+        ("past_gene", "has columns outside its gene"),
     ],
 )
 @pytest.mark.parametrize("sweep_variants", [1 << 18, 7])

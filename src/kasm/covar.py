@@ -118,66 +118,43 @@ def _gene_covar_kernels(model):
                     f"covar kernel {name!r} for {gene!r} has shape "
                     f"{kernel.shape}, expected {(size, size)}"
                 )
-            gene_parts.append((kernel.indptr, kernel.indices, kernel.data))
+            gene_parts.append(
+                (kernel.indptr, kernel.indices, np.asarray(kernel.data, dtype=float))
+            )
     return names, groups, parts
 
 
+_KERNEL_FAILURES = {
+    1: "has columns outside its gene",
+    2: "must be finite",
+    3: "must be nonnegative",
+    4: "must be binary",
+    5: "must have zero diagonal",
+    6: "must be symmetric",
+    7: "has entries outside its kernel group support",
+}
+
+
 def _checked_covar_kernels(name, parts, gene_offset, genes, support):
-    """Check one covar kernel over consecutive genes as one block-diagonal matrix.
+    """Check one covar kernel over consecutive genes and canonicalize it.
 
     parts holds each gene's CSR arrays, gene_offset the genes' row offsets
     from zero and support each row's kernel group support. Every kernel must
     be binary and symmetric with a zero diagonal, inside its gene and its
-    support. Returns the canonical row pointer over all rows and each
-    entry's gene-local column.
+    support. Returns the row pointer over all rows and each entry's
+    gene-local column, with each row sorted and duplicates summed.
     """
-    sizes = np.diff(gene_offset)
-    n = int(gene_offset[-1])
-    nnz = np.fromiter((len(p[1]) for p in parts), dtype=np.int64, count=len(parts))
-    local = np.concatenate([p[1] for p in parts])
-    entry_gene = np.repeat(np.arange(len(parts)), nnz)
-    outside = (local < 0) | (local >= sizes[entry_gene])
-    if outside.any():
-        gene = genes[entry_gene[outside.argmax()]]
+    from kasm import _core
+
+    indptr, indices, failure, row = _core.covar_kernel_pattern(
+        gene_offset, parts, np.ascontiguousarray(support, dtype=np.uint8)
+    )
+    if failure:
+        gene = genes[np.searchsorted(gene_offset, row, side="right") - 1]
         raise ValueError(
-            f"covar kernel {name!r} for {gene!r} has columns outside {gene!r}"
+            f"covar kernel {name!r} for {gene!r} {_KERNEL_FAILURES[failure]}"
         )
-    kernel = sps.csr_matrix(
-        (
-            np.concatenate([p[2] for p in parts], dtype=float),
-            local + np.repeat(gene_offset[:-1], nnz),
-            np.concatenate(
-                ([0], np.cumsum(np.concatenate([np.diff(p[0]) for p in parts])))
-            ),
-        ),
-        shape=(n, n),
-    )
-    kernel.sum_duplicates()
-    kernel.eliminate_zeros()
-    rows = np.repeat(np.arange(n), np.diff(kernel.indptr))
-
-    def check(bad_rows, message):
-        if len(bad_rows):
-            gene = genes[np.searchsorted(gene_offset, bad_rows[0], side="right") - 1]
-            raise ValueError(f"covar kernel {name!r} for {gene!r} {message}")
-
-    check(rows[~np.isfinite(kernel.data)], "must be finite")
-    check(rows[kernel.data < 0], "must be nonnegative")
-    check(rows[kernel.data != 1], "must be binary")
-    check(rows[rows == kernel.indices], "must have zero diagonal")
-    # Binary and canonical, so symmetric exactly when the transpose has the
-    # same pattern; rows agree up to the first row whose count differs.
-    transpose = kernel.T.tocsr()
-    transpose.sort_indices()
-    asymmetric = np.flatnonzero(np.diff(kernel.indptr) != np.diff(transpose.indptr))
-    mismatch = rows[kernel.indices != transpose.indices]
-    check(np.sort(np.r_[asymmetric[:1], mismatch[:1]]), "must be symmetric")
-    check(rows[~support[rows]], "has entries outside its kernel group support")
-    gene_start = np.repeat(gene_offset[:-1], sizes)
-    return (
-        kernel.indptr.astype(np.int64),
-        (kernel.indices - gene_start[rows]).astype(np.int32),
-    )
+    return indptr, indices
 
 
 # ---------------------------------------------------------------------------

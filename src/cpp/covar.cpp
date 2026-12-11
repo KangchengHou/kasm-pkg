@@ -1,7 +1,9 @@
 #include "covar.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace kasm {
@@ -230,6 +232,80 @@ void gene_moments(const CovarData& d, int g, Scratch& w) {
 void covar_moments(const CovarData& data) {
   Scratch scratch;
   for (int g = 0; g < data.n_genes; ++g) gene_moments(data, g, scratch);
+}
+
+KernelCheck covar_kernel_pattern(int n_genes, const int64_t* gene_offset,
+                                 const KernelRows* kernels, const uint8_t* support,
+                                 std::vector<int64_t>& out_indptr,
+                                 std::vector<int32_t>& out_indices) {
+  const int64_t rows = gene_offset[n_genes];
+  int64_t stored = 0;
+  for (int g = 0; g < n_genes; ++g)
+    stored += kernels[g].offset(gene_offset[g + 1] - gene_offset[g]);
+  out_indptr.assign(static_cast<std::size_t>(rows) + 1, 0);
+  out_indices.clear();
+  out_indices.reserve(static_cast<std::size_t>(stored));
+  std::vector<std::pair<int64_t, double>> entries;
+  std::vector<int64_t> cursor;
+  for (int g = 0; g < n_genes; ++g) {
+    const KernelRows& kernel = kernels[g];
+    const int64_t off = gene_offset[g], n = gene_offset[g + 1] - off;
+    for (int64_t i = 0; i < n; ++i) {
+      const int64_t r = off + i, begin = kernel.offset(i), end = kernel.offset(i + 1);
+      auto accept = [&](int64_t column, double value) {
+        if (value == 0.0) return int{kKernelValid};
+        if (!std::isfinite(value)) return int{kNotFinite};
+        if (value < 0.0) return int{kNegative};
+        if (value != 1.0) return int{kNotBinary};
+        if (column == i) return int{kOnDiagonal};
+        if (!support[r]) return int{kOutsideSupport};
+        out_indices.push_back(static_cast<int32_t>(column));
+        return int{kKernelValid};
+      };
+      // Rows usually arrive sorted without duplicates; others are sorted
+      // and their duplicates summed first.
+      bool canonical = true;
+      for (int64_t t = begin, previous = -1; t < end; ++t) {
+        const int64_t column = kernel.column(t);
+        if (column < 0 || column >= n) return {kOutsideGene, r};
+        canonical = canonical && column > previous;
+        previous = column;
+      }
+      if (canonical) {
+        for (int64_t t = begin; t < end; ++t)
+          if (const int failure = accept(kernel.column(t), kernel.data[t])) return {failure, r};
+      } else {
+        entries.clear();
+        for (int64_t t = begin; t < end; ++t) entries.emplace_back(kernel.column(t), kernel.data[t]);
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (std::size_t e = 0; e < entries.size();) {
+          const int64_t column = entries[e].first;
+          double value = 0.0;
+          for (; e < entries.size() && entries[e].first == column; ++e) value += entries[e].second;
+          if (const int failure = accept(column, value)) return {failure, r};
+        }
+      }
+      out_indptr[r + 1] = static_cast<int64_t>(out_indices.size());
+    }
+    // Symmetric: scanning rows in order, the mirror (j, i) of each upper
+    // entry (i, j) is the next unmatched lower entry of row j, and every
+    // lower entry of row i is matched before row i is reached.
+    cursor.assign(out_indptr.begin() + off, out_indptr.begin() + off + n);
+    for (int64_t i = 0; i < n; ++i) {
+      const int64_t r = off + i, end = out_indptr[r + 1];
+      int64_t t = out_indptr[r];
+      while (t < end && out_indices[t] < i) ++t;
+      if (cursor[i] != t) return {kAsymmetric, r};
+      for (; t < end; ++t) {
+        const int64_t j = out_indices[t];
+        if (cursor[j] == out_indptr[off + j + 1] || out_indices[cursor[j]] != i)
+          return {kAsymmetric, r};
+        ++cursor[j];
+      }
+    }
+  }
+  return {};
 }
 
 }  // namespace kasm
