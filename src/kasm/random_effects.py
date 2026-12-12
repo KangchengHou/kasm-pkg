@@ -264,7 +264,7 @@ class RandomFit:
         }
 
     def save(self, path) -> None:
-        """Write to a compressed ``.npz``."""
+        """Write to an ``.npz``."""
         stored = dict(  # noqa: C408
             kernel_coef=self.kernel_coef,
             gene_coef=self.gene_coef,

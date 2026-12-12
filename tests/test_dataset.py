@@ -527,7 +527,62 @@ def test_datasets_on_one_panel_share_its_blocks(synthetic_ldm_path):
     np.testing.assert_array_equal(blocks[1].located, [1])
 
 
-def test_a_bad_panel_block_fails_only_datasets_that_use_it(tmp_path):
+def test_a_dataset_on_few_genes_unpacks_only_their_blocks(
+    synthetic, synthetic_dataset, monkeypatch
+):
+    """Its own blocks give the same LD as the whole panel the others share."""
+    from kasm import ldm as ldm_module
+
+    shared = synthetic_dataset._panel_blocks()
+    monkeypatch.setattr(ldm_module, "_OWN_BLOCKS_SHARE", 1.0)
+    gene = synthetic_dataset.genes[1]
+    rows = synthetic.variant_df.filter(pl.col("gene") == gene)
+    part = Dataset(
+        rows,
+        beta_col="beta",
+        se_col="se",
+        sample_size=100.0,
+        ldm=synthetic_dataset.ldm_source,
+    )
+    own = part._panel_blocks()
+    assert own.data is not shared.data
+    np.testing.assert_array_equal(own.block, [0])
+    assert len(own.row_offset) == 2
+    np.testing.assert_array_equal(
+        part.load_ldm(gene).toarray(), synthetic_dataset.load_ldm(gene).toarray()
+    )
+
+
+def test_the_cached_panel_is_let_go_before_another_is_unpacked(
+    synthetic_ldm_path, tmp_path, monkeypatch
+):
+    from kasm import ldm as ldm_module
+
+    copy = tmp_path / "copy.ldm"
+    copy.write_bytes(synthetic_ldm_path.read_bytes())
+    seen = []
+    unpack = ldm_module._unpack_blocks
+
+    def record(path, version, positions):
+        seen.append(len(ldm_module._WHOLE_PANEL))
+        return unpack(path, version, positions)
+
+    monkeypatch.setattr(ldm_module, "_unpack_blocks", record)
+    monkeypatch.setattr(ldm_module, "_OWN_BLOCKS_SHARE", 0.0)
+    for path in (synthetic_ldm_path, copy):
+        _dataset_from_rows([("1:1000:A:G", "GENE_A")], ldm=path)._panel_blocks()
+    assert seen[-1] == 0
+    assert len(ldm_module._WHOLE_PANEL) == 1
+
+
+@pytest.mark.parametrize("own_blocks", [False, True])
+def test_a_bad_panel_block_fails_only_datasets_that_use_it(
+    tmp_path, monkeypatch, own_blocks
+):
+    from kasm import ldm as ldm_module
+
+    if own_blocks:
+        monkeypatch.setattr(ldm_module, "_OWN_BLOCKS_SHARE", 1.0)
     path = tmp_path / "panel.ldm"
     with ZipFile(path, "w") as archive:
         archive.writestr("matrix/BAD.bin", _pack_chunk(sps.csr_matrix([[np.nan]]), [0]))
@@ -642,6 +697,66 @@ def test_ldm_scale_matches_dense_diagonal_multiplication():
     np.testing.assert_allclose(
         ldm.scale(d).toarray(), np.diag(d) @ ldm.toarray() @ np.diag(d)
     )
+
+
+def test_ldm_product_is_scipys_sparse_product_less_the_rank_one_part():
+    rng = np.random.default_rng(5)
+    dense = np.where(rng.random((40, 40)) < 0.2, rng.normal(size=(40, 40)), 0.0)
+    sparse = sps.csr_matrix(dense + dense.T)
+    mean = rng.normal(size=40)
+    ldm = LDM(sparse, mean)
+    operands = (
+        rng.normal(size=40),
+        rng.normal(size=(40, 3)),
+        rng.normal(size=(3, 40)).T,  # strided
+        np.ones((40, 0)),
+    )
+    for other in operands:
+        expected = sparse @ other - np.multiply.outer(mean, mean @ other)
+        np.testing.assert_allclose(ldm @ other, expected, rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        ldm @ np.ones(39)
+
+
+def test_scaled_ldms_match_each_genes_scaled_ldm(monkeypatch):
+    """Aligned in one pass, a permuted, partly off-panel gene's scaled LD is
+    entry for entry the scaled LD read gene by gene."""
+    from kasm import ldm as ldm_module
+    from kasm.ldm import PanelBlocks
+
+    rng = np.random.default_rng(11)
+    factor = rng.normal(size=(6, 6))
+    block = sps.csr_matrix(np.where(rng.random((6, 6)) < 0.5, factor + factor.T, 0.0))
+    block = (block + block.T + sps.eye(6)).tocsr()
+    block.sort_indices()
+    blocks = PanelBlocks(
+        # Gene 0 reads panel rows in a scrambled order, one variant off the
+        # panel; gene 1 has no block.
+        located=np.array([4, 0, -1, 5, 2, 1, -1, -1], dtype=np.int32),
+        block=np.array([0, -1], dtype=np.int32),
+        row_offset=np.array([0, 6]),
+        indptr_offset=np.array([0, 7]),
+        nnz_offset=np.array([0, block.nnz]),
+        indptr=block.indptr.astype(np.int32),
+        indices=block.indices.astype(np.int32),
+        data=block.data,
+        mean=rng.normal(size=6),
+    )
+    scale = rng.uniform(0.5, 2.0, size=8)
+    rows = [slice(0, 6), slice(6, 8)]
+    monkeypatch.setattr(ldm_module, "_ALIGN_ENTRIES", 3)  # one gene per pass
+    for gene, (got, part) in enumerate(
+        zip(blocks.scaled_ldms([0, 1], rows, scale), rows)
+    ):
+        expected = blocks.ldm(gene, part).scale(scale[part])
+        for name in ("indptr", "indices", "data"):
+            np.testing.assert_array_equal(
+                getattr(got._sparse, name), getattr(expected._sparse, name)
+            )
+        np.testing.assert_array_equal(got._mean, expected._mean)
+        assert got.n_covered == expected.n_covered
+        other = rng.normal(size=(part.stop - part.start, 2))
+        np.testing.assert_array_equal(got @ other, expected @ other)
 
 
 # ---------------------------------------------------------------------------

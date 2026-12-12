@@ -109,7 +109,7 @@ class EnrichResult:
     )
 
     def save(self, path) -> None:
-        """Write moments and metadata to a compressed ``.npz``."""
+        """Write moments and metadata to an ``.npz``."""
         stored = {
             name: getattr(self, name)
             for name in self._ARRAY_FIELDS

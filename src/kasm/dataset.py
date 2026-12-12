@@ -224,6 +224,9 @@ class Dataset:
         self._gene_columns = _float_columns(aligned_gene_df)
         self._genes = genes
         self._gene_slices = MappingProxyType(gene_slices)
+        self._gene_number = MappingProxyType(
+            {gene: number for number, gene in enumerate(genes)}
+        )
         self._variants_per_gene = MappingProxyType(
             {gene: rows.stop - rows.start for gene, rows in gene_slices.items()}
         )
@@ -309,6 +312,11 @@ class Dataset:
             raise KeyError(f"gene {gene!r} is not in this dataset")
         if self.ldm_source is None:
             return LDM.identity(self.variants_per_gene[gene])
+        # Once the panel is in memory, read the gene's block from it rather
+        # than from the file. A loop over every gene primes it with
+        # _panel_blocks(); one gene alone need not unpack the whole panel.
+        if self._blocks is not None:
+            return self._blocks.ldm(self._gene_number[gene], self._gene_slices[gene])
         loader = self._get_ldm_loader()
         if gene not in loader:
             logger.warning(
@@ -318,6 +326,18 @@ class Dataset:
             )
             return LDM.identity(self.variants_per_gene[gene])
         return loader.load_gene_ldm(gene, self._gene_variant_ids(gene), _canonical=True)
+
+    def _scaled_ldms(self, genes, scale: np.ndarray):
+        """Yield each gene's LD scaled by ``scale``, a diagonal over every variant.
+
+        Gene by gene, exactly ``load_ldm(gene).scale(scale[gene_slice(gene)])``,
+        read from the panel blocks in compiled passes.
+        """
+        return self._panel_blocks().scaled_ldms(
+            [self._gene_number[gene] for gene in genes],
+            [self._gene_slices[gene] for gene in genes],
+            scale,
+        )
 
     def _panel_blocks(self):
         """Every gene's aligned panel block, loaded once per Dataset."""
@@ -422,10 +442,12 @@ def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
     if frame["variant"].dtype != pl.String or frame["gene"].dtype != pl.String:
         raise ValueError("variant and gene labels must be strings")
 
-    # Accepted IDs are canonical and unchanged.
-    from kasm import _core
-
-    if _core.find_repeated_id(*_check_variant_ids(frame["variant"])) >= 0:
+    # Accepted IDs are canonical and unchanged. Distinct sorted hashes rule
+    # out repeats; only equal hashes need the exact comparison.
+    ids = frame["variant"]
+    _check_variant_ids(ids)
+    hashes = np.sort(ids.hash().to_numpy())
+    if np.any(hashes[1:] == hashes[:-1]) and ids.is_duplicated().any():
         raise ValueError("variant_df has duplicate variant IDs")
 
     numeric_columns = [
@@ -478,9 +500,10 @@ def _align_gene_df(
     if aligned.is_empty():
         raise ValueError("variant_df and gene_df have no overlapping genes")
     input_variants = variant_df.height
-    variant_df = variant_df.filter(
-        pl.col("gene").is_in(aligned["gene"].implode())
-    ).rechunk()
+    if aligned.height < len(genes):
+        variant_df = variant_df.filter(
+            pl.col("gene").is_in(aligned["gene"].implode())
+        ).rechunk()
     aligned = aligned.drop("_gene_rank")
     aligned = aligned.with_columns(
         [
