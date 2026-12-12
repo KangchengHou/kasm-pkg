@@ -30,6 +30,7 @@ from kasm import (
 from kasm.fitting import (
     _constrained_grouped_simplex_solve,
     annotation_block_sums,
+    annotation_weighted_sums,
     assign_jackknife_blocks,
     jackknife_se,
     moment_solve,
@@ -326,6 +327,31 @@ def test_annotation_weighted_sums_match_direct_contraction():
     np.testing.assert_allclose(
         totals["qf1"], np.einsum("gi,ga->ia", quadform, gene_annot), rtol=1e-12
     )
+
+
+def test_annotation_weighted_sums_leave_out_unkept_classes():
+    """Genes of a negative block and a gene's values of a class it does not
+    keep add nothing to any block or channel."""
+    pair_trace, _, _, _, gene_annot, labels = block_inputs(n_genes=30)
+    rng = np.random.default_rng(5)
+    labels = np.where(rng.random(len(labels)) < 0.2, -1, labels)
+    column_class = rng.integers(0, 3, size=pair_trace[0].size).astype(np.int32)
+    keep = rng.random((len(labels), 3)) < 0.6
+    plain, weighted = annotation_weighted_sums(
+        pair_trace, gene_annot, labels, 3, column_class, keep.astype(np.uint8)
+    )
+    masked = pair_trace * keep[:, column_class].reshape(pair_trace.shape)
+    for block in range(3):
+        genes = labels == block
+        np.testing.assert_allclose(
+            plain[block], masked[genes].sum(axis=0), rtol=1e-12, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            weighted[block],
+            np.einsum("gij,ga->ija", masked[genes], gene_annot[genes]),
+            rtol=1e-12,
+            atol=1e-14,
+        )
 
 
 @pytest.mark.parametrize(
@@ -751,6 +777,42 @@ def test_score_variants_is_aligned_and_reuses_the_fit(fitted, test_dataset, tmp_
     path = tmp_path / "fit.npz"
     result.save(path)
     assert_frame_equal(RandomFit.load(path).score_variants(test_dataset), scores)
+
+
+def test_score_variants_sums_each_variants_kernels_in_runs(
+    fitted, test_dataset, monkeypatch
+):
+    """Scoring a few variants at a time gives every variant the kernel sum of
+    whole design columns, in the same order."""
+    from kasm import random_effects
+
+    fitted.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)
+    result = estimate_random_hsq(fitted, exclude_genes=[], n_jk_blocks=2)
+    scores = result.score_variants(test_dataset)
+
+    layout = fitted.layout
+    coefficient = dict(zip(result.kernel_labels, result.kernel_coef, strict=True))
+    burden = fitted.burden_wgts()
+    expected = np.zeros(test_dataset.n_variants)
+    for column, kernel in enumerate(layout.burden_indices):
+        expected += (
+            coefficient[layout.kernel_ids[kernel].label] * burden[:, column] ** 2
+        )
+    assert layout.cross_indices
+    for kernel, (left, right) in zip(
+        layout.cross_indices, layout.cross_pairs, strict=True
+    ):
+        expected += coefficient[layout.kernel_ids[kernel].label] * (
+            2.0 * burden[:, left] * burden[:, right]
+        )
+    diagonal = fitted.diag_kernel_weights()
+    for kernel in layout.independent_indices:
+        position = layout.diagonal_indices.index(kernel)
+        expected += coefficient[layout.kernel_ids[kernel].label] * diagonal[:, position]
+    np.testing.assert_array_equal(scores["effsq"].to_numpy(), expected)
+
+    monkeypatch.setattr(random_effects, "_SCORE_ROWS", 7)
+    assert_frame_equal(result.score_variants(test_dataset), scores)
 
 
 def test_score_variants_does_not_depend_on_declared_bin_order(fitted, test_dataset):

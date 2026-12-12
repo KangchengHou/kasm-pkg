@@ -13,6 +13,7 @@ from conftest import SYNTHETIC_MAF_BINS, MAF_BINS
 
 from kasm import Dataset, KernelOptions, Model, fitting
 from kasm import suffstats as suffstats_module
+from kasm._npz import read_npz
 from kasm.suffstats import (
     JKSuffStats,
     SuffStats,
@@ -500,6 +501,25 @@ def test_statistics_do_not_depend_on_input_row_order(synthetic, synthetic_datase
 # ---------------------------------------------------------------------------
 
 
+def test_read_npz_reads_every_array_of_stored_and_compressed_archives(tmp_path):
+    arrays = {
+        "matrix": np.arange(12.0).reshape(3, 4),
+        "fortran": np.asfortranarray(np.arange(6.0).reshape(2, 3)),
+        "empty": np.zeros((5, 0, 3)),
+        "scalar": np.array(7),
+        "labels": np.array(["a", "bc"], dtype=str),
+        "flags": np.array([True, False]),
+    }
+    for save in (np.savez, np.savez_compressed):
+        path = tmp_path / f"{save.__name__}.npz"
+        save(path, **arrays)
+        loaded = read_npz(path)
+        assert loaded.keys() == arrays.keys()
+        for name, value in arrays.items():
+            assert loaded[name].dtype == value.dtype
+            np.testing.assert_array_equal(loaded[name], value)
+
+
 def test_save_load_round_trip_is_exact(synthetic_dataset, tmp_path):
     model = Model(synthetic_dataset, small_options())
     suffstats = compute_suffstats(model)
@@ -520,6 +540,81 @@ def test_save_load_round_trip_is_exact(synthetic_dataset, tmp_path):
     assert loaded.genes == suffstats.genes
     assert loaded.kernel_labels == suffstats.kernel_labels
     assert loaded.burden_labels == suffstats.burden_labels
+
+
+def test_save_load_keeps_burden_extension_pair_rows_compact(
+    synthetic_dataset, tmp_path
+):
+    model = Model(synthetic_dataset, small_options())
+    model.compute_suffstats(extra_enrich_cols=["buried"])
+    original = model.suffstats
+    extension = original.burden_extensions["buried"]
+    assert extension.pair_trace.shape[2] == len(extension.layout.diagonal_indices)
+    blocks = np.arange(original.n_genes) % 3
+    fresh = model.compute_jk_suffstats(
+        exclude_genes=[], gene_blocks=blocks, n_jk_blocks=3
+    )
+    path = tmp_path / "gene.npz"
+    original.save(path)
+    model.suffstats = loaded = SuffStats.load(path)
+    np.testing.assert_array_equal(
+        loaded.burden_extensions["buried"].pair_trace, extension.pair_trace
+    )
+    restored = model.compute_jk_suffstats(
+        exclude_genes=[], gene_blocks=blocks, n_jk_blocks=3
+    )
+    expected, actual = (
+        fresh.burden_extensions["buried"],
+        restored.burden_extensions["buried"],
+    )
+    for key in ("pair_trace", "trace", "quadform"):
+        np.testing.assert_array_equal(getattr(actual, key), getattr(expected, key))
+    for key, value in vars(expected.payload).items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(getattr(actual.payload, key), value)
+
+
+def test_compact_extension_pair_rows_aggregate_like_their_full_rows(
+    synthetic_dataset,
+):
+    """Block sums of the burden and cross columns, taken from the grams, equal
+    the sums of the full pair rows, and replacing an extension's other
+    moments keeps its rows compact."""
+    from kasm.suffstats import _full_pair_rows
+
+    model = Model(synthetic_dataset, small_options())
+    model.compute_suffstats(extra_enrich_cols=["buried"])
+    compact = model.suffstats
+    extension = compact.burden_extensions["buried"]
+    rows = _full_pair_rows(compact, extension)
+    assert rows.shape[2] == extension.layout.n_kernels
+    variants = {
+        "compact": replace(
+            extension, quadform=2 * extension.quadform, trace=extension.trace + 1
+        ),
+        "full": replace(
+            extension,
+            quadform=2 * extension.quadform,
+            trace=extension.trace + 1,
+            pair_trace=rows,
+        ),
+    }
+    assert variants["compact"].pair_trace is extension.pair_trace
+    blocks = np.arange(compact.n_genes) % 3
+    aggregated = {}
+    for name, variant in variants.items():
+        model.suffstats = replace(compact, burden_extensions={"buried": variant})
+        aggregated[name] = model.compute_jk_suffstats(
+            exclude_genes=[compact.genes[1]], gene_blocks=blocks, n_jk_blocks=3
+        ).burden_extensions["buried"]
+    for key in ("pair_trace", "trace", "quadform"):
+        expected = getattr(aggregated["full"], key)
+        np.testing.assert_allclose(
+            getattr(aggregated["compact"], key),
+            expected,
+            rtol=1e-12,
+            atol=1e-12 * np.abs(expected).max(),
+        )
 
 
 def test_extension_assembly_scatter_supports_noncontiguous_mapping_and_no_genes():

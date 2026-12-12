@@ -16,6 +16,7 @@ import numpy as np
 import polars as pl
 
 from kasm import fitting
+from kasm._npz import read_npz
 
 
 def _annotation_heterozygosity(model, enrichment_col: str, genes=None):
@@ -109,7 +110,7 @@ class EnrichResult:
     )
 
     def save(self, path) -> None:
-        """Write moments and metadata to a compressed ``.npz``."""
+        """Write moments and metadata to an ``.npz``."""
         stored = {
             name: getattr(self, name)
             for name in self._ARRAY_FIELDS
@@ -124,16 +125,16 @@ class EnrichResult:
                 }
             )
         )
-        np.savez_compressed(path, **stored)
+        np.savez(path, **stored)
 
     @classmethod
     def load(cls, path) -> EnrichResult:
         """Read an independently stored enrichment result without a fitted model."""
-        with np.load(path, allow_pickle=False) as archive:
-            values = json.loads(str(archive["result_json"]))
-            values.update(
-                {name: archive[name] for name in cls._ARRAY_FIELDS if name in archive}
-            )
+        archive = read_npz(path)
+        values = json.loads(str(archive["result_json"]))
+        values.update(
+            {name: archive[name] for name in cls._ARRAY_FIELDS if name in archive}
+        )
         return cls(**values)
 
     def __post_init__(self):

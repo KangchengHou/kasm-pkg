@@ -7,8 +7,13 @@ from scipy import sparse
 from kasm.fixed_effects import (
     _allocation_covariance,
     _fixed_quadform_variance,
+    _FixedOperator,
     _quadratic_form_covariance,
 )
+
+
+def _operator(y, residual, design, inverse, rank):
+    return _FixedOperator.of(design, inverse, rank, residual @ design, residual, y)
 
 
 def _dense_allocation(y, residual, operator, masks, sample_size, rank):
@@ -84,15 +89,20 @@ def test_low_rank_quadratic_covariance_matches_dense_oracle(
     left_dense = left[0] @ left[1] @ left[0].T
     right_dense = right[0] @ right[1] @ right[0].T
     expected = _dense_quadratic(y, residual, left_dense, right_dense, 30, 3, 2)
+    residual = sparse.csr_matrix(residual)
     actual = _quadratic_form_covariance(
-        y, sparse.csr_matrix(residual), left, right, 30, 3, 2
+        y, _operator(y, residual, *left, 3), _operator(y, residual, *right, 2), 30
     )
     assert actual == pytest.approx(expected, rel=2e-12, abs=2e-14)
 
 
 def test_quadratic_covariance_is_zero_when_rank_reaches_sample_size(low_rank_case):
     y, residual, operator = low_rank_case
-    assert _quadratic_form_covariance(y, residual, operator, operator, 3, 3, 2) == 0
+    left, right = (
+        _operator(y, residual, *operator, 3),
+        _operator(y, residual, *operator, 2),
+    )
+    assert _quadratic_form_covariance(y, left, right, 3) == 0
 
 
 def test_burden_reporting_does_not_materialize_dense_ld(synthetic_dataset, monkeypatch):

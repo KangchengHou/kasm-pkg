@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace kasm {
@@ -32,10 +31,6 @@ std::uint64_t hash_bytes(std::string_view s) {
   std::uint64_t tail = 0;
   std::memcpy(&tail, p, n);
   return mix(h ^ mix(tail ^ (static_cast<std::uint64_t>(n) << 56)));
-}
-
-std::string_view item(const char* data, const std::int64_t* offset, std::int64_t i) {
-  return {data + offset[i], static_cast<std::size_t>(offset[i + 1] - offset[i])};
 }
 
 bool canonical_chrom(std::string_view c) {
@@ -68,49 +63,149 @@ bool canonical_id(std::string_view id) {
          colon[2] > colon[1] + 1 && colon[2] + 1 < id.size();
 }
 
+// An ID's chromosome rank, position and alleles, read as canonical; an ID
+// that is not still yields fields from its own bytes.
+struct VariantKey {
+  int chrom;
+  std::uint64_t pos;
+  std::string_view ref, alt;
+};
+
+VariantKey variant_key(std::string_view id) {
+  std::string_view part[4];
+  std::size_t start = 0;
+  for (int k = 0; k < 3; ++k) {
+    const std::size_t colon = std::min(id.find(':', start), id.size());
+    part[k] = id.substr(start, colon - start);
+    start = std::min(colon + 1, id.size());
+  }
+  part[3] = id.substr(start);
+  int chrom = 0;
+  if (part[0] == "X") chrom = 23;
+  else if (part[0] == "Y") chrom = 24;
+  else if (part[0] == "MT") chrom = 25;
+  else if (part[0].size() <= 2)
+    for (char c : part[0]) chrom = chrom * 10 + (c - '0');
+  if (chrom < 0 || chrom > 25) chrom = 0;
+  std::uint64_t pos = 0;
+  for (char c : part[1]) pos = pos * 10 + static_cast<std::uint64_t>(c - '0');
+  return {chrom, pos, part[2], part[3]};
+}
+
+int bit_width(std::uint64_t x) {
+  int bits = 0;
+  for (; x != 0; x >>= 1) ++bits;
+  return bits;
+}
+
 }  // namespace
 
-std::int64_t check_variant_ids(const char* data, const std::int64_t* offset, std::int64_t n,
-                               std::uint8_t* bad) {
+std::int64_t check_variant_ids(const std::string_view* ids, std::int64_t n, std::uint8_t* bad) {
   std::int64_t count = 0;
   for (std::int64_t i = 0; i < n; ++i) {
-    bad[i] = !canonical_id(item(data, offset, i));
+    bad[i] = !canonical_id(ids[i]);
     count += bad[i];
   }
   return count;
 }
 
-std::int64_t find_repeated_id(const char* data, const std::int64_t* offset, std::int64_t n) {
-  // Bucket rows by their hash's top bits, then sort each small bucket.
-  constexpr int kBits = 16;
-  std::vector<std::uint64_t> hashes(n);
-  std::vector<std::int64_t> start((1 << kBits) + 1, 0);
-  for (std::int64_t i = 0; i < n; ++i) {
-    hashes[i] = hash_bytes(item(data, offset, i));
-    ++start[(hashes[i] >> (64 - kBits)) + 1];
+void variant_order(const std::string_view* ids, std::int64_t n, const std::int32_t* gene,
+                   std::int64_t* order) {
+  const std::size_t rows = static_cast<std::size_t>(n);
+  // Rows by chromosome and position, ties in row order. For any genome the
+  // chromosome, position and row pack into one 64-bit key; keys are distinct,
+  // as each holds its row, so sorting them orders the rows. Otherwise rows
+  // are compared.
+  const int row_bits = bit_width(rows > 1 ? rows - 1 : 0);
+  const int pos_bits = 59 - row_bits;
+  std::vector<std::uint64_t> key(rows);
+  bool packed = pos_bits > 0;
+  for (std::size_t i = 0; packed && i < rows; ++i) {
+    const VariantKey v = variant_key(ids[i]);
+    packed = (v.pos >> pos_bits) == 0;
+    key[i] = (((static_cast<std::uint64_t>(v.chrom) << pos_bits) | v.pos) << row_bits) | i;
   }
-  for (int b = 0; b < (1 << kBits); ++b) start[b + 1] += start[b];
-  std::vector<std::int64_t> fill(start.begin(), start.end() - 1);
-  std::vector<std::pair<std::uint64_t, std::int64_t>> sorted(n);
-  for (std::int64_t i = 0; i < n; ++i) sorted[fill[hashes[i] >> (64 - kBits)]++] = {hashes[i], i};
-  hashes = {};
-  std::int64_t repeated = -1;
-  for (int b = 0; b < (1 << kBits); ++b) {
-    auto first = sorted.begin() + start[b], last = sorted.begin() + start[b + 1];
-    std::sort(first, last);
-    for (auto j = first; j != last; ++j)
-      for (auto k = j; k != first && (k - 1)->first == j->first; --k)
-        if (item(data, offset, (k - 1)->second) == item(data, offset, j->second) &&
-            (repeated < 0 || j->second < repeated))
-          repeated = j->second;
+  std::vector<std::uint8_t> chrom;
+  std::vector<std::uint64_t> pos;
+  if (packed) {
+    std::sort(key.begin(), key.end());
+    const std::uint64_t row_mask = (std::uint64_t{1} << row_bits) - 1;
+    for (std::size_t k = 0; k < rows; ++k) {
+      order[k] = static_cast<std::int64_t>(key[k] & row_mask);
+      key[k] >>= row_bits;
+    }
+  } else {
+    chrom.resize(rows);
+    pos.resize(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+      const VariantKey v = variant_key(ids[i]);
+      chrom[i] = static_cast<std::uint8_t>(v.chrom);
+      pos[i] = v.pos;
+      order[i] = static_cast<std::int64_t>(i);
+    }
+    std::stable_sort(order, order + rows, [&](std::int64_t a, std::int64_t b) {
+      return chrom[a] != chrom[b] ? chrom[a] < chrom[b] : pos[a] < pos[b];
+    });
   }
-  return repeated;
+  const auto same = [&](std::size_t k) {
+    if (packed) return key[k] == key[k - 1];
+    const std::int64_t a = order[k], b = order[k - 1];
+    return chrom[a] == chrom[b] && pos[a] == pos[b];
+  };
+  // Rows at one chromosome and position go by alleles, then gene, then row.
+  struct Tie {
+    std::string_view ref, alt;
+    std::int32_t gene;
+    std::int64_t row;
+  };
+  std::vector<Tie> ties;
+  for (std::size_t first = 0; first < rows;) {
+    std::size_t last = first + 1;
+    while (last < rows && same(last)) ++last;
+    if (last - first > 1) {
+      ties.clear();
+      for (std::size_t k = first; k < last; ++k) {
+        const VariantKey v = variant_key(ids[order[k]]);
+        ties.push_back({v.ref, v.alt, gene ? gene[order[k]] : 0, order[k]});
+      }
+      std::sort(ties.begin(), ties.end(), [](const Tie& a, const Tie& b) {
+        if (a.ref != b.ref) return a.ref < b.ref;
+        if (a.alt != b.alt) return a.alt < b.alt;
+        if (a.gene != b.gene) return a.gene < b.gene;
+        return a.row < b.row;
+      });
+      for (std::size_t k = first; k < last; ++k) order[k] = ties[k - first].row;
+    }
+    first = last;
+  }
+  if (gene) {
+    // Rank genes by their first row in this order; code -1 sorts first.
+    std::int32_t top = -1;
+    for (std::size_t i = 0; i < rows; ++i) top = std::max(top, gene[i]);
+    std::vector<std::int64_t> rank(static_cast<std::size_t>(top) + 1, -1);
+    std::int64_t ranked = 0;
+    for (std::size_t k = 0; k < rows; ++k) {
+      const std::int32_t g = gene[order[k]];
+      if (g >= 0 && rank[g] < 0) rank[g] = ranked++;
+    }
+    std::vector<std::int64_t> start(static_cast<std::size_t>(ranked) + 2, 0);
+    for (std::size_t k = 0; k < rows; ++k) {
+      const std::int32_t g = gene[order[k]];
+      ++start[(g < 0 ? 0 : rank[g] + 1) + 1];
+    }
+    for (std::size_t b = 0; b + 1 < start.size(); ++b) start[b + 1] += start[b];
+    std::vector<std::int64_t> grouped(rows);
+    for (std::size_t k = 0; k < rows; ++k) {
+      const std::int32_t g = gene[order[k]];
+      grouped[start[g < 0 ? 0 : rank[g] + 1]++] = order[k];
+    }
+    std::copy(grouped.begin(), grouped.end(), order);
+  }
 }
 
 void match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,
-                     const char* requested, const std::int64_t* offset,
-                     const std::int64_t* gene_offset, int n_genes, std::int64_t* n_ids,
-                     std::int32_t* located) {
+                     const std::string_view* requested, const std::int64_t* gene_offset,
+                     int n_genes, std::int64_t* n_ids, std::int32_t* located) {
   // Reused across genes: the gene's panel lines and an open-addressing table
   // of line rows; slots hold row + 1, 0 when empty.
   struct Scratch {
@@ -147,7 +242,7 @@ void match_panel_ids(const char* panel, const std::int64_t* begin, const std::in
       w.slots[at] = static_cast<std::int32_t>(r + 1);
     }
     for (std::int64_t i = r0; i < r1; ++i) {
-      const std::string_view id = item(requested, offset, i);
+      const std::string_view id = requested[i];
       const std::uint64_t h = hash_bytes(id);
       std::size_t at = h & mask;
       located[i] = -1;

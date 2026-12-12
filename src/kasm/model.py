@@ -17,6 +17,7 @@ from dataclasses import replace
 
 import numpy as np
 import polars as pl
+import scipy.sparse as sps
 
 from kasm import fitting
 from kasm._logging import logger
@@ -216,6 +217,47 @@ class Model:
         )
         return pl.DataFrame({"gene": suffstats.genes, **statistics})
 
+    def compute_ld_pinv_quadform(self, rtol: float = 1e-6) -> pl.DataFrame:
+        """Per gene, ``beta_tilde' R+ beta_tilde`` and the rank of ``R+``.
+
+        ``R`` is the gene's scaled LD ``D LD D`` (``d`` from
+        :meth:`variant_scale`), ``beta_tilde = beta / (se^2 N)``, and ``R+``
+        is its pseudo-inverse over eigenvalues with ``|l| > rtol max|l|``,
+        exactly as a dense eigendecomposition of each gene's ``R`` would give.
+        Raises ``LinAlgError`` if a retained eigenvalue is negative.
+        """
+        from kasm import _core
+        from kasm.ldm import _pinv_quadforms
+        from kasm.suffstats import _sweep_ld
+
+        dataset = self.dataset
+        n = dataset.n_variants
+        gene_offset = np.asarray(
+            [0, *(dataset.gene_slice(gene).stop for gene in dataset.genes)],
+            dtype=np.int64,
+        )
+        blocks = dataset._panel_blocks()
+        indptr, indices, data, mean = _core.aligned_ld(
+            dict(
+                _sweep_ld(blocks, 0, dataset.n_genes, slice(0, n)),
+                gene_offset=gene_offset,
+                scale=np.ascontiguousarray(self.variant_scale()),
+            )
+        )
+        sparse = sps.csr_matrix((data, indices, indptr), shape=(n, n))
+        beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
+        quadform, rank, n_secular, n_dense = _pinv_quadforms(
+            sparse, mean, beta_tilde, gene_offset, rtol
+        )
+        logger.info(
+            "compute_ld_pinv_quadform: %d genes, %d from the secular equation, "
+            "%d densely",
+            dataset.n_genes,
+            n_secular,
+            n_dense,
+        )
+        return pl.DataFrame({"gene": dataset.genes, "quadform": quadform, "rank": rank})
+
     # -- shape ---------------------------------------------------------------
 
     @property
@@ -325,14 +367,19 @@ class Model:
     ):
         """Stack each kernel's annotation column, masked to its MAF bin.
 
-        Rows are one gene's, the given slice, or every variant. Callers that
-        walk every gene should build the design over many genes at once
-        rather than one gene at a time. The result is column-major: the
-        transpose of a (kernels, m) array, ``out`` when given.
+        Rows are one gene's, the given slice or row indices, or every
+        variant. Callers that walk every gene should build the design over
+        many genes at once rather than one gene at a time. The result is
+        column-major: the transpose of a (kernels, m) array, ``out`` when
+        given.
         """
         if rows is None:
             rows = slice(None) if gene is None else self.dataset.gene_slice(gene)
-        m = len(range(*rows.indices(self.dataset.n_variants)))
+        m = (
+            len(range(*rows.indices(self.dataset.n_variants)))
+            if isinstance(rows, slice)
+            else len(rows)
+        )
 
         # Filled column by column into a column-major array: each copy is
         # contiguous, and the transpose is a free row-major (kernels, m) view.

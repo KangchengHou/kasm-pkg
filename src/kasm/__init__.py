@@ -11,6 +11,8 @@ from kasm.api import (
 )
 from kasm.covar import (
     CovarResult,
+    GroupPairs,
+    WindowPairs,
     compute_random_covar,
 )
 from kasm.dataset import (
@@ -44,6 +46,7 @@ __all__ = [
     "ExtSuffStats",
     "ExtraEnrichCols",
     "FixedFit",
+    "GroupPairs",
     "JKSuffStats",
     "KernelId",
     "KernelLayout",
@@ -52,6 +55,7 @@ __all__ = [
     "Model",
     "RandomFit",
     "SuffStats",
+    "WindowPairs",
     "combine_mixed_effects",
     "combine_random_hsq",
     "covar",

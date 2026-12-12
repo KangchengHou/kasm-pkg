@@ -323,6 +323,7 @@ def fit_random_effects(
     init_gene_coef=None,
     fix_gene_coef: bool = False,
     extra_covar_kernel: str | None = None,
+    extra_covar_with_indep: bool | None = None,
     psd_burden_coef: bool = False,
     max_iter: int = 50,
     tol: float = 1e-6,
@@ -335,8 +336,9 @@ def fit_random_effects(
 
     Selecting ``extra_enrich_col`` returns ``(fit, enrichment)`` from one
     augmented fit. Selecting ``extra_covar_kernel`` returns ``(fit, covar)``
-    from one full covar-augmented fit. Otherwise return a RandomFit or the existing
-    model mapping.
+    from one full covar-augmented fit; ``extra_covar_with_indep=False`` fits
+    a kernel computed with its independent term without it. Otherwise return
+    a RandomFit or the existing model mapping.
     """
     if type(psd_burden_coef) is not bool:
         raise TypeError("psd_burden_coef must be Boolean")
@@ -379,6 +381,11 @@ def fit_random_effects(
     grouped = kernel_groups is not None or psd_burden_coef or configured_groups
     if extra_covar_kernel is not None and not isinstance(extra_covar_kernel, str):
         raise TypeError("extra_covar_kernel must be a string")
+    if extra_covar_with_indep is not None:
+        if type(extra_covar_with_indep) is not bool:
+            raise TypeError("extra_covar_with_indep must be Boolean or None")
+        if extra_covar_kernel is None:
+            raise ValueError("extra_covar_with_indep requires extra_covar_kernel")
     if extra_covar_kernel is not None and isinstance(model_or_models, Mapping):
         raise ValueError("extra covariance kernels require a single Model")
     mapping = isinstance(model_or_models, Mapping)
@@ -479,6 +486,7 @@ def fit_random_effects(
             base,
             extra_enrich_col=extra_enrich_col,
             extra_covar_kernel=extra_covar_kernel,
+            extra_covar_with_indep=extra_covar_with_indep,
             **fit_options,
         )
     else:
@@ -624,7 +632,12 @@ def _prepare_random_mapping(
 
 
 def _fit_extensions(
-    base, *, extra_enrich_col=None, extra_covar_kernel=None, **fit_options
+    base,
+    *,
+    extra_enrich_col=None,
+    extra_covar_kernel=None,
+    extra_covar_with_indep=None,
+    **fit_options,
 ):
     """Select one determined system per fit; keep the common solver lifecycle.
 
@@ -644,7 +657,9 @@ def _fit_extensions(
             total_het=base.total_het,
         )
         return fit, _random_enrich_result(attribution, fit), selected
-    extension = _select_covar_extension(base.covar_extensions, extra_covar_kernel)
+    extension = _select_covar_extension(
+        base.covar_extensions, extra_covar_kernel, extra_covar_with_indep
+    )
     selected = _select_jk_extension(base, extension)
     if len(extension.new_indices) > 1:
         # Exact D/indep redundancy is a rank failure, including in deletes.

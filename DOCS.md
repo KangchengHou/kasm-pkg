@@ -87,7 +87,8 @@ non-biological contributions that overdispersion kernels are meant to absorb.
 6. **Covar kernel** is a binary, zero-diagonal matrix that selects pairs of
    variants, such as variants within 15 residues of each other. It measures
    whether selected pairs share effects. Configured with
-   `extra_covar_kernel_fun` inside a kernel group.
+   `extra_covar_kernel_fun` or `extra_covar_dataset_kernel_fun` inside a
+   kernel group.
 7. **Overdispersion kernel** $\mathrm{diag}(f_k)$, usually one per MAF bin.
    Configured with `overdispersion_cols` and `overdispersion_by_maf=True`.
 
@@ -278,6 +279,12 @@ dataset.n_genes, len(dataset.genes)
    position, reference, and alternate. `sort_variant_df(frame, *by)` sorts by
    optional leading keys, then genomic position; `gene_col="gene"` orders genes
    by their first variant and keeps each gene contiguous.
+5. **New columns.** `dataset.with_variant_columns({name: values})` adds or
+   replaces numeric variant columns, one finite value per variant in dataset
+   order. The result keeps the variants, genes, gene table, sample size, and
+   LD, and shares the aligned LD once loaded, so it skips the checks and LD
+   alignment of a new `Dataset`: use it for simulation replicates and added
+   indicators.
 
 ```python
 kasm.parse_variant_ids(missense_df["variant"].head(2))
@@ -339,14 +346,24 @@ The options are:
    units, and LD between groups is kept.
 8. `kernel_groups`: several named heritable groups in one model, each a
    dictionary with `burden_cols` and optional `independent_col`,
-   `overdispersion_cols`, `extra_covar_kernel_fun`, and
-   `extra_covar_with_indep`. Each group has its own gene coefficients. Burden
+   `overdispersion_cols`, `extra_covar_kernel_fun` or
+   `extra_covar_dataset_kernel_fun`, and `extra_covar_with_indep`. Each group has its own gene coefficients. Burden
    columns must be zero outside the support of the group's `independent_col`.
 9. `covariance_between_kernel_groups`: maps a derived group name to two base
    groups and adds every cross-burden kernel between them, with its own gene
    coefficients. Independent kernels are never crossed.
 10. `variant_variance_from_maf`: use $2p(1-p)$ instead of the observed-SE
     variant scale. Required for simulation.
+
+`Model.compute_ld_pinv_quadform(rtol=1e-6)` returns, for every gene, the
+pseudo-inverse quadratic form `beta_tilde' R+ beta_tilde` of its scaled LD
+`R = D LD D` and the rank of `R+`, keeping eigenvalues with
+`|l| > rtol max|l|`. It gives a dense eigendecomposition's answer without
+forming any dense matrix, and takes seconds for a whole exome.
+
+```python
+exact = model.compute_ld_pinv_quadform()  # columns: gene, quadform, rank
+```
 
 ## Heritability estimation
 
@@ -479,7 +496,10 @@ from_file = kasm.fit_random_effects(loaded, n_jk_blocks=10)
    variant table.
 4. **Extensions.** Enrichment and covar extensions are `ExtSuffStats` entries
    in the parents' `burden_extensions` and `covar_extensions`. Fitting selects
-   one extension and assembles the augmented system internally.
+   one extension and assembles the augmented system internally. Without
+   within-gene groups, a per-gene burden extension's `pair_trace` holds only
+   its diagonal-kernel columns, since the burden grams give the rest;
+   `suffstats.with_burden_extension(column)` returns the full statistics.
 
 ## Enrichment
 
@@ -602,6 +622,7 @@ source_fit = kasm.fit_random_effects(
 np.random.seed(0)
 causal_effects = kasm.simulate_burden_effects(source_model, source_fit, n_sim=2)
 betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0])
+replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
 ```
 
 1. `simulate_burden_effects()` draws structured per-gene burden effects,
@@ -614,13 +635,20 @@ betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0
 4. Coefficients transfer between observed-SE and MAF-scaled models as unscaled
    per-allele effects, which does not preserve heritability. Define simulation
    truth from the transported effects.
+5. `with_variant_columns()` gives each replicate a dataset on the source
+   dataset's variants and LD without rebuilding either.
 
 ## Covar: effect concordance
 
 A covar kernel selects variant pairs; fitting it measures whether those pairs
 share effects. Define covar kernels inside a kernel group with a module-level
-function that takes one gene's variant table and returns a mapping of names to
-binary, symmetric, zero-diagonal sparse matrices.
+function, `extra_covar_kernel_fun`, that takes one gene's variant table and
+returns a mapping of names to binary, symmetric, zero-diagonal sparse
+matrices, or to `kasm.GroupPairs` or `kasm.WindowPairs` (below). With many
+genes, give every gene's kernels in one call instead (below). CSR matrices with
+float64 values are read as they are; any other SciPy sparse format or dense
+array is converted once, and duplicate entries are summed. A kernel that fails
+a check raises an error naming its gene.
 
 ```python
 from scipy import sparse
@@ -660,18 +688,154 @@ covar_fit, covar = kasm.fit_random_effects(
     fix_gene_coef=True,
 )
 concordance = covar.point[0] / covar.point[1]
+_, covar_without_indep = kasm.fit_random_effects(
+    covar_model,
+    exclude_genes=signif_genes,
+    n_jk_blocks=10,
+    extra_covar_kernel="missense:near",
+    extra_covar_with_indep=False,
+    init_gene_coef=base_fit.gene_coef_dict,
+    fix_gene_coef=True,
+)
 ```
 
 1. **Selection.** Name one covar kernel as `"group:name"`; the call returns
    `(RandomFit, CovarResult)`. Loop to analyze several kernels. Gene
    coefficients must be fixed, usually from a baseline fit.
 2. **Independent term.** `extra_covar_with_indep=True` adds a diagonal kernel on
-   the variants participating in the pairs, with its own coefficient.
+   the variants participating in the pairs, with its own coefficient. A fit
+   given `extra_covar_with_indep=False` leaves it out again, so one model
+   serves the fits with and without it.
 3. **Result.** `CovarResult.point` is `(numerator, variance denominator)` and
    `jk` has shape `(n_blocks, 2)`. Pool these additive moments across traits
    before forming the ratio and its jackknife SE. `n_genes` and `n_pairs`
    record support.
 4. Covar inference is random-only.
+
+### Kernels of most pairs
+
+A kernel that pairs most of a gene's variants has too many pairs to list.
+Return `kasm.GroupPairs(groups, minus=None, across=None, pairs=None)` for it
+instead: it pairs every two variants of the gene that share a group and, with
+`across`, differ in it, less the pairs in `minus`. `groups` holds one integer
+code per variant, negative for none, or a boolean mask for a single group;
+`across` holds one integer or boolean per variant; `minus` is a binary,
+symmetric, zero-diagonal sparse matrix of pairs that the groups pair. A gene
+in which no variant has a group pairs the variants that `pairs`, a matrix
+like `minus`, pairs instead. Its moments cost one pass over the gene's LD and
+its listed pairs, however many pairs the groups hold.
+A kernel that pairs every variant of its group makes `extra_covar_with_indep`
+repeat the group's independent kernel, so fit it without that term.
+
+```python
+def near_and_other_pairs(gene_variant_df):
+    near = near_pairs(gene_variant_df)["near"]
+    everyone = np.ones(len(gene_variant_df), dtype=bool)
+    return {"near": near, "other": kasm.GroupPairs(everyone, minus=near)}
+
+
+def missense_class_pairs(gene_variant_df):
+    missense = (gene_variant_df["variant_class"] == "missense").to_numpy()
+    high = (gene_variant_df["am.pathogenicity"] > 0.564).to_numpy()
+    return {
+        "high_high": kasm.GroupPairs(missense & high),
+        "other_other": kasm.GroupPairs(missense & ~high),
+        "high_other": kasm.GroupPairs(missense, across=high),
+    }
+```
+
+### All genes in one call
+
+With many genes, set `extra_covar_dataset_kernel_fun` instead: a module-level
+function that takes the variant table of the whole dataset, genes in dataset
+order, and returns the same mapping with every kernel over all its variants.
+It is called once rather than once per gene. A kernel may pair only variants
+of the same gene, and a `kasm.GroupPairs` holds one value per variant of the
+dataset, so a gene whose pairs no groups describe lists them in `pairs`.
+Kernels built from variant columns alone, like `missense_class_pairs` above,
+work on the whole table as they are.
+
+```python
+def near_and_class_pairs(variant_df):
+    near = sparse.block_diag(
+        [
+            near_pairs(gene_variant_df)["near"]
+            for gene_variant_df in variant_df.partition_by("gene", maintain_order=True)
+        ],
+        format="csr",
+    )
+    return {"near": near, **missense_class_pairs(variant_df)}
+
+
+dataset_covar_model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        gene_annot_cols=OEBINS,
+        kernel_groups={
+            "missense": {
+                "burden_cols": ["constant", "am.pathogenicity"],
+                "independent_col": "constant",
+                "extra_covar_dataset_kernel_fun": near_and_class_pairs,
+            }
+        },
+    ),
+).compute_suffstats()
+```
+
+### Kernels of pairs within a distance
+
+A kernel that pairs the variants of a group lying within a distance of each
+other, such as every two missense variants 45 or more base pairs apart, also has
+too many pairs to list. Return `kasm.WindowPairs(groups, position, low=0,
+high=inf, minus=None)` for it instead: it pairs every two variants of the gene
+that share a group, at positions `p <= q` with `low <= q - p < high`, less the
+pairs in `minus`. `groups` and `minus` are as in `kasm.GroupPairs`, and
+`position` holds one number per variant, finite for the group members. `low`
+is a finite nonnegative number; `high` is a number or one per variant, taken at
+`p`, at least `low` for the members and possibly infinite, and `position + high`
+must not decrease with position along a group. A member whose `high` is `low`
+pairs with no member at a larger position, and variants at one position pair
+when `low` is 0 and `high` exceeds 0 at both. Its moments cost one pass over the
+gene's members, its LD
+and its minus pairs, however many pairs the window holds. From
+`extra_covar_dataset_kernel_fun` it holds one value per variant of the dataset;
+from `extra_covar_kernel_fun`, a gene may return a sparse matrix for a kernel
+that other genes return as a `kasm.WindowPairs`, but not a `kasm.GroupPairs`.
+
+```python
+def distance_pairs(variant_df):
+    position = variant_df["variant"].str.split(":").list.get(1).cast(pl.Int64)
+    missense = variant_df["variant_class"] == "missense"
+    return {
+        "near": kasm.WindowPairs(missense, position, low=1, high=45),
+        "far": kasm.WindowPairs(missense, position, low=45),
+    }
+
+
+window_covar_model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        gene_annot_cols=OEBINS,
+        kernel_groups={
+            "missense": {
+                "burden_cols": ["constant", "am.pathogenicity"],
+                "independent_col": "constant",
+                "extra_covar_dataset_kernel_fun": distance_pairs,
+            }
+        },
+    ),
+).compute_suffstats()
+_, far = kasm.fit_random_effects(
+    window_covar_model,
+    exclude_genes=signif_genes,
+    n_jk_blocks=10,
+    extra_covar_kernel="missense:far",
+    init_gene_coef=base_fit.gene_coef_dict,
+    fix_gene_coef=True,
+)
+```
+
+`near` holds the pairs that `near_pairs` lists, since positions are integers.
 
 ### Concordance from a baseline fit
 
@@ -681,17 +845,7 @@ indicator-defined pairs from an existing fit, without refitting.
 ```python
 missense_class = dataset.variant_df()["am.pathogenicity"] > 0.564
 covar_indicator_model = kasm.Model(
-    kasm.Dataset(
-        dataset.variant_df().with_columns(
-            high=missense_class.cast(pl.Float64),
-            other=(~missense_class).cast(pl.Float64),
-        ),
-        gene_df=gene_df,
-        beta_col="BETA",
-        se_col="SE",
-        sample_size=dataset.sample_size,
-        ldm=f"{DATA}/exome.ldm",
-    ),
+    dataset.with_variant_columns({"high": missense_class, "other": ~missense_class}),
     baseline,
 ).compute_suffstats()
 indicator_fit = kasm.fit_random_effects(
@@ -806,5 +960,5 @@ burden_scale = reloaded.gene_scale(model, burden_col="constant")
 | `EnrichResult`, `pool_enrichment` | enrichment moments and pooling | [Enrichment](#enrichment) |
 | `combine_random_hsq` | sum joint random fits | [Multi-model](#multi-model-fitting) |
 | `simulate_burden_effects`, `simulate_sumstats` | simulation | [Simulation](#simulation) |
-| `CovarResult`, `compute_random_covar`, `covar` | effect concordance | [Covar](#covar-effect-concordance) |
+| `CovarResult`, `GroupPairs`, `WindowPairs`, `compute_random_covar`, `covar` | effect concordance | [Covar](#covar-effect-concordance) |
 | `configure_logging`, `logger` | logging | [Logging](#logging) |

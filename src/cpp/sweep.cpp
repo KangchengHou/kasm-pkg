@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "aligned.hpp"
 #include "linalg.hpp"
 
 namespace kasm {
@@ -46,13 +47,29 @@ struct PairTable {
   int shift(int a) const { return row_pid[a] - a; }
 };
 
-// Per target: the design columns its low-rank kernels read.
+// Per target: the design columns its low-rank kernels read, and the kernel
+// pairs of its pair output in the order they are written.
 struct TargetIndex {
   std::vector<char> column;
+  std::vector<int> first, second;
 
-  TargetIndex(const SweepKernels& K, int n_cols) : column(n_cols, 0) {
+  TargetIndex(const SweepTarget& target, int n_cols) : column(n_cols, 0) {
+    const SweepKernels& K = target.kernels;
     for (int k = 0; k < K.K; ++k)
       if (K.kind[k] == 0) column[K.p[k]] = column[K.q[k]] = 1;
+    if (target.rows.empty()) {
+      for (int k1 = 0; k1 < K.K; ++k1)
+        for (int k2 = k1; k2 < K.K; ++k2) {
+          first.push_back(k1);
+          second.push_back(k2);
+        }
+    } else {
+      for (const int k1 : target.rows)
+        for (const int k2 : target.columns) {
+          first.push_back(k1);
+          second.push_back(k2);
+        }
+    }
   }
 };
 
@@ -60,7 +77,7 @@ struct Scratch {
   std::vector<int> inv, row_ptr, col, nz_ptr, nz, key_of, key_e, key_f, key_t, slots, read, active,
       touched;
   std::vector<double> val, md, a, A, X, G, scores, colbeta, M, P1, P2, w2, S1, trace_d, quad_d,
-      s, rdiag, U, W, G2, GA, DW, DAW;
+      s, rdiag, U, W, G2, GA, DW, DAW, HL, HR, XT;
   std::vector<char> diag_key;
 };
 
@@ -68,8 +85,11 @@ class GeneSweep {
  public:
   GeneSweep(const SweepData& data, std::vector<SweepTarget>& targets, bool trace_only)
       : d_(data), targets_(targets), trace_only_(trace_only), pairs_(data.n_cols, data.owner) {
+    panel_ = {data.located,   data.scale,         data.block,      data.row_offset,
+              data.indptr_offset, data.nnz_offset, data.indptr,     data.indices,
+              data.data,      data.mean};
     for (const SweepTarget& target : targets_) {
-      index_.emplace_back(target.kernels, data.n_cols);
+      index_.emplace_back(target, data.n_cols);
       attributed_ |= target.annotation >= 0;
     }
   }
@@ -213,7 +233,17 @@ class GeneSweep {
         w.quad_d[dd] += wi[dd] * (b * b);
       }
     }
-    if (!trace_only_) diagonal_moments(n, E, w, part, U);
+    if (!trace_only_) {
+      diagonal_moments(n, E, w, part, U);
+      if (nk < E * E) linked_factors(E, nk, w);
+      // XT holds each block transposed: XT[pair][k] = X[pair][key_t[k]].
+      w.XT.resize(w.X.size());
+      for (int pid = 0; pid < np; ++pid) {
+        const double* x = w.X.data() + static_cast<std::size_t>(pid) * nk;
+        double* xt = w.XT.data() + static_cast<std::size_t>(pid) * nk;
+        for (int k = 0; k < nk; ++k) xt[k] = x[w.key_t[k]];
+      }
+    }
     if (d_.total_het) {
       double sum = 0.0;
       for (int i = 0; i < n; ++i) sum += d_.scale[off + i] * d_.scale[off + i];
@@ -236,36 +266,7 @@ class GeneSweep {
 
   // Aligned, scaled sparse rows of D S D and the scaled mean m = D v.
   void align(int g, int n, int64_t off, Scratch& w) const {
-    // A gene without a block has every variant off the panel.
-    const int b = std::max(d_.block[g], 0);
-    const int64_t r0 = d_.row_offset[b];
-    const int n_panel = d_.block[g] < 0 ? 0 : static_cast<int>(d_.row_offset[b + 1] - r0);
-    w.inv.assign(n_panel, -1);
-    for (int i = 0; i < n; ++i)
-      if (d_.located[off + i] >= 0) w.inv[d_.located[off + i]] = i;
-    w.row_ptr.assign(n + 1, 0);
-    w.col.clear();
-    w.val.clear();
-    w.md.assign(n, 0.0);
-    const int32_t* indptr = d_.indptr + d_.indptr_offset[b];
-    const int64_t nnz0 = d_.nnz_offset[b];
-    for (int i = 0; i < n; ++i) {
-      const double di = d_.scale[off + i];
-      const int r = d_.located[off + i];
-      if (r < 0) {
-        w.col.push_back(i);
-        w.val.push_back(1.0 * (di * di));
-      } else {
-        for (int t = indptr[r]; t < indptr[r + 1]; ++t) {
-          const int j = w.inv[d_.indices[nnz0 + t]];
-          if (j < 0) continue;
-          w.col.push_back(j);
-          w.val.push_back(d_.data[nnz0 + t] * (di * d_.scale[off + j]));
-        }
-        w.md[i] = di * d_.mean[r0 + r];
-      }
-      w.row_ptr[i + 1] = static_cast<int>(w.col.size());
-    }
+    align_gene(panel_, g, n, off, w.inv, w.row_ptr, w.col, w.val, w.md);
   }
 
   template <class Part, class Design>
@@ -363,6 +364,27 @@ class GeneSweep {
     }
   }
 
+  // Each design pair's partition products a_l[e] a_r[e] at the two ends of
+  // every linked key, so that a burden pair's linked share is one dot
+  // product of its two kernels' rows.
+  void linked_factors(int E, int nk, Scratch& w) const {
+    const int np = pairs_.size();
+    const int* ke = w.key_e.data();
+    const int* kf = w.key_f.data();
+    w.HL.resize(static_cast<std::size_t>(np) * nk);
+    w.HR.resize(static_cast<std::size_t>(np) * nk);
+    for (int pid = 0; pid < np; ++pid) {
+      const double* al = w.a.data() + static_cast<std::size_t>(pairs_.left[pid]) * E;
+      const double* ar = w.a.data() + static_cast<std::size_t>(pairs_.right[pid]) * E;
+      double* hl = w.HL.data() + static_cast<std::size_t>(pid) * nk;
+      double* hr = w.HR.data() + static_cast<std::size_t>(pid) * nk;
+      for (int k = 0; k < nk; ++k) {
+        hl[k] = al[ke[k]] * ar[ke[k]];
+        hr[k] = al[kf[k]] * ar[kf[k]];
+      }
+    }
+  }
+
   // Burden-pair value c1 c2 / 2 (frob(p1, p2, q1, q2) + frob(p1, q2, q1, p2)),
   // where frob(a, b, c, d) sums C_ab[e, f] C_cd[e, f] over all partition
   // pairs. Linked pairs are stored in X; an unlinked pair holds a_a[e] a_b[f],
@@ -370,55 +392,85 @@ class GeneSweep {
   // share: it is computed once, and one pass over the linked keys forms both
   // stored sums. Each sum keeps its own order, so the values are those of two
   // separate passes.
-  double burden_pair(int p1, int q1, int p2, int q2, int E, int nk, const Scratch& w) const {
-    const double* xa = w.X.data() + static_cast<std::size_t>(pairs_(p1, p2)) * nk;
-    const double* xb = w.X.data() + static_cast<std::size_t>(pairs_(q1, q2)) * nk;
-    const double* xc = w.X.data() + static_cast<std::size_t>(pairs_(p1, q2)) * nk;
-    const double* xd = w.X.data() + static_cast<std::size_t>(pairs_(q1, p2)) * nk;
-    // A block stored for (b, a) with a > b is read transposed; when both
-    // blocks of a term are, neither needs to be.
+  struct BurdenPair {
+    const double *a, *b, *c, *d;  // the rows each term's dot product reads
+    const double *left, *right;   // linked factors, when some keys are unlinked
+    double outer;                 // A_p1q1 A_p2q2
+  };
+
+  BurdenPair burden_rows(int p1, int q1, int p2, int q2, int E, int nk, const Scratch& w) const {
+    // A block stored for (b, a) with a > b is read from XT; when both blocks
+    // of a term are, neither needs to be.
     const int first = transposed(p1 > p2, q1 > q2);
     const int second = transposed(p1 > q2, q1 > p2);
-    double s1 = 0.0, s2 = 0.0;
-    switch (first * 3 + second) {
-      case 0: dots<0, 0>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 1: dots<0, 1>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 2: dots<0, 2>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 3: dots<1, 0>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 4: dots<1, 1>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 5: dots<1, 2>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 6: dots<2, 0>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      case 7: dots<2, 1>(xa, xb, xc, xd, nk, w, s1, s2); break;
-      default: dots<2, 2>(xa, xb, xc, xd, nk, w, s1, s2); break;
-    }
+    auto row = [&](bool flip, int x, int y) {
+      return (flip ? w.XT : w.X).data() + static_cast<std::size_t>(pairs_(x, y)) * nk;
+    };
+    BurdenPair pair{row(first == 1, p1, p2), row(first == 2, q1, q2),
+                    row(second == 1, p1, q2), row(second == 2, q1, p2),
+                    nullptr, nullptr, 0.0};
     if (nk < E * E) {
-      const double* ap = w.a.data() + static_cast<std::size_t>(p1) * E;
-      const double* aq = w.a.data() + static_cast<std::size_t>(q1) * E;
-      const double* ar = w.a.data() + static_cast<std::size_t>(p2) * E;
-      const double* as = w.a.data() + static_cast<std::size_t>(q2) * E;
-      const int* ke = w.key_e.data();
-      const int* kf = w.key_f.data();
-      double linked = 0.0;
-      for (int k = 0; k < nk; ++k) linked += (ap[ke[k]] * aq[ke[k]]) * (ar[kf[k]] * as[kf[k]]);
-      const double unlinked = w.A[pairs_(p1, q1)] * w.A[pairs_(p2, q2)] - linked;
+      // (a_p1 a_q1)[e] (a_p2 a_q2)[f] over the linked keys (e, f).
+      pair.left = w.HL.data() + static_cast<std::size_t>(pairs_(p1, q1)) * nk;
+      pair.right = w.HR.data() + static_cast<std::size_t>(pairs_(p2, q2)) * nk;
+      pair.outer = w.A[pairs_(p1, q1)] * w.A[pairs_(p2, q2)];
+    }
+    return pair;
+  }
+
+  static double burden_value(const BurdenPair& pair, double s1, double s2, double linked) {
+    if (pair.left) {
+      const double unlinked = pair.outer - linked;
       s1 += unlinked;
       s2 += unlinked;
     }
     return s1 + s2;
   }
 
+  double burden_pair(const BurdenPair& pair, int nk) const {
+    double s1 = 0.0, s2 = 0.0, linked = 0.0;
+    for (int k = 0; k < nk; ++k) {
+      s1 += pair.a[k] * pair.b[k];
+      s2 += pair.c[k] * pair.d[k];
+    }
+    if (pair.left)
+      for (int k = 0; k < nk; ++k) linked += pair.left[k] * pair.right[k];
+    return burden_value(pair, s1, s2, linked);
+  }
+
+  // Four burden pairs whose sums run side by side, each in its own order, so
+  // the values are those of one pair at a time.
+  static void burden_pairs4(const BurdenPair* pair, int nk, double* value) {
+    const BurdenPair &p0 = pair[0], &p1 = pair[1], &p2 = pair[2], &p3 = pair[3];
+    double s10 = 0.0, s20 = 0.0, s11 = 0.0, s21 = 0.0, s12 = 0.0, s22 = 0.0, s13 = 0.0,
+           s23 = 0.0;
+    for (int k = 0; k < nk; ++k) {
+      s10 += p0.a[k] * p0.b[k];
+      s20 += p0.c[k] * p0.d[k];
+      s11 += p1.a[k] * p1.b[k];
+      s21 += p1.c[k] * p1.d[k];
+      s12 += p2.a[k] * p2.b[k];
+      s22 += p2.c[k] * p2.d[k];
+      s13 += p3.a[k] * p3.b[k];
+      s23 += p3.c[k] * p3.d[k];
+    }
+    // A gene's pairs all have linked factors or none do.
+    double l0 = 0.0, l1 = 0.0, l2 = 0.0, l3 = 0.0;
+    if (p0.left)
+      for (int k = 0; k < nk; ++k) {
+        l0 += p0.left[k] * p0.right[k];
+        l1 += p1.left[k] * p1.right[k];
+        l2 += p2.left[k] * p2.right[k];
+        l3 += p3.left[k] * p3.right[k];
+      }
+    value[0] = burden_value(p0, s10, s20, l0);
+    value[1] = burden_value(p1, s11, s21, l1);
+    value[2] = burden_value(p2, s12, s22, l2);
+    value[3] = burden_value(p3, s13, s23, l3);
+  }
+
   // 0: read both blocks as stored; 1: the first transposed; 2: the second.
   static int transposed(bool t1, bool t2) { return t1 == t2 ? 0 : t1 ? 1 : 2; }
-
-  template <int M1, int M2>
-  static void dots(const double* xa, const double* xb, const double* xc, const double* xd,
-                   int nk, const Scratch& w, double& s1, double& s2) {
-    const int* kt = w.key_t.data();
-    for (int k = 0; k < nk; ++k) {
-      s1 += xa[M1 == 1 ? kt[k] : k] * xb[M1 == 2 ? kt[k] : k];
-      s2 += xc[M2 == 1 ? kt[k] : k] * xd[M2 == 2 ? kt[k] : k];
-    }
-  }
 
   double low_rank_trace(int p, int q, int E, int nk, const Scratch& w) const {
     const double* x = w.X.data() + static_cast<std::size_t>(pairs_(p, q)) * nk;
@@ -435,10 +487,9 @@ class GeneSweep {
   double pair_value(const SweepKernels& K, int k1, int k2, int E, int nk, const Scratch& w) const {
     const int kind1 = K.kind[k1], kind2 = K.kind[k2];
     const int nd = d_.n_diag, np = pairs_.size();
-    if (kind1 == 0 && kind2 == 0) {
-      const int p1 = K.p[k1], q1 = K.q[k1], p2 = K.p[k2], q2 = K.q[k2];
-      return K.c[k1] * K.c[k2] / 2 * burden_pair(p1, q1, p2, q2, E, nk, w);
-    }
+    if (kind1 == 0 && kind2 == 0)
+      return K.c[k1] * K.c[k2] / 2 *
+             burden_pair(burden_rows(K.p[k1], K.q[k1], K.p[k2], K.q[k2], E, nk, w), nk);
     if (kind1 != 0 && kind2 != 0) {
       const int d1 = K.p[k1], d2 = K.p[k2];
       const double outer = w.w2[d1] * w.w2[d2];
@@ -446,6 +497,37 @@ class GeneSweep {
     }
     const int low = kind1 == 0 ? k1 : k2, diag = kind1 == 0 ? k2 : k1;
     return K.c[low] * w.M[static_cast<std::size_t>(K.p[diag]) * np + pairs_(K.p[low], K.q[low])];
+  }
+
+  // Values of the kernel pairs (first[i], second[i]) in order; runs of
+  // burden pairs go four at a time.
+  void pair_values(const SweepKernels& K, const TargetIndex& index, int E, int nk,
+                   const Scratch& w, double* out) const {
+    const int count = static_cast<int>(index.first.size());
+    BurdenPair batch[4];
+    int i = 0;
+    while (i < count) {
+      int run = 0;
+      while (run < 4 && i + run < count && K.kind[index.first[i + run]] == 0 &&
+             K.kind[index.second[i + run]] == 0)
+        ++run;
+      if (run < 4) {
+        out[i] = pair_value(K, index.first[i], index.second[i], E, nk, w);
+        ++i;
+        continue;
+      }
+      for (int j = 0; j < 4; ++j) {
+        const int k1 = index.first[i + j], k2 = index.second[i + j];
+        batch[j] = burden_rows(K.p[k1], K.q[k1], K.p[k2], K.q[k2], E, nk, w);
+      }
+      double value[4];
+      burden_pairs4(batch, nk, value);
+      for (int j = 0; j < 4; ++j) {
+        const int k1 = index.first[i + j], k2 = index.second[i + j];
+        out[i + j] = K.c[k1] * K.c[k2] / 2 * value[j];
+      }
+      i += 4;
+    }
   }
 
   double trace_value(const SweepKernels& K, int k, int E, int nk, const Scratch& w) const {
@@ -477,17 +559,9 @@ class GeneSweep {
         double* out = target.quad + static_cast<std::size_t>(g) * n_rows;
         for (int r = 0; r < n_rows; ++r) out[r] = quad_value(K, row_kernel(r), E, w);
       }
-      if (target.pair && base) {
-        double* out = target.pair + static_cast<std::size_t>(g) * (K.K * (K.K + 1) / 2);
-        for (int k1 = 0; k1 < K.K; ++k1)
-          for (int k2 = k1; k2 < K.K; ++k2) *out++ = pair_value(K, k1, k2, E, nk, w);
-      } else if (target.pair) {
-        const int n_columns = static_cast<int>(target.columns.size());
-        double* out = target.pair + static_cast<std::size_t>(g) * n_rows * n_columns;
-        for (int r = 0; r < n_rows; ++r)
-          for (int col = 0; col < n_columns; ++col)
-            *out++ = pair_value(K, target.rows[r], target.columns[col], E, nk, w);
-      }
+      if (target.pair)
+        pair_values(K, index, E, nk, w,
+                    target.pair + static_cast<std::size_t>(g) * index.first.size());
       const int B = static_cast<int>(target.burden.size());
       if (target.gram && base) {
         double* out = target.gram + static_cast<std::size_t>(g) * (B * (B + 1) / 2);
@@ -585,6 +659,7 @@ class GeneSweep {
   std::vector<SweepTarget>& targets_;
   bool trace_only_;
   PairTable pairs_;
+  PanelArrays panel_;
   std::vector<TargetIndex> index_;
   bool attributed_ = false;
 };
