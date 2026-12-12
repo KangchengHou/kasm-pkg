@@ -485,8 +485,9 @@ def test_missing_gene_is_an_error(synthetic, synthetic_dataset):
         synthetic_dataset.load_ldm("NOT_A_GENE")
 
 
-def test_dataset_gene_absent_from_panel_logs_debug_and_uses_identity(
-    synthetic_ldm_path, caplog
+@pytest.mark.parametrize("through_blocks", [False, True])
+def test_dataset_gene_absent_from_panel_uses_identity_and_logs_at_debug(
+    synthetic_ldm_path, caplog, through_blocks
 ):
     dataset = _dataset_from_rows(
         [("1:1000:A:G", "NOT_IN_PANEL"), ("1:2000:C:T", "NOT_IN_PANEL")],
@@ -494,6 +495,8 @@ def test_dataset_gene_absent_from_panel_logs_debug_and_uses_identity(
     )
 
     with caplog.at_level(logging.DEBUG, logger="kasm"):
+        if through_blocks:
+            dataset._panel_blocks()
         np.testing.assert_array_equal(
             dataset.load_ldm("NOT_IN_PANEL").toarray(), np.eye(2)
         )
