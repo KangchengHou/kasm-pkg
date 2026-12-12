@@ -319,7 +319,7 @@ class Dataset:
             return self._blocks.ldm(self._gene_number[gene], self._gene_slices[gene])
         loader = self._get_ldm_loader()
         if gene not in loader:
-            logger.warning(
+            logger.debug(
                 "event=ldm_gene_missing gene=%s source=%s fallback=identity",
                 gene,
                 self.ldm_source,
@@ -342,7 +342,7 @@ class Dataset:
             loader = self._get_ldm_loader()
             for gene in self._genes:
                 if gene not in loader:
-                    logger.warning(
+                    logger.debug(
                         "event=ldm_gene_missing gene=%s source=%s fallback=identity",
                         gene,
                         self.ldm_source,

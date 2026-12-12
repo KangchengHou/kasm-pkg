@@ -288,7 +288,7 @@ kasm.parse_variant_ids(missense_df["variant"].head(2))
 An LDM file (`exome.ldm`) stores one sparse within-gene LD matrix per gene.
 `Dataset` loads each gene's matrix and aligns it to its variant rows:
 
-1. A gene missing from the LDM uses identity LD, with a warning.
+1. A gene missing from the LDM uses identity LD, logged at debug level.
 2. A variant missing from an otherwise present gene gets an identity diagonal.
 
 `LDMLoader` gives direct read-only access.
@@ -781,7 +781,7 @@ burden_scale = reloaded.gene_scale(model, burden_col="constant")
    the same fit.
 4. Nonconvergence is diagnostic only; missing or non-finite outputs, invalid
    geometry, rank failures, and solver failures raise.
-5. Genes missing from the LDM use identity LD with a warning.
+5. Genes missing from the LDM use identity LD, logged at debug level.
 6. Exons are within-gene burden groups; genes remain the analysis and jackknife
    units.
 7. Kernel coefficients are unconstrained; gene coefficients are nonnegative

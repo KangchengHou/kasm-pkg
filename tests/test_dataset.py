@@ -485,20 +485,26 @@ def test_missing_gene_is_an_error(synthetic, synthetic_dataset):
         synthetic_dataset.load_ldm("NOT_A_GENE")
 
 
-def test_dataset_gene_absent_from_panel_warns_and_uses_identity(
-    synthetic_ldm_path, caplog
+@pytest.mark.parametrize("through_blocks", [False, True])
+def test_dataset_gene_absent_from_panel_uses_identity_and_logs_at_debug(
+    synthetic_ldm_path, caplog, through_blocks
 ):
     dataset = _dataset_from_rows(
         [("1:1000:A:G", "NOT_IN_PANEL"), ("1:2000:C:T", "NOT_IN_PANEL")],
         ldm=synthetic_ldm_path,
     )
 
-    with caplog.at_level(logging.WARNING, logger="kasm"):
+    with caplog.at_level(logging.DEBUG, logger="kasm"):
+        if through_blocks:
+            dataset._panel_blocks()
         np.testing.assert_array_equal(
             dataset.load_ldm("NOT_IN_PANEL").toarray(), np.eye(2)
         )
-    assert "event=ldm_gene_missing" in caplog.text
-    assert "gene=NOT_IN_PANEL" in caplog.text
+    (record,) = [
+        r for r in caplog.records if "event=ldm_gene_missing" in r.getMessage()
+    ]
+    assert record.levelno == logging.DEBUG
+    assert "gene=NOT_IN_PANEL" in record.getMessage()
 
 
 def test_duplicate_requested_ids_are_an_error(synthetic):

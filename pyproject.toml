@@ -1,6 +1,6 @@
 [project]
 name = "kasm-pkg"
-version = "0.2.1"
+version = "0.2.2"
 description = "Kernel allelic series model for rare-variant heritability from exome summary statistics."
 readme = "README.md"
 license = "MIT"
