@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace kasm {
@@ -78,33 +77,6 @@ std::int64_t check_variant_ids(const char* data, const std::int64_t* offset, std
     count += bad[i];
   }
   return count;
-}
-
-std::int64_t find_repeated_id(const char* data, const std::int64_t* offset, std::int64_t n) {
-  // Bucket rows by their hash's top bits, then sort each small bucket.
-  constexpr int kBits = 16;
-  std::vector<std::uint64_t> hashes(n);
-  std::vector<std::int64_t> start((1 << kBits) + 1, 0);
-  for (std::int64_t i = 0; i < n; ++i) {
-    hashes[i] = hash_bytes(item(data, offset, i));
-    ++start[(hashes[i] >> (64 - kBits)) + 1];
-  }
-  for (int b = 0; b < (1 << kBits); ++b) start[b + 1] += start[b];
-  std::vector<std::int64_t> fill(start.begin(), start.end() - 1);
-  std::vector<std::pair<std::uint64_t, std::int64_t>> sorted(n);
-  for (std::int64_t i = 0; i < n; ++i) sorted[fill[hashes[i] >> (64 - kBits)]++] = {hashes[i], i};
-  hashes = {};
-  std::int64_t repeated = -1;
-  for (int b = 0; b < (1 << kBits); ++b) {
-    auto first = sorted.begin() + start[b], last = sorted.begin() + start[b + 1];
-    std::sort(first, last);
-    for (auto j = first; j != last; ++j)
-      for (auto k = j; k != first && (k - 1)->first == j->first; --k)
-        if (item(data, offset, (k - 1)->second) == item(data, offset, j->second) &&
-            (repeated < 0 || j->second < repeated))
-          repeated = j->second;
-  }
-  return repeated;
 }
 
 void match_panel_ids(const char* panel, const std::int64_t* begin, const std::int64_t* end,

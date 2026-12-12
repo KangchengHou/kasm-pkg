@@ -16,9 +16,6 @@ namespace kasm {
 std::int64_t check_variant_ids(const char* data, const std::int64_t* offset, std::int64_t n,
                                std::uint8_t* bad);
 
-// The first row whose ID equals an earlier row's, or -1.
-std::int64_t find_repeated_id(const char* data, const std::int64_t* offset, std::int64_t n);
-
 // Gene g's panel IDs are the lines of panel[begin[g], end[g]) after trailing
 // newlines are dropped. Writes each gene's panel ID count and, for each
 // requested ID (gene g owns rows [gene_offset[g], gene_offset[g + 1])), the
