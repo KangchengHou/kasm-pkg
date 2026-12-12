@@ -9,7 +9,6 @@ import pytest
 import kasm
 from kasm.fixed_effects import (
     _allocation_covariance,
-    _FixedOperator,
     _quadratic_form_covariance,
 )
 
@@ -181,9 +180,9 @@ def test_quadratic_covariance_null_has_no_signal_inflation():
         [np.sqrt(2 / sample_size), 0.0]
     )
 
-    fit = _FixedOperator.of(*operator, 2, residual @ operator[0], residual, beta_tilde)
-
-    variance = _quadratic_form_covariance(beta_tilde, fit, fit, sample_size)
+    variance = _quadratic_form_covariance(
+        beta_tilde, residual, operator, operator, sample_size, 2, 2
+    )
 
     assert variance == pytest.approx(
         (sample_size / (sample_size - 2)) ** 2 * 4 / sample_size**2

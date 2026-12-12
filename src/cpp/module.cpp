@@ -6,14 +6,12 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
-#include <cstdint>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 
-#include "aligned.hpp"
 #include "burden.hpp"
 #include "fit.hpp"
 #include "linalg.hpp"
@@ -35,14 +33,6 @@ std::vector<int> to_ints(const Ints& values) {
   std::vector<int> out(values.size());
   for (std::size_t i = 0; i < values.size(); ++i) out[i] = static_cast<int>(values.data()[i]);
   return out;
-}
-
-template <class T>
-nb::ndarray<nb::numpy, T> owned_vector(std::vector<T> values) {
-  auto* owned = new std::vector<T>(std::move(values));
-  nb::capsule owner(owned, [](void* p) noexcept { delete static_cast<std::vector<T>*>(p); });
-  const std::size_t shape[1] = {owned->size()};
-  return nb::ndarray<nb::numpy, T>(owned->data(), 1, shape, owner);
 }
 
 OutDoubles to_array(std::vector<double> values, std::vector<std::size_t> shape) {
@@ -340,146 +330,6 @@ using OutInt32s = nb::ndarray<std::int32_t, nb::c_contig, nb::device::cpu>;
 using OutInts = nb::ndarray<std::int64_t, nb::c_contig, nb::device::cpu>;
 using OutBytes = nb::ndarray<std::uint8_t, nb::c_contig, nb::device::cpu>;
 
-// The panel arrays a gene's LD is read from, checked as gene_sweep checks them.
-kasm::PanelArrays panel_arrays(const nb::dict& d, const std::int64_t* gene_offset, std::size_t genes,
-                               std::size_t rows) {
-  kasm::PanelArrays p;
-  p.located = sized<Int32s>(d, "located", rows, false);
-  p.scale = sized<Doubles>(d, "scale", rows, false);
-  Ints row_offset = exact<Ints>(d["row_offset"], "row_offset");
-  if (row_offset.size() < 1) throw std::invalid_argument("invalid panel block offsets");
-  const std::size_t blocks = row_offset.size() - 1;
-  p.block = sized<Int32s>(d, "block", genes, false);
-  p.row_offset = row_offset.data();
-  p.indptr_offset = sized<Ints>(d, "indptr_offset", blocks + 1, false);
-  p.nnz_offset = sized<Ints>(d, "nnz_offset", blocks + 1, false);
-  Int32s indptr = exact<Int32s>(d["indptr"], "indptr");
-  Int32s indices = exact<Int32s>(d["indices"], "indices");
-  Doubles values = exact<Doubles>(d["data"], "data");
-  Doubles mean = exact<Doubles>(d["mean"], "mean");
-  p.indptr = indptr.data();
-  p.indices = indices.data();
-  p.data = values.data();
-  p.mean = mean.data();
-  for (std::size_t g = 0; g < genes; ++g) {
-    const std::int32_t b = p.block[g];
-    if (b < 0) {
-      for (std::int64_t i = gene_offset[g]; i < gene_offset[g + 1]; ++i)
-        if (p.located[i] >= 0) throw std::invalid_argument("panel row out of range");
-      continue;
-    }
-    if (static_cast<std::size_t>(b) >= blocks) throw std::invalid_argument("invalid panel block");
-    const std::int64_t r0 = p.row_offset[b], r1 = p.row_offset[b + 1];
-    const std::int64_t p0 = p.indptr_offset[b], z0 = p.nnz_offset[b];
-    if (r0 < 0 || r1 < r0 || r1 > static_cast<std::int64_t>(mean.size()) || p0 < 0 ||
-        p0 + (r1 - r0) + 1 > static_cast<std::int64_t>(indptr.size()))
-      throw std::invalid_argument("invalid panel block offsets");
-    const std::int32_t* ip = p.indptr + p0;
-    if (ip[0] != 0 || z0 < 0 || z0 + ip[r1 - r0] > static_cast<std::int64_t>(values.size()) ||
-        z0 + ip[r1 - r0] > static_cast<std::int64_t>(indices.size()))
-      throw std::invalid_argument("invalid panel block entries");
-    for (std::int64_t i = gene_offset[g]; i < gene_offset[g + 1]; ++i)
-      if (p.located[i] >= r1 - r0) throw std::invalid_argument("panel row out of range");
-  }
-  return p;
-}
-
-// Every gene's scaled LD, R = S - m m', aligned to its variants: the sparse
-// part as one block-diagonal CSR over all rows and the rank-one vector m.
-nb::tuple aligned_ld(nb::dict d) {
-  Ints gene_offset = exact<Ints>(d["gene_offset"], "gene_offset");
-  if (gene_offset.size() < 1 || gene_offset.data()[0] != 0)
-    throw std::invalid_argument("invalid gene offsets");
-  const std::size_t genes = gene_offset.size() - 1;
-  for (std::size_t g = 0; g < genes; ++g)
-    if (gene_offset.data()[g + 1] < gene_offset.data()[g])
-      throw std::invalid_argument("gene offsets must not decrease");
-  const std::size_t rows = static_cast<std::size_t>(gene_offset.data()[genes]);
-  if (rows > static_cast<std::size_t>(INT32_MAX))
-    throw std::invalid_argument("too many variants for 32-bit column indices");
-  const kasm::PanelArrays panel = panel_arrays(d, gene_offset.data(), genes, rows);
-  std::vector<std::int64_t> indptr(rows + 1, 0);
-  std::vector<std::int32_t> indices;
-  std::vector<double> values, mean(rows, 0.0);
-  {
-    nb::gil_scoped_release release;
-    std::vector<int> inv, row_ptr, col;
-    std::vector<double> val, md;
-    for (std::size_t g = 0; g < genes; ++g) {
-      const std::int64_t off = gene_offset.data()[g];
-      const int n = static_cast<int>(gene_offset.data()[g + 1] - off);
-      kasm::align_gene(panel, static_cast<int>(g), n, off, inv, row_ptr, col, val, md);
-      for (int i = 0; i < n; ++i) {
-        const std::size_t first = indices.size();
-        for (int t = row_ptr[i]; t < row_ptr[i + 1]; ++t) {
-          indices.push_back(static_cast<std::int32_t>(off + col[t]));
-          values.push_back(val[t]);
-        }
-        // Columns ascend within a row, as in SciPy's canonical CSR. Variants
-        // in panel order already do; insertion sort orders any others.
-        for (std::size_t t = first + 1; t < indices.size(); ++t)
-          for (std::size_t s = t; s > first && indices[s - 1] > indices[s]; --s) {
-            std::swap(indices[s - 1], indices[s]);
-            std::swap(values[s - 1], values[s]);
-          }
-        indptr[off + i + 1] = static_cast<std::int64_t>(indices.size());
-        mean[off + i] = md[i];
-      }
-    }
-  }
-  return nb::make_tuple(owned_vector(std::move(indptr)), owned_vector(std::move(indices)),
-                        owned_vector(std::move(values)), owned_vector(std::move(mean)));
-}
-
-// S x for a CSR matrix S with n_cols columns and a vector or row-major matrix
-// x. Each output sums its row's products in stored order starting from zero,
-// exactly as SciPy's csr_matvec and csr_matvecs do.
-template <class I>
-OutDoubles sparse_product(nb::ndarray<const I, nb::c_contig, nb::device::cpu> indptr,
-                          nb::ndarray<const I, nb::c_contig, nb::device::cpu> indices,
-                          Doubles data, Doubles x, std::int64_t n_cols) {
-  if (indptr.ndim() != 1 || indptr.size() < 1 || indices.ndim() != 1 || data.ndim() != 1)
-    throw std::invalid_argument("sparse_product needs one-dimensional CSR arrays");
-  if ((x.ndim() != 1 && x.ndim() != 2) || static_cast<std::int64_t>(x.shape(0)) != n_cols)
-    throw std::invalid_argument("dimension mismatch");
-  const std::size_t rows = indptr.size() - 1, k = x.ndim() == 2 ? x.shape(1) : 1;
-  const I* p = indptr.data();
-  const I* j = indices.data();
-  const double* a = data.data();
-  const double* xv = x.data();
-  const auto entries = static_cast<std::int64_t>(std::min(indices.size(), data.size()));
-  if (p[0] < 0) throw std::invalid_argument("invalid CSR row offsets");
-  for (std::size_t i = 0; i < rows; ++i)
-    if (p[i + 1] < p[i]) throw std::invalid_argument("invalid CSR row offsets");
-  if (static_cast<std::int64_t>(p[rows]) > entries)
-    throw std::invalid_argument("invalid CSR row offsets");
-  for (std::int64_t t = p[0]; t < static_cast<std::int64_t>(p[rows]); ++t)
-    if (j[t] < 0 || static_cast<std::int64_t>(j[t]) >= n_cols)
-      throw std::invalid_argument("invalid CSR column index");
-  std::vector<double> y(rows * k, 0.0);
-  {
-    nb::gil_scoped_release release;
-    if (x.ndim() == 1) {
-      for (std::size_t i = 0; i < rows; ++i) {
-        double sum = 0.0;
-        for (I t = p[i]; t < p[i + 1]; ++t) sum += a[t] * xv[j[t]];
-        y[i] = sum;
-      }
-    } else {
-      for (std::size_t i = 0; i < rows; ++i) {
-        double* yi = y.data() + i * k;
-        for (I t = p[i]; t < p[i + 1]; ++t) {
-          const double v = a[t];
-          const double* xj = xv + static_cast<std::size_t>(j[t]) * k;
-          for (std::size_t c = 0; c < k; ++c) yi[c] += v * xj[c];
-        }
-      }
-    }
-  }
-  if (x.ndim() == 1) return to_array(std::move(y), {rows});
-  return to_array(std::move(y), {rows, k});
-}
-
 // A string list: n + 1 nondecreasing offsets into a buffer.
 std::int64_t string_count(const nb::bytes& data, const Ints& offset) {
   const std::int64_t n = static_cast<std::int64_t>(offset.size()) - 1;
@@ -698,13 +548,6 @@ NB_MODULE(_core, m) {
         nb::arg("weights"), nb::arg("gradient").noconvert(), nb::arg("hessian").noconvert(),
         nb::arg("rtol"),
         "Total burden chi-square of a weight vector; writes its gradient and Hessian.");
-  m.def("aligned_ld", &aligned_ld, nb::arg("data"),
-        "Every gene's scaled LD as block-diagonal CSR arrays and the rank-one vector.");
-  m.def("sparse_product", &sparse_product<std::int32_t>, nb::arg("indptr").noconvert(),
-        nb::arg("indices").noconvert(), nb::arg("data"), nb::arg("x"), nb::arg("n_cols"),
-        "S x for CSR arrays, summed in stored order as SciPy's CSR product.");
-  m.def("sparse_product", &sparse_product<std::int64_t>, nb::arg("indptr").noconvert(),
-        nb::arg("indices").noconvert(), nb::arg("data"), nb::arg("x"), nb::arg("n_cols"));
   m.def("gene_sweep", &gene_sweep, nb::arg("data"), nb::arg("targets"), nb::arg("trace_only"),
         "Write per-gene sufficient statistics for every target in one LD pass.");
 }

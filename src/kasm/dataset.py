@@ -327,18 +327,6 @@ class Dataset:
             return LDM.identity(self.variants_per_gene[gene])
         return loader.load_gene_ldm(gene, self._gene_variant_ids(gene), _canonical=True)
 
-    def _scaled_ldms(self, genes, scale: np.ndarray):
-        """Yield each gene's LD scaled by ``scale``, a diagonal over every variant.
-
-        Gene by gene, exactly ``load_ldm(gene).scale(scale[gene_slice(gene)])``,
-        read from the panel blocks in compiled passes.
-        """
-        return self._panel_blocks().scaled_ldms(
-            [self._gene_number[gene] for gene in genes],
-            [self._gene_slices[gene] for gene in genes],
-            scale,
-        )
-
     def _panel_blocks(self):
         """Every gene's aligned panel block, loaded once per Dataset."""
         if self._blocks is None:

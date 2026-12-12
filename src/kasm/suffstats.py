@@ -784,7 +784,7 @@ class SuffStats:
         )
 
     def save(self, path) -> None:
-        """Write the base and all compact extensions to one ``.npz``."""
+        """Write the base and all compact extensions to one compressed ``.npz``."""
         payload = dict(
             pair_trace_upper=self.pair_trace_upper,
             trace=self.trace,
