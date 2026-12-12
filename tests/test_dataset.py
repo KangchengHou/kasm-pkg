@@ -485,7 +485,7 @@ def test_missing_gene_is_an_error(synthetic, synthetic_dataset):
         synthetic_dataset.load_ldm("NOT_A_GENE")
 
 
-def test_dataset_gene_absent_from_panel_warns_and_uses_identity(
+def test_dataset_gene_absent_from_panel_logs_debug_and_uses_identity(
     synthetic_ldm_path, caplog
 ):
     dataset = _dataset_from_rows(
@@ -493,12 +493,15 @@ def test_dataset_gene_absent_from_panel_warns_and_uses_identity(
         ldm=synthetic_ldm_path,
     )
 
-    with caplog.at_level(logging.WARNING, logger="kasm"):
+    with caplog.at_level(logging.DEBUG, logger="kasm"):
         np.testing.assert_array_equal(
             dataset.load_ldm("NOT_IN_PANEL").toarray(), np.eye(2)
         )
-    assert "event=ldm_gene_missing" in caplog.text
-    assert "gene=NOT_IN_PANEL" in caplog.text
+    (record,) = [
+        r for r in caplog.records if "event=ldm_gene_missing" in r.getMessage()
+    ]
+    assert record.levelno == logging.DEBUG
+    assert "gene=NOT_IN_PANEL" in record.getMessage()
 
 
 def test_duplicate_requested_ids_are_an_error(synthetic):
