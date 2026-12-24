@@ -408,7 +408,7 @@ def grouped_covar_kernels(frame, *, explicit):
 @pytest.mark.parametrize("with_indep", [False, True])
 @pytest.mark.parametrize("sweep_variants", [1 << 18, 2000])
 def test_group_pairs_match_the_explicit_pairs_they_stand_for(
-    test_dataset, monkeypatch, with_indep, sweep_variants
+    oracle_dataset, monkeypatch, with_indep, sweep_variants
 ):
     from kasm import suffstats
 
@@ -416,7 +416,7 @@ def test_group_pairs_match_the_explicit_pairs_they_stand_for(
     payloads = []
     for explicit in (True, False):
         model = kasm.Model(
-            test_dataset,
+            oracle_dataset,
             kasm.KernelOptions(
                 maf_col="AF",
                 burden_by_maf=False,

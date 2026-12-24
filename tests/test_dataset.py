@@ -1037,9 +1037,9 @@ def _secular_pinv_quadforms(blocks, means, vectors, rtol=1e-6):
 
 
 def test_secular_pinv_quadforms_match_dense_eigendecomposition_on_every_gene(
-    synthetic_dataset, synthetic_dataset_no_ld, test_dataset
+    synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset
 ):
-    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, test_dataset):
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset):
         model = kasm.Model(dataset, kasm.KernelOptions(burden_cols=["constant"]))
         beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
         ldms = [
