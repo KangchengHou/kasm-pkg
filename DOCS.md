@@ -285,6 +285,9 @@ dataset.n_genes, len(dataset.genes)
    LD, and shares the aligned LD once loaded, so it skips the checks and LD
    alignment of a new `Dataset`: use it for simulation replicates and added
    indicators.
+6. **Another LD panel.** `dataset.with_ldm(ldm)` gives the same tables with
+   another LD panel, or without LD for `None`, sharing the tables' memory: use
+   it to fit the same variants with and without LD.
 
 ```python
 kasm.parse_variant_ids(missense_df["variant"].head(2))

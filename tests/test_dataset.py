@@ -472,6 +472,33 @@ def test_added_variant_columns_give_the_dataset_a_new_table_would(test_dataset):
     np.testing.assert_array_equal(derived_stats.pair_trace(), fresh_stats.pair_trace())
 
 
+def test_another_ld_panel_shares_the_tables(test_dataset):
+    options = kasm.KernelOptions(maf_col="AF", burden_cols=["constant"])
+    panel = test_dataset.ldm_source
+    blocks = test_dataset._panel_blocks()
+    without = test_dataset.with_ldm(None)
+    assert without.ldm_source is None
+    assert test_dataset._panel_blocks() is blocks
+    assert np.shares_memory(without.beta, test_dataset.beta)
+    for derived, ldm in ((without, None), (without.with_ldm(panel), panel)):
+        fresh = Dataset(
+            test_dataset.variant_df(),
+            gene_df=test_dataset.gene_df(),
+            beta_col="BETA",
+            se_col="SE",
+            sample_size=test_dataset.sample_size,
+            ldm=ldm,
+        )
+        derived_stats, fresh_stats = (
+            kasm.Model(dataset, options).compute_suffstats().suffstats
+            for dataset in (derived, fresh)
+        )
+        np.testing.assert_array_equal(derived_stats.quadform, fresh_stats.quadform)
+        np.testing.assert_array_equal(
+            derived_stats.pair_trace(), fresh_stats.pair_trace()
+        )
+
+
 @pytest.mark.parametrize(
     ("name", "values", "message"),
     [

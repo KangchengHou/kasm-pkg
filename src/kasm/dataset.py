@@ -307,6 +307,20 @@ class Dataset:
         derived._derived = {}
         return derived
 
+    def with_ldm(self, ldm: str | Path | None) -> Dataset:
+        """This dataset with another LD panel, or without LD for ``None``.
+
+        The result shares this dataset's tables, so it skips the checks and
+        the memory of a new ``Dataset``. Models with and without LD on the
+        same variants are built this way.
+        """
+        derived = object.__new__(Dataset)
+        derived.__dict__.update(self.__dict__)
+        derived._ldm_source = None if ldm is None else str(ldm)
+        derived._ldm_loader = None
+        derived._blocks = None
+        return derived
+
     @property
     def beta(self) -> np.ndarray:
         return self.variant_values(self.beta_col)
