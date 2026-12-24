@@ -472,6 +472,13 @@ def test_added_variant_columns_give_the_dataset_a_new_table_would(test_dataset):
     np.testing.assert_array_equal(derived_stats.pair_trace(), fresh_stats.pair_trace())
 
 
+def test_copies_share_the_ld_that_any_of_them_loads(test_dataset):
+    dataset = test_dataset.with_ldm(test_dataset.ldm_source)
+    copy = dataset.with_variant_columns({"BETA": 2 * dataset.beta})
+    assert dataset._panel_blocks() is copy._panel_blocks()
+    assert dataset._panel_blocks() is not dataset.with_ldm(None)._panel_blocks()
+
+
 def test_another_ld_panel_shares_the_tables(test_dataset):
     options = kasm.KernelOptions(maf_col="AF", burden_cols=["constant"])
     panel = test_dataset.ldm_source

@@ -188,7 +188,9 @@ class Dataset:
         self._sample_size = float(sample_size)
         self._ldm_source = None if ldm is None else str(ldm)
         self._ldm_loader: LDMLoader | None = None
-        self._blocks = None
+        # The aligned panel blocks once loaded. Datasets of the same variants and
+        # panel share this list, so whichever needs them first loads them for all.
+        self._blocks: list = []
         # Read-only arrays derived from the variant columns, shared by every
         # Model on this Dataset.
         self._derived: dict = {}
@@ -273,8 +275,8 @@ class Dataset:
         ``columns`` maps each name to one finite number or Boolean per
         variant, in dataset order; a replaced ``se_col`` must stay positive.
         The result keeps this dataset's variants, genes, gene table, sample
-        size and LD, and shares its aligned LD once loaded, so it skips the
-        checks and LD alignment of a new ``Dataset``. Simulation replicates
+        size and LD, and shares its aligned LD, so it skips the checks and LD
+        alignment of a new ``Dataset``. Simulation replicates
         and added indicator columns are built this way.
         """
         if not isinstance(columns, Mapping) or not columns:
@@ -318,7 +320,7 @@ class Dataset:
         derived.__dict__.update(self.__dict__)
         derived._ldm_source = None if ldm is None else str(ldm)
         derived._ldm_loader = None
-        derived._blocks = None
+        derived._blocks = []
         return derived
 
     @property
@@ -377,8 +379,8 @@ class Dataset:
         # Once the panel is in memory, read the gene's block from it rather
         # than from the file. A loop over every gene primes it with
         # _panel_blocks(); one gene alone need not unpack the whole panel.
-        if self._blocks is not None:
-            return self._blocks.ldm(self._gene_number[gene], self._gene_slices[gene])
+        if self._blocks:
+            return self._blocks[0].ldm(self._gene_number[gene], self._gene_slices[gene])
         loader = self._get_ldm_loader()
         if gene not in loader:
             logger.debug(
@@ -402,29 +404,31 @@ class Dataset:
         )
 
     def _panel_blocks(self):
-        """Every gene's aligned panel block, loaded once per Dataset."""
-        if self._blocks is None:
-            from kasm.ldm import PanelBlocks
+        """Every gene's aligned panel block, loaded once for all shared copies."""
+        if not self._blocks:
+            self._blocks.append(self._load_panel_blocks())
+        return self._blocks[0]
 
-            gene_offset = np.asarray(
-                [0, *(self._gene_slices[gene].stop for gene in self._genes)],
-                dtype=np.int64,
-            )
-            if self.ldm_source is None:
-                self._blocks = PanelBlocks.identity(self.n_genes, self.n_variants)
-                return self._blocks
-            loader = self._get_ldm_loader()
-            for gene in self._genes:
-                if gene not in loader:
-                    logger.debug(
-                        "event=ldm_gene_missing gene=%s source=%s fallback=identity",
-                        gene,
-                        self.ldm_source,
-                    )
-            self._blocks = loader._load_blocks(
-                self._genes, self._variant_df["variant"], gene_offset
-            )
-        return self._blocks
+    def _load_panel_blocks(self):
+        from kasm.ldm import PanelBlocks
+
+        if self.ldm_source is None:
+            return PanelBlocks.identity(self.n_genes, self.n_variants)
+        gene_offset = np.asarray(
+            [0, *(self._gene_slices[gene].stop for gene in self._genes)],
+            dtype=np.int64,
+        )
+        loader = self._get_ldm_loader()
+        for gene in self._genes:
+            if gene not in loader:
+                logger.debug(
+                    "event=ldm_gene_missing gene=%s source=%s fallback=identity",
+                    gene,
+                    self.ldm_source,
+                )
+        return loader._load_blocks(
+            self._genes, self._variant_df["variant"], gene_offset
+        )
 
     def close(self) -> None:
         """Release the LD panel handle."""

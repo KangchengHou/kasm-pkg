@@ -8,8 +8,10 @@ from kasm.fixed_effects import (
     _allocation_covariance,
     _fixed_quadform_variance,
     _FixedOperator,
+    _indep_eigenpairs,
     _quadratic_form_covariance,
 )
+from kasm.ldm import LDM
 
 
 def _operator(y, residual, design, inverse, rank):
@@ -123,3 +125,13 @@ def test_burden_reporting_does_not_materialize_dense_ld(synthetic_dataset, monke
         model, include_genes=model.genes, extra_enrich_col="buried"
     )[1]
     assert np.isfinite(enrichment.enrichment_se())
+
+
+def test_eigenpairs_without_ld_match_the_eigensolve():
+    scale = np.array([0.5, 2.0, 0.1])
+    ldm = LDM.identity(3).scale(scale)
+    assert ldm.is_diagonal()
+    vectors, values = _indep_eigenpairs(ldm)
+    np.testing.assert_allclose((vectors * values) @ vectors.T, np.diag(scale**2))
+    correlated = LDM(sparse.csr_matrix(np.diag(scale**2)), np.array([0.0, 0.1, 0.1]))
+    assert not correlated.is_diagonal()

@@ -285,6 +285,13 @@ class Model:
         se = self.dataset.variant_values(self.dataset.se_col, gene)
         return 1.0 / (se * np.sqrt(self.dataset.sample_size))
 
+    def _gene_scales(self, genes) -> np.ndarray:
+        """``variant_scale()`` with only the rows of ``genes`` filled in."""
+        scale = np.empty(self.dataset.n_variants)
+        for gene in genes:
+            scale[self.dataset.gene_slice(gene)] = self.variant_scale(gene)
+        return scale
+
     def _gene_het(self) -> np.ndarray:
         """Per-gene sums of squared variant scales, in gene order. Read-only."""
         key = (

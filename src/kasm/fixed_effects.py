@@ -324,7 +324,6 @@ def _fixed_gene_moments(
 ):
     """Compute fixed, MAF, and enrichment moments in one gene/LD pass."""
     dataset = model.dataset
-    beta_tilde_all = dataset.beta / (dataset.se**2 * dataset.sample_size)
     quadforms = np.zeros(len(genes))
     ranks = np.zeros(len(genes))
     annotated_quadforms = annotated_ranks = None
@@ -345,7 +344,7 @@ def _fixed_gene_moments(
             maf_names, memberships, maf_values = (), None, None
             maf_error = str(error)
 
-    scaled_ldms = dataset._scaled_ldms(genes, model.variant_scale())
+    scaled_ldms = dataset._scaled_ldms(genes, model._gene_scales(genes))
     for position, (gene, scaled_ldm) in enumerate(zip(genes, scaled_ldms, strict=True)):
         rows = dataset.gene_slice(gene)
         annotated_design = None
@@ -378,7 +377,7 @@ def _fixed_gene_moments(
                 covariance,
             )
             projection = design @ inverse
-        beta_tilde = beta_tilde_all[rows]
+        beta_tilde = dataset.beta[rows] / (dataset.se[rows] ** 2 * dataset.sample_size)
         fitted = projection @ (design.T @ beta_tilde)
         quadforms[position] = float(beta_tilde @ fitted)
         ranks[position] = float(rank)
@@ -524,9 +523,13 @@ def _indep_eigenpairs(scaled_ldm):
     gives the cutoff ``|l| > PINV_RTOL max|l|``, the projection
     ``R+ = U diag(1/l) U'`` and ``R U = U diag(l)``. Divide and conquer is
     several times faster than the QR iteration inside ``pinvh`` and keeps the
-    eigenvectors orthogonal on near-singular LD.
+    eigenvectors orthogonal on near-singular LD. Without LD, each variant is
+    its own eigenvector.
     """
-    values, vectors = np.linalg.eigh(scaled_ldm.toarray())
+    if scaled_ldm.is_diagonal():
+        values, vectors = scaled_ldm.diag(), np.eye(scaled_ldm.shape[0])
+    else:
+        values, vectors = np.linalg.eigh(scaled_ldm.toarray())
     support = np.abs(values) > PINV_RTOL * np.max(np.abs(values), initial=0.0)
     return vectors[:, support], values[support]
 
@@ -573,8 +576,7 @@ def _decompose_fixed_effects(
     }
     total_scale = 0.0
     sample_size = model.dataset.sample_size
-    beta_tilde_all = model.dataset.beta / (model.dataset.se**2 * sample_size)
-    scaled_ldms = model.dataset._scaled_ldms(genes, model.variant_scale())
+    scaled_ldms = model.dataset._scaled_ldms(genes, model._gene_scales(genes))
     for gene, scaled_ldm in zip(genes, scaled_ldms, strict=True):
         rows = model.dataset.gene_slice(gene)
         if result.method == "indep":
@@ -604,7 +606,9 @@ def _decompose_fixed_effects(
                 covariance,
             )
         operator = (design, inverse)
-        beta_tilde = beta_tilde_all[rows]
+        beta_tilde = model.dataset.beta[rows] / (
+            model.dataset.se[rows] ** 2 * sample_size
+        )
         fitted = _apply_low_rank(*operator, beta_tilde)
         leverage = np.sum((design @ inverse) * propagated, axis=1)
         per_variant = (sample_size * beta_tilde * fitted - leverage) / (

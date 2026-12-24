@@ -105,6 +105,15 @@ class LDM:
         """Return the matrix diagonal without materializing the matrix."""
         return self._sparse.diagonal() - self._mean**2
 
+    def is_diagonal(self) -> bool:
+        """Whether no two variants are correlated, as for a gene without LD."""
+        each = np.arange(self.shape[0])
+        return (
+            not self._mean.any()
+            and np.array_equal(self._sparse.indices, each)
+            and np.array_equal(self._sparse.indptr[:-1], each)
+        )
+
     def quadform(self, design: np.ndarray) -> np.ndarray:
         """Return ``design.T @ self @ design`` with one sparse multiply."""
         design = np.asarray(design)
