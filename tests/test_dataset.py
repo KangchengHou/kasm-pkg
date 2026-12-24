@@ -21,6 +21,7 @@ from kasm.ldm import (
     _dense_pinv_quadform,
     _pack_chunk,
     _pinv_quadforms,
+    _sparse_pinv_quadform,
 )
 
 # ---------------------------------------------------------------------------
@@ -1052,6 +1053,55 @@ def test_secular_pinv_quadforms_match_dense_eigendecomposition_on_singular_ld(
         value, rank = _dense_pinv_quadform(covariance, vector, 1e-6)
         assert ranks[gene] == rank
         assert values[gene] == pytest.approx(value, rel=1e-9)
+
+
+@pytest.mark.parametrize("stored_as_float32", [False, True])
+@pytest.mark.parametrize("repeats", [0, 1, 25])
+def test_sparse_pinv_quadform_matches_dense_eigendecomposition(
+    repeats, stored_as_float32
+):
+    # One connected block, with a null direction for each repeated genotype.
+    rng = np.random.default_rng(repeats)
+    genotypes = rng.binomial(2, rng.uniform(0.001, 0.02, 320), (600, 320)) * 1.0
+    genotypes = genotypes[:, genotypes.any(axis=0)]
+    genotypes[:, 1 : repeats + 1] = genotypes[:, [0]]
+    second = genotypes.T @ genotypes / len(genotypes)
+    if stored_as_float32:
+        second = second.astype(np.float32).astype(float)
+    mean = genotypes.mean(axis=0)
+    vector = rng.normal(size=len(mean))
+    value, rank = _dense_pinv_quadform(second - np.outer(mean, mean), vector, 1e-6)
+    observed = _sparse_pinv_quadform(sps.csr_matrix(second), mean, vector, 1e-6)
+    assert observed[1] == rank <= len(mean) - repeats
+    assert observed[0] == pytest.approx(value, rel=1e-9)
+
+
+def test_large_blocks_are_solved_from_the_sparse_factorization(
+    synthetic_dataset, test_dataset, monkeypatch
+):
+    from kasm import ldm
+
+    calls = []
+
+    def recording(*args):
+        calls.append(_sparse_pinv_quadform(*args))
+        return calls[-1]
+
+    monkeypatch.setattr(ldm, "_LARGE_BLOCK", 2)
+    monkeypatch.setattr(ldm, "_sparse_pinv_quadform", recording)
+    for dataset in (synthetic_dataset, test_dataset):
+        model = kasm.Model(dataset, kasm.KernelOptions(burden_cols=["constant"]))
+        result = model.compute_ld_pinv_quadform()
+        values, ranks = _dense_reference(model)
+        np.testing.assert_array_equal(result["rank"].to_numpy(), ranks)
+        np.testing.assert_allclose(result["quadform"].to_numpy(), values, rtol=1e-10)
+    assert calls and None not in calls
+
+
+def test_sparse_pinv_quadform_rejects_negative_supported_eigenvalues():
+    sparse = sps.csr_matrix(np.diag([1.0, 2.0, 3.0, -0.1]))
+    with pytest.raises(np.linalg.LinAlgError, match="negative supported"):
+        _sparse_pinv_quadform(sparse, np.zeros(4), np.ones(4), 1e-6)
 
 
 def test_pinv_quadforms_solve_densely_when_the_secular_roots_fail(monkeypatch):

@@ -16,6 +16,7 @@ import polars as pl
 import scipy.sparse as sps
 from scipy.linalg import eigh
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import LinearOperator, eigsh, splu
 
 from kasm.dataset import parse_variant_ids
 
@@ -747,10 +748,129 @@ def _dense_pinv_quadform(covariance, vector, rtol):
     return max(float(np.sum(projected**2 / values[support])), 0.0), int(support.sum())
 
 
+# A gene with a connected LD block above this size is solved from a sparse
+# factorization; the eigendecomposition of the block costs its size cubed.
+_LARGE_BLOCK = 256
+
+
+def _shifted_solver(sparse, mean, shift):
+    """Solve with ``R - shift I`` for ``R = S - m m'``, and count its negative
+    eigenvalues (Sylvester inertia), or None when the factorization of the
+    sparse part pivoted off its diagonal."""
+    n = len(mean)
+    factor = splu(
+        (sparse - shift * sps.identity(n)).tocsc(),
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options={"SymmetricMode": True},
+    )
+    if not np.array_equal(factor.perm_r, factor.perm_c):
+        return None
+    direction = factor.solve(mean)
+    schur = 1.0 - mean @ direction
+
+    def solve(values):
+        partial = factor.solve(values)
+        return partial + np.multiply.outer(direction, mean @ partial / schur)
+
+    return solve, int((factor.U.diagonal() < 0).sum()) + int(schur < 0)
+
+
+def _sparse_pinv_quadform(sparse, mean, vector, rtol):
+    """``vector' R+ vector`` and the retained rank for one gene's sparse
+    ``R = S - m m'``, or None when they are not settled to rounding error.
+
+    The dropped eigenvalues are counted by inertia at the cut and their
+    eigenvectors found by inverse iteration; the solve on their complement is
+    refined until its residual no longer changes the quadratic form.
+    """
+    n = len(mean)
+
+    def apply(values):
+        return sparse @ values - np.multiply.outer(mean, mean @ values)
+
+    rng = np.random.default_rng(0)
+    largest = abs(
+        eigsh(
+            LinearOperator((n, n), matvec=apply, dtype=float),
+            k=1,
+            v0=rng.standard_normal(n),
+            return_eigenvectors=False,
+        )[0]
+    )
+    cut = rtol * largest
+    solvers = [_shifted_solver(sparse, mean, shift) for shift in (-cut, cut, -cut / 8)]
+    if None in solvers:
+        return None
+    (_, negative), (_, dropped), (solve, _) = solvers
+    if negative:
+        raise np.linalg.LinAlgError("LD has negative supported eigenvalues")
+    null = np.zeros((n, 0))
+    if dropped:
+        basis = rng.standard_normal((n, min(dropped + 8, n)))
+        for _ in range(60):
+            basis = np.linalg.qr(solve(basis))[0]
+            image = apply(basis)
+            ritz, rotation = np.linalg.eigh(basis.T @ image)
+            null = basis @ rotation[:, :dropped]
+            error = image @ rotation[:, :dropped] - null * ritz[:dropped]
+            if np.abs(error).max() <= 4 * _EPS * largest:
+                break
+        else:
+            return None
+        if ritz[dropped - 1] > cut:
+            return None
+    target = vector - null @ (null.T @ vector)
+    solution, residual = np.zeros(n), target
+    for _ in range(30):
+        step = solve(residual)
+        solution += step - null @ (null.T @ step)
+        residual = target - apply(solution)
+        value, correction = solution @ target, solution @ residual
+        if abs(correction) <= 1e-13 * value:
+            return float(value + correction), n - dropped
+    return None
+
+
 def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
     """Per gene, ``vector' R+ vector`` and the rank of ``R+`` for the gene
     blocks of ``R = S - m m'``, dropping eigenvalues ``|l| <= rtol max|l|``;
     also how many genes needed the secular equation and a dense eigensolve.
+
+    Genes with a large connected block are solved from a sparse factorization
+    of ``S``, the rest from the eigenbasis of their blocks.
+    """
+    sparse = sps.csr_matrix((sparse + sparse.T) / 2)
+    n_genes = len(gene_offset) - 1
+    gene_of = np.repeat(np.arange(n_genes), np.diff(gene_offset))
+    _, labels = connected_components(sparse, directed=False)
+    block_size = np.bincount(labels)[labels]
+    value, rank = np.zeros(n_genes), np.zeros(n_genes, dtype=np.int64)
+    solved = np.zeros(n_genes, dtype=bool)
+    for gene in np.unique(gene_of[block_size > _LARGE_BLOCK]):
+        rows = slice(gene_offset[gene], gene_offset[gene + 1])
+        result = _sparse_pinv_quadform(
+            sparse[rows, rows], mean[rows], vector[rows], rtol
+        )
+        if result is not None:
+            value[gene], rank[gene] = result
+            solved[gene] = True
+    rest = np.flatnonzero(~solved)
+    if not rest.size:
+        return value, rank, 0, 0
+    rows = np.flatnonzero(~solved[gene_of])
+    value[rest], rank[rest], n_secular, n_dense = _block_pinv_quadforms(
+        sparse[rows][:, rows],
+        mean[rows],
+        vector[rows],
+        np.append(0, np.cumsum(np.diff(gene_offset)[rest])),
+        rtol,
+    )
+    return value, rank, n_secular, n_dense
+
+
+def _block_pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
+    """``_pinv_quadforms`` from the eigenbasis of ``S``'s connected blocks.
 
     This is exactly the dense eigendecomposition's answer without forming
     ``R``. In the eigenbasis of ``S``'s small connected blocks, a gene's ``R``
@@ -762,7 +882,6 @@ def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
     from every root of the secular equation in compiled code, and densely
     only if LAPACK's root finder fails.
     """
-    sparse = sps.csr_matrix((sparse + sparse.T) / 2)
     sizes = np.diff(gene_offset)
     starts = gene_offset[:-1]
     gene_of = np.repeat(np.arange(len(sizes)), sizes)
