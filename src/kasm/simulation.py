@@ -16,9 +16,10 @@ replicate is made reproducible by seeding with ``np.random.seed`` beforehand.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 
 import numpy as np
-from scipy.linalg import blas, lapack
+from scipy.linalg import blas, cholesky, lapack, solve_triangular
 
 from kasm._logging import logger
 
@@ -150,7 +151,19 @@ def simulate_burden_effects(
     return beta
 
 
-def simulate_sumstats(model, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _factor_in_order(correlation: np.ndarray, rank: int) -> np.ndarray:
+    """The first ``rank`` columns of the lower Cholesky factor, in the given order."""
+    leading = cholesky(correlation[:rank, :rank], lower=True)
+    rest = solve_triangular(leading, correlation[:rank, rank:], lower=True)
+    return np.vstack([leading, rest.T])
+
+
+def simulate_sumstats(
+    model,
+    beta: np.ndarray,
+    *,
+    factor_order: Mapping[str, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Propagate causal effects to marginal estimates and add sampling noise.
 
     The marginal estimate is ``D^-1 R D beta`` plus noise with covariance
@@ -161,6 +174,14 @@ def simulate_sumstats(model, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     the peak memory is one gene rather than the whole genome. Draw every
     replicate of a batch in one call — that is what amortizes the
     factorization.
+
+    Parameters
+    ----------
+    factor_order : mapping of gene to ndarray of int, optional
+        The variants whose LD spans a gene's, by position in the gene, in the
+        order to factorize them. Without it, pivoting finds the order. Pivoting
+        breaks ties between variants by rounding, so in a few genes the noise
+        that a seed gives depends on the processor; an order fixes it.
 
     Returns
     -------
@@ -193,18 +214,23 @@ def simulate_sumstats(model, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         # tolerance instead of an ad-hoc eigenvalue cutoff. The matrix is
         # symmetric, so its transpose is the Fortran-ordered array LAPACK
         # factorizes in place.
-        triangular, pivots, rank, _ = lapack.dpstrf(
-            correlation.T, lower=1, overwrite_a=1
-        )
+        if factor_order and gene in factor_order:
+            kept = np.asarray(factor_order[gene])
+            order = np.r_[kept, np.setdiff1d(np.arange(len(correlation)), kept)]
+            rank = len(kept)
+            triangular = _factor_in_order(correlation[np.ix_(order, order)], rank)
+        else:
+            triangular, pivots, rank, _ = lapack.dpstrf(
+                correlation.T, lower=1, overwrite_a=1
+            )
+            order = pivots - 1
         deficient += rank < len(triangular)
-        # Noise L z in pivoted order: L's leading rank x rank block is lower
+        # Noise L z in that order: L's leading rank x rank block is lower
         # triangular and the rows below it are full.
         draws = np.random.standard_normal((rank, values.shape[1]))
         noise = np.empty((len(triangular), values.shape[1]))
-        noise[pivots[:rank] - 1] = blas.dtrmm(
-            1.0, triangular[:rank, :rank], draws, lower=1
-        )
-        noise[pivots[rank:] - 1] = triangular[rank:, :rank] @ draws
+        noise[order[:rank]] = blas.dtrmm(1.0, triangular[:rank, :rank], draws, lower=1)
+        noise[order[rank:]] = triangular[rank:, :rank] @ draws
         betahat[rows] = marginal + noise * se[rows][:, None]
         if position % _LOG_EVERY == 0:
             logger.info(

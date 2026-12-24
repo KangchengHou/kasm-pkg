@@ -634,7 +634,10 @@ replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
    adds correlated sampling noise, returning `(betahat, se)`. Independent and
    overdispersion effects are ordinary per-variant vectors to add before this
    call.
-3. Both use NumPy's global random state; seed it per replicate.
+3. Both use NumPy's global random state; seed it per replicate. Pivoting
+   breaks ties between variants in a gene's LD by rounding, so in a few genes
+   the noise of a seed can depend on the processor; `factor_order=` fixes the
+   order of those genes.
 4. Coefficients transfer between observed-SE and MAF-scaled models as unscaled
    per-allele effects, which does not preserve heritability. Define simulation
    truth from the transported effects.

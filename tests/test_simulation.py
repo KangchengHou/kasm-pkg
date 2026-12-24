@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.linalg import lapack
 
 import kasm
 from kasm.simulation import mvn_sample
@@ -100,6 +101,38 @@ def test_null_summary_statistics_have_the_aligned_ld_covariance(
         model.dataset.load_ldm(gene).toarray(),
         atol=0.06,
     )
+
+
+def test_factor_order_fixes_the_noise_of_a_seed(test_dataset):
+    model = kasm.Model(
+        test_dataset,
+        kasm.KernelOptions(
+            maf_col="AF", burden_cols=["constant"], variant_variance_from_maf=True
+        ),
+    )
+    blocks = test_dataset._panel_blocks()
+    orders, deficient = {}, 0
+    for position, gene in enumerate(test_dataset.genes[:20]):
+        ld = blocks.dense(position, test_dataset.gene_slice(gene))
+        _, pivots, rank, _ = lapack.dpstrf(ld.T, lower=1)
+        orders[gene] = pivots[:rank] - 1
+        deficient += rank < len(ld)
+    assert deficient
+
+    def simulate(factor_order=None):
+        np.random.seed(3)
+        beta = np.zeros((test_dataset.n_variants, 2))
+        return kasm.simulate_sumstats(model, beta, factor_order=factor_order)[0]
+
+    pivoted = simulate()
+    np.testing.assert_allclose(simulate(orders), pivoted, rtol=1e-6)
+
+    # Another order of the first gene changes that gene's noise alone.
+    first = test_dataset.genes[0]
+    rows = test_dataset.gene_slice(first)
+    changed = simulate({first: orders[first][::-1]}) != pivoted
+    assert changed[rows].any()
+    assert not np.delete(changed, np.r_[rows], axis=0).any()
 
 
 def test_causal_burden_effects_follow_the_fitted_kernel_covariance(
