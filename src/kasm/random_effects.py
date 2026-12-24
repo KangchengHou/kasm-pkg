@@ -21,6 +21,10 @@ import polars as pl
 
 from kasm import fitting
 from kasm._logging import logger
+from kasm._npz import read_npz
+
+# Variants scored per pass: a run whose kernel columns stay in cache.
+_SCORE_ROWS = 1 << 15
 
 
 @dataclass(frozen=True)
@@ -264,7 +268,7 @@ class RandomFit:
         }
 
     def save(self, path) -> None:
-        """Write to a compressed ``.npz``."""
+        """Write to an ``.npz``."""
         stored = dict(  # noqa: C408
             kernel_coef=self.kernel_coef,
             gene_coef=self.gene_coef,
@@ -303,12 +307,11 @@ class RandomFit:
             value = getattr(self, name)
             if value is not None:
                 stored[name] = self._frame_bytes(value)
-        np.savez_compressed(path, **stored)
+        np.savez(path, **stored)
 
     @classmethod
     def load(cls, path) -> RandomFit:
-        with np.load(path, allow_pickle=False) as archive:
-            stored = {name: archive[name] for name in archive.files}
+        stored = read_npz(path)
         kernel_labels = tuple(stored["kernel_labels"].tolist())
         result = json.loads(str(stored["result_json"]))
         result["kernel_group_names"] = tuple(result["kernel_group_names"])
@@ -407,7 +410,6 @@ class RandomFit:
 
         options = KernelOptions.from_recorded(self.kernel_options)
         model = Model(dataset, options)
-        burden_wgts = model.burden_wgts()
         # Match coefficients by label to support reordered MAF bins.
         layout = model.layout
         scoring_indices = (
@@ -422,21 +424,40 @@ class RandomFit:
         if missing:
             raise ValueError(f"this fit has no coefficient for kernels {missing}")
 
-        effsq = np.zeros(burden_wgts.shape[0])
+        def coefficient(kernel):
+            return coefficients[layout.kernel_ids[kernel].label]
 
-        def accumulate(kernel: int, values: np.ndarray) -> None:
-            effsq[:] += coefficients[layout.kernel_ids[kernel].label] * values
-
-        for column, kernel in enumerate(layout.burden_indices):
-            accumulate(kernel, burden_wgts[:, column] ** 2)
-        for kernel, (left, right) in zip(layout.cross_indices, layout.cross_pairs):
-            accumulate(kernel, 2.0 * burden_wgts[:, left] * burden_wgts[:, right])
-        diagonal_wgts = model.diag_kernel_weights()
-        diagonal_position = {
-            index: position for position, index in enumerate(layout.diagonal_indices)
-        }
-        for index in layout.independent_indices:
-            accumulate(index, diagonal_wgts[:, diagonal_position[index]])
+        burden = [coefficient(kernel) for kernel in layout.burden_indices]
+        cross = [
+            (coefficient(kernel), left, right)
+            for kernel, (left, right) in zip(
+                layout.cross_indices, layout.cross_pairs, strict=True
+            )
+        ]
+        independent = [coefficient(kernel) for kernel in layout.independent_indices]
+        # Kernel by kernel, a cache-sized run of variants at a time: each
+        # variant sums its kernels' terms in the same order as whole columns
+        # would, without the full design or a temporary per kernel.
+        n_variants = dataset.n_variants
+        effsq = np.zeros(n_variants)
+        term = np.empty(min(_SCORE_ROWS, n_variants))
+        for start in range(0, n_variants, _SCORE_ROWS):
+            rows = slice(start, min(start + _SCORE_ROWS, n_variants))
+            total, part = effsq[rows], term[: rows.stop - rows.start]
+            weights = model._design(layout.burden_indices, None, rows)
+            for column, value in enumerate(burden):
+                np.square(weights[:, column], out=part)
+                np.multiply(value, part, out=part)
+                np.add(total, part, out=total)
+            for value, left, right in cross:
+                np.multiply(2.0, weights[:, left], out=part)
+                np.multiply(part, weights[:, right], out=part)
+                np.multiply(value, part, out=part)
+                np.add(total, part, out=total)
+            weights = model._design(layout.independent_indices, None, rows)
+            for column, value in enumerate(independent):
+                np.multiply(value, weights[:, column], out=part)
+                np.add(total, part, out=total)
 
         return (
             dataset.variant_df()
@@ -876,6 +897,24 @@ def _fit_random_effects(
     return output
 
 
+def _nonzero_variant_counts(dataset, columns):
+    """Per gene, its variants nonzero in any of ``columns``. Read-only, and
+    kept with the dataset, since every fit on it reports the same counts."""
+    key = ("nonzero_variant_counts", frozenset(columns))
+    counts = dataset._derived.get(key)
+    if counts is None:
+        sizes = np.fromiter(
+            dataset.variants_per_gene.values(), dtype=np.intp, count=dataset.n_genes
+        )
+        selected = np.zeros(dataset.n_variants, dtype=bool)
+        for column in columns:
+            selected |= dataset.variant_values(column) != 0
+        counts = np.add.reduceat(selected, np.cumsum(sizes) - sizes, dtype=np.int64)
+        counts.flags.writeable = False
+        dataset._derived[key] = counts
+    return counts
+
+
 def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
     """Finish geometry-dependent reports before releasing the training model."""
     from kasm.api import (
@@ -912,17 +951,10 @@ def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
             }
             for position in range(len(result.kernel_group_names))
         ]
-        for gene_index, gene in enumerate(model.genes):
-            for position in range(len(result.kernel_group_names)):
-                if not gene_group_mask[gene_index, position]:
-                    continue
-                selected = np.column_stack(
-                    [
-                        model.dataset.variant_values(column, gene) != 0
-                        for column in columns[position]
-                    ]
-                ).any(axis=1)
-                counts[position] += (int(selected.any()), int(selected.sum()))
+        for position, group_columns in enumerate(columns):
+            per_gene = _nonzero_variant_counts(model.dataset, group_columns)
+            per_gene = per_gene[gene_group_mask[:, position]]
+            counts[position] = (np.count_nonzero(per_gene), per_gene.sum())
         updates["kernel_group_counts"] = counts
     if include_maf and model.options.maf_col is not None and model.options.maf_bins:
         trace_data = _maf_trace_data(model, stats)

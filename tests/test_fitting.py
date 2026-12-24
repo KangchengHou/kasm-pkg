@@ -659,11 +659,13 @@ def test_a_strong_gene_s_narrow_maximum_is_found():
     burden_cov = np.array([np.diag([1.0, 1e-5])] + [np.eye(2)] * 200)
     peak = np.array([0.0, 1.0])
 
-    generic = optimal_1d_weights(burden_beta, burden_cov, n_gene_starts=0)
+    generic = optimal_1d_weights(
+        burden_beta, burden_cov, n_random_starts=8, n_gene_starts=0
+    )
     assert total_chisq(burden_beta, burden_cov, generic) < 60, (
         "guard the premise: the generic starts miss the narrow maximum"
     )
-    weights = optimal_1d_weights(burden_beta, burden_cov)
+    weights = optimal_1d_weights(burden_beta, burden_cov, n_random_starts=8)
     assert total_chisq(burden_beta, burden_cov, weights) >= total_chisq(
         burden_beta, burden_cov, peak
     )

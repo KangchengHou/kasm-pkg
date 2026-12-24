@@ -13,7 +13,16 @@ from conftest import write_ldm
 
 import kasm
 from kasm.dataset import Dataset, parse_variant_ids
-from kasm.ldm import LDM, LDMLoader, _pack_chunk
+from kasm import _core
+from kasm.ldm import (
+    LDM,
+    LDMLoader,
+    _block_eigen,
+    _dense_pinv_quadform,
+    _pack_chunk,
+    _pinv_quadforms,
+    _sparse_pinv_quadform,
+)
 
 # ---------------------------------------------------------------------------
 # Variant IDs
@@ -73,6 +82,82 @@ def test_public_variant_sorting_is_canonical_stable_and_collision_safe():
     assert kasm.sort_variant_df(tied, gene_col="gene")["gene"].to_list() == ["A", "Z"]
     with pytest.raises(ValueError, match="canonical"):
         kasm.sort_variant_df(frame.with_columns(pl.lit("chr2:3:C:A").alias("variant")))
+
+
+@pytest.mark.parametrize("far", [False, True], ids=["genome", "past_packing"])
+def test_variant_sorting_matches_sorting_the_parsed_keys(far):
+    """Ties at a position go by allele bytes, then gene with nulls first, then
+    row; genes then group in the order of their first variant."""
+    rng = np.random.default_rng(5)
+    rank = {str(c): c for c in range(1, 23)} | {"X": 23, "Y": 24, "MT": 25}
+    chroms, alleles = (
+        ["1", "2", "10", "22", "X", "Y", "MT"],
+        ["A", "AC", "A1", "*", "é"],
+    )
+    n = 400
+    start = 2**62 if far else 1
+    rows = [
+        (
+            str(rng.choice(chroms)),
+            int(start + rng.integers(0, 4)),
+            str(rng.choice(alleles)),
+            str(rng.choice(alleles)),
+            None if rng.random() < 0.1 else f"G{rng.integers(0, 9)}",
+        )
+        for _ in range(n)
+    ]
+    frame = pl.DataFrame(
+        {
+            "variant": [f"{c}:{p}:{r}:{a}" for c, p, r, a, _ in rows],
+            "gene": [g for *_, g in rows],
+            "row": np.arange(n),
+        }
+    )
+
+    def key(i):
+        c, p, r, a, g = rows[i]
+        return (
+            rank[c],
+            p,
+            r.encode(),
+            a.encode(),
+            g is not None,
+            (g or "").encode(),
+            i,
+        )
+
+    genomic = sorted(range(n), key=key)
+    assert kasm.sort_variant_df(frame)["row"].to_list() == sorted(
+        range(n), key=lambda i: key(i)[:4] + (i,)
+    )
+    place = {row: k for k, row in enumerate(genomic)}
+    first = {}
+    for row in genomic:
+        first.setdefault(rows[row][4], place[row])
+    grouped = sorted(
+        genomic,
+        key=lambda i: (-1 if rows[i][4] is None else first[rows[i][4]], place[i]),
+    )
+    assert kasm.sort_variant_df(frame, gene_col="gene")["row"].to_list() == grouped
+
+
+def test_variant_sorting_moves_runs_of_rows_together():
+    # Two genes each sorted within, out of genomic order: their rows move as
+    # two runs, into one chunk per column.
+    positions = range(1, 129)
+    frame = pl.DataFrame(
+        {
+            "variant": [f"1:{p + 1000}:A:G" for p in positions]
+            + [f"1:{p}:C:T" for p in positions],
+            "gene": ["B"] * 128 + ["A"] * 128,
+            "row": np.arange(256),
+            "value": np.linspace(0.0, 1.0, 256),
+        }
+    )
+    ordered = kasm.sort_variant_df(frame, gene_col="gene")
+    assert ordered["row"].to_list() == [*range(128, 256), *range(128)]
+    assert ordered.schema == frame.schema
+    assert ordered["value"].n_chunks() == 1
 
 
 def _dataset_from_rows(rows, **kwargs):
@@ -352,6 +437,103 @@ def test_polars_frames_are_independent_snapshots(synthetic_dataset):
         synthetic_dataset.sample_size = 1
     with pytest.raises(AttributeError):
         synthetic_dataset.ldm_source = None
+
+
+def test_added_variant_columns_give_the_dataset_a_new_table_would(test_dataset):
+    rng = np.random.default_rng(0)
+    beta = rng.normal(scale=0.01, size=test_dataset.n_variants)
+    flag = rng.random(test_dataset.n_variants) < 0.3
+    blocks = test_dataset._panel_blocks()
+    derived = test_dataset.with_variant_columns({"BETA": beta, "flag": flag})
+    fresh = Dataset(
+        test_dataset.variant_df().with_columns(BETA=beta, flag=flag),
+        gene_df=test_dataset.gene_df(),
+        beta_col="BETA",
+        se_col="SE",
+        sample_size=test_dataset.sample_size,
+        ldm=test_dataset.ldm_source,
+    )
+    assert derived.variant_df().equals(fresh.variant_df())
+    assert derived.gene_df().equals(fresh.gene_df())
+    assert derived.genes == fresh.genes
+    assert derived._panel_blocks() is blocks
+    np.testing.assert_array_equal(derived.beta, beta)
+    assert not derived.variant_values("flag").flags.writeable
+    assert np.shares_memory(
+        derived.variant_values("flag"),
+        derived.variant_df()["flag"].to_numpy(allow_copy=False),
+    )
+    assert "flag" not in test_dataset.variant_df().columns
+    assert not np.array_equal(test_dataset.beta, beta)
+    options = kasm.KernelOptions(maf_col="AF", burden_cols=["constant", "flag"])
+    derived_stats = kasm.Model(derived, options).compute_suffstats().suffstats
+    fresh_stats = kasm.Model(fresh, options).compute_suffstats().suffstats
+    np.testing.assert_array_equal(derived_stats.quadform, fresh_stats.quadform)
+    np.testing.assert_array_equal(derived_stats.pair_trace(), fresh_stats.pair_trace())
+
+
+def test_copies_share_the_ld_that_any_of_them_loads(test_dataset):
+    dataset = test_dataset.with_ldm(test_dataset.ldm_source)
+    copy = dataset.with_variant_columns({"BETA": 2 * dataset.beta})
+    assert dataset._panel_blocks() is copy._panel_blocks()
+    assert dataset._panel_blocks() is not dataset.with_ldm(None)._panel_blocks()
+
+
+def test_another_ld_panel_shares_the_tables(test_dataset):
+    options = kasm.KernelOptions(maf_col="AF", burden_cols=["constant"])
+    panel = test_dataset.ldm_source
+    blocks = test_dataset._panel_blocks()
+    without = test_dataset.with_ldm(None)
+    assert without.ldm_source is None
+    assert test_dataset._panel_blocks() is blocks
+    assert np.shares_memory(without.beta, test_dataset.beta)
+    for derived, ldm in ((without, None), (without.with_ldm(panel), panel)):
+        fresh = Dataset(
+            test_dataset.variant_df(),
+            gene_df=test_dataset.gene_df(),
+            beta_col="BETA",
+            se_col="SE",
+            sample_size=test_dataset.sample_size,
+            ldm=ldm,
+        )
+        derived_stats, fresh_stats = (
+            kasm.Model(dataset, options).compute_suffstats().suffstats
+            for dataset in (derived, fresh)
+        )
+        np.testing.assert_array_equal(derived_stats.quadform, fresh_stats.quadform)
+        np.testing.assert_array_equal(
+            derived_stats.pair_trace(), fresh_stats.pair_trace()
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "values", "message"),
+    [
+        ("variant", np.zeros(3), "cannot set variant column"),
+        ("label", np.zeros(3), "is not numeric"),
+        ("score", np.zeros(2), "has shape"),
+        ("score", np.array(["a", "b", "c"]), "must be numeric"),
+        ("score", np.array([0.0, np.nan, 1.0]), "must be finite"),
+        ("se", np.array([0.1, 0.0, 0.1]), "must be positive"),
+    ],
+)
+def test_added_variant_columns_are_checked(name, values, message):
+    dataset = Dataset(
+        pl.DataFrame(
+            {
+                "variant": ["1:1:A:G", "1:2:C:T", "1:3:A:C"],
+                "gene": ["G", "G", "H"],
+                "beta": [0.1, 0.2, 0.3],
+                "se": [0.1, 0.1, 0.1],
+                "label": ["a", "b", "c"],
+            }
+        ),
+        beta_col="beta",
+        se_col="se",
+        sample_size=100.0,
+    )
+    with pytest.raises(ValueError, match=message):
+        dataset.with_variant_columns({name: values})
 
 
 def test_boolean_annotations_are_numeric_dataset_columns(synthetic):
@@ -694,6 +876,19 @@ def test_no_ldm_source_gives_exact_identity(synthetic_dataset_no_ld):
         )
 
 
+def test_dense_panel_ld_equals_the_loaded_ld(
+    synthetic_dataset, synthetic_dataset_no_ld, test_dataset
+):
+    """The compiled dense read covers off-panel, extra-panel and absent LD."""
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, test_dataset):
+        blocks = dataset._panel_blocks()
+        for number, gene in enumerate(dataset.genes):
+            np.testing.assert_array_equal(
+                blocks.dense(number, dataset.gene_slice(gene)),
+                dataset.load_ldm(gene).toarray(),
+            )
+
+
 def test_ldm_scale_matches_dense_diagonal_multiplication():
     ldm = LDM(
         sps.csr_matrix([[2.0, 0.5, 0.0], [0.5, 3.0, 1.0], [0.0, 1.0, 4.0]]),
@@ -703,6 +898,285 @@ def test_ldm_scale_matches_dense_diagonal_multiplication():
     np.testing.assert_allclose(
         ldm.scale(d).toarray(), np.diag(d) @ ldm.toarray() @ np.diag(d)
     )
+
+
+def test_ldm_product_is_scipys_sparse_product_less_the_rank_one_part():
+    rng = np.random.default_rng(5)
+    dense = np.where(rng.random((40, 40)) < 0.2, rng.normal(size=(40, 40)), 0.0)
+    sparse = sps.csr_matrix(dense + dense.T)
+    mean = rng.normal(size=40)
+    ldm = LDM(sparse, mean)
+    operands = (
+        rng.normal(size=40),
+        rng.normal(size=(40, 3)),
+        rng.normal(size=(3, 40)).T,  # strided
+        np.ones((40, 0)),
+    )
+    for other in operands:
+        expected = sparse @ other - np.multiply.outer(mean, mean @ other)
+        np.testing.assert_allclose(ldm @ other, expected, rtol=1e-14, atol=1e-14)
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        ldm @ np.ones(39)
+
+
+def test_scaled_ldms_match_each_genes_scaled_ldm(monkeypatch):
+    """Aligned in one pass, a permuted, partly off-panel gene's scaled LD is
+    entry for entry the scaled LD read gene by gene."""
+    from kasm import ldm as ldm_module
+    from kasm.ldm import PanelBlocks
+
+    rng = np.random.default_rng(11)
+    factor = rng.normal(size=(6, 6))
+    block = sps.csr_matrix(np.where(rng.random((6, 6)) < 0.5, factor + factor.T, 0.0))
+    block = (block + block.T + sps.eye(6)).tocsr()
+    block.sort_indices()
+    blocks = PanelBlocks(
+        # Gene 0 reads panel rows in a scrambled order, one variant off the
+        # panel; gene 1 has no block.
+        located=np.array([4, 0, -1, 5, 2, 1, -1, -1], dtype=np.int32),
+        block=np.array([0, -1], dtype=np.int32),
+        row_offset=np.array([0, 6]),
+        indptr_offset=np.array([0, 7]),
+        nnz_offset=np.array([0, block.nnz]),
+        indptr=block.indptr.astype(np.int32),
+        indices=block.indices.astype(np.int32),
+        data=block.data,
+        mean=rng.normal(size=6),
+    )
+    scale = rng.uniform(0.5, 2.0, size=8)
+    rows = [slice(0, 6), slice(6, 8)]
+    monkeypatch.setattr(ldm_module, "_ALIGN_ENTRIES", 3)  # one gene per pass
+    for gene, (got, part) in enumerate(
+        zip(blocks.scaled_ldms([0, 1], rows, scale), rows)
+    ):
+        expected = blocks.ldm(gene, part).scale(scale[part])
+        for name in ("indptr", "indices", "data"):
+            np.testing.assert_array_equal(
+                getattr(got._sparse, name), getattr(expected._sparse, name)
+            )
+        np.testing.assert_array_equal(got._mean, expected._mean)
+        assert got.n_covered == expected.n_covered
+        other = rng.normal(size=(part.stop - part.start, 2))
+        np.testing.assert_array_equal(got @ other, expected @ other)
+
+
+# ---------------------------------------------------------------------------
+# Pseudo-inverse quadratic forms
+# ---------------------------------------------------------------------------
+
+
+def _dense_reference(model, rtol=1e-6):
+    dataset = model.dataset
+    beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
+    values, ranks = [], []
+    for gene in dataset.genes:
+        rows = dataset.gene_slice(gene)
+        covariance = dataset.load_ldm(gene).scale(model.variant_scale(gene)).toarray()
+        value, rank = _dense_pinv_quadform(covariance, beta_tilde[rows], rtol)
+        values.append(value)
+        ranks.append(rank)
+    return np.array(values), np.array(ranks)
+
+
+@pytest.mark.parametrize("maf_scaled", [False, True])
+def test_ld_pinv_quadform_matches_dense_eigendecomposition(
+    synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset, maf_scaled
+):
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset):
+        maf_col = "af" if "af" in dataset.variant_df().columns else "AF"
+        model = kasm.Model(
+            dataset,
+            kasm.KernelOptions(
+                maf_col=maf_col if maf_scaled else None,
+                burden_cols=["constant"],
+                variant_variance_from_maf=maf_scaled,
+            ),
+        )
+        result = model.compute_ld_pinv_quadform()
+        values, ranks = _dense_reference(model)
+        assert result["gene"].to_list() == dataset.genes
+        np.testing.assert_array_equal(result["rank"].to_numpy(), ranks)
+        np.testing.assert_allclose(result["quadform"].to_numpy(), values, rtol=1e-10)
+
+
+def test_pinv_quadforms_handle_null_directions_and_eigenvalues_near_the_cut():
+    # Gene 0: two identical variants (a null direction orthogonal to m), solved
+    # by Sherman-Morrison. Gene 1: m nearly unit, so R = I - m m' has an
+    # eigenvalue of 1e-9 coupled to m and needs the secular equation. Gene 2:
+    # a singleton.
+    sparse = sps.block_diag(
+        [sps.csr_matrix(np.full((2, 2), 1.0)), np.eye(2), np.array([[2.0]])],
+        format="csr",
+    )
+    mean = np.r_[0.2, 0.2, np.sqrt((1 - 1e-9) / 2) * np.ones(2), 0.5]
+    vector = np.array([0.3, -0.1, 0.7, 0.2, 1.1])
+    gene_offset = np.array([0, 2, 4, 5])
+    values, ranks, n_secular, n_dense = _pinv_quadforms(
+        sparse, mean, vector, gene_offset, 1e-6
+    )
+    assert (n_secular, n_dense) == (1, 0)
+    dense = sparse.toarray() - np.outer(mean, mean)
+    for gene in range(3):
+        rows = slice(gene_offset[gene], gene_offset[gene + 1])
+        value, rank = _dense_pinv_quadform(dense[rows, rows], vector[rows], 1e-6)
+        assert ranks[gene] == rank
+        assert values[gene] == pytest.approx(value, rel=1e-10)
+    assert list(ranks) == [1, 1, 1]
+
+
+def _secular_pinv_quadforms(blocks, means, vectors, rtol=1e-6):
+    """Every gene's answer from the secular equation alone."""
+    sparse = sps.block_diag(blocks, format="csr")
+    gene_offset = np.cumsum([0, *(len(mean) for mean in means)]).astype(np.int64)
+    d, (z, c) = _block_eigen(
+        sps.csr_matrix((sparse + sparse.T) / 2),
+        (np.concatenate(means), np.concatenate(vectors)),
+    )
+    genes = np.arange(len(means), dtype=np.int64)
+    return _core.rank_one_pinv_quadforms(d, z, c, gene_offset, genes, rtol)
+
+
+def test_secular_pinv_quadforms_match_dense_eigendecomposition_on_every_gene(
+    synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset
+):
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset):
+        model = kasm.Model(dataset, kasm.KernelOptions(burden_cols=["constant"]))
+        beta_tilde = dataset.beta / (dataset.se**2 * dataset.sample_size)
+        ldms = [
+            dataset.load_ldm(gene).scale(model.variant_scale(gene))
+            for gene in dataset.genes
+        ]
+        values, ranks, status = _secular_pinv_quadforms(
+            [ldm._sparse for ldm in ldms],
+            [ldm._mean for ldm in ldms],
+            [beta_tilde[dataset.gene_slice(gene)] for gene in dataset.genes],
+        )
+        dense_values, dense_ranks = _dense_reference(model)
+        assert not status.any()
+        np.testing.assert_array_equal(ranks, dense_ranks)
+        np.testing.assert_allclose(values, dense_values, rtol=1e-10)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 40, 300])
+@pytest.mark.parametrize("stored_as_float32", [False, True])
+def test_secular_pinv_quadforms_match_dense_eigendecomposition_on_singular_ld(
+    size, stored_as_float32
+):
+    # Repeated genotype columns make S singular along m; float32 storage leaves
+    # z at rounding noise on those null directions, and identical singletons
+    # give clusters of equal eigenvalues.
+    rng = np.random.default_rng(size)
+    genotypes = rng.binomial(2, rng.uniform(0.001, 0.3, size), (400, size)) * 1.0
+    repeated = rng.choice(size, size // 4, replace=False)
+    genotypes[:, repeated] = genotypes[:, [0]]
+    singletons = np.zeros((400, size))
+    singletons[rng.choice(400, size), np.arange(size)] = 1.0
+    singletons[:, ::3] = singletons[:, [0]]
+    blocks, means, vectors = [], [], []
+    for x in (genotypes, singletons):
+        second = x.T @ x / len(x)
+        if stored_as_float32:
+            second = second.astype(np.float32).astype(float)
+        blocks.append(sps.csr_matrix(second))
+        means.append(x.mean(axis=0))
+        vectors.append(rng.normal(size=size))
+    values, ranks, status = _secular_pinv_quadforms(blocks, means, vectors)
+    assert not status.any()
+    for gene, (block, mean, vector) in enumerate(zip(blocks, means, vectors)):
+        covariance = block.toarray() - np.outer(mean, mean)
+        value, rank = _dense_pinv_quadform(covariance, vector, 1e-6)
+        assert ranks[gene] == rank
+        assert values[gene] == pytest.approx(value, rel=1e-9)
+
+
+@pytest.mark.parametrize("stored_as_float32", [False, True])
+@pytest.mark.parametrize("repeats", [0, 1, 25])
+def test_sparse_pinv_quadform_matches_dense_eigendecomposition(
+    repeats, stored_as_float32
+):
+    # One connected block, with a null direction for each repeated genotype.
+    rng = np.random.default_rng(repeats)
+    genotypes = rng.binomial(2, rng.uniform(0.001, 0.02, 320), (600, 320)) * 1.0
+    genotypes = genotypes[:, genotypes.any(axis=0)]
+    genotypes[:, 1 : repeats + 1] = genotypes[:, [0]]
+    second = genotypes.T @ genotypes / len(genotypes)
+    if stored_as_float32:
+        second = second.astype(np.float32).astype(float)
+    mean = genotypes.mean(axis=0)
+    vector = rng.normal(size=len(mean))
+    value, rank = _dense_pinv_quadform(second - np.outer(mean, mean), vector, 1e-6)
+    observed = _sparse_pinv_quadform(sps.csr_matrix(second), mean, vector, 1e-6)
+    assert observed[1] == rank <= len(mean) - repeats
+    assert observed[0] == pytest.approx(value, rel=1e-9)
+
+
+def test_large_blocks_are_solved_from_the_sparse_factorization(
+    synthetic_dataset, oracle_dataset, monkeypatch
+):
+    from kasm import ldm
+
+    calls = []
+
+    def recording(*args):
+        calls.append(_sparse_pinv_quadform(*args))
+        return calls[-1]
+
+    monkeypatch.setattr(ldm, "_LARGE_BLOCK", 2)
+    monkeypatch.setattr(ldm, "_sparse_pinv_quadform", recording)
+    for dataset in (synthetic_dataset, oracle_dataset):
+        model = kasm.Model(dataset, kasm.KernelOptions(burden_cols=["constant"]))
+        result = model.compute_ld_pinv_quadform()
+        values, ranks = _dense_reference(model)
+        np.testing.assert_array_equal(result["rank"].to_numpy(), ranks)
+        np.testing.assert_allclose(result["quadform"].to_numpy(), values, rtol=1e-10)
+    assert calls and None not in calls
+
+
+def test_sparse_pinv_quadform_rejects_negative_supported_eigenvalues():
+    sparse = sps.csr_matrix(np.diag([1.0, 2.0, 3.0, -0.1]))
+    with pytest.raises(np.linalg.LinAlgError, match="negative supported"):
+        _sparse_pinv_quadform(sparse, np.zeros(4), np.ones(4), 1e-6)
+
+
+def test_pinv_quadforms_solve_densely_when_the_secular_roots_fail(monkeypatch):
+    def failing(d, z, c, gene_offset, genes, rtol):
+        return (
+            np.zeros(len(genes)),
+            np.zeros(len(genes), dtype=np.int64),
+            np.full(len(genes), 2, dtype=np.int8),
+        )
+
+    monkeypatch.setattr(_core, "rank_one_pinv_quadforms", failing)
+    sparse = sps.csr_matrix(np.eye(2))
+    mean = np.sqrt((1 - 1e-9) / 2) * np.ones(2)
+    vector = np.array([0.7, 0.2])
+    values, ranks, n_secular, n_dense = _pinv_quadforms(
+        sparse, mean, vector, np.array([0, 2]), 1e-6
+    )
+    value, rank = _dense_pinv_quadform(np.eye(2) - np.outer(mean, mean), vector, 1e-6)
+    assert (n_secular, n_dense) == (1, 1)
+    assert (values[0], ranks[0]) == (value, rank)
+
+
+def test_dense_pinv_quadform_uses_the_qr_eigensolver(monkeypatch):
+    from kasm import ldm
+
+    drivers = []
+    original = ldm.eigh
+
+    def recording(matrix, **kwargs):
+        drivers.append(kwargs.get("driver"))
+        return original(matrix, **kwargs)
+
+    monkeypatch.setattr(ldm, "eigh", recording)
+    assert _dense_pinv_quadform(np.eye(2), np.ones(2), 1e-6) == (2.0, 2)
+    assert drivers == ["ev"]
+
+
+def test_pinv_quadforms_reject_negative_supported_eigenvalues():
+    sparse = sps.csr_matrix(np.array([[1.0, 2.0], [2.0, 1.0]]))
+    with pytest.raises(np.linalg.LinAlgError, match="negative supported"):
+        _pinv_quadforms(sparse, np.zeros(2), np.ones(2), np.array([0, 2]), 1e-6)
 
 
 # ---------------------------------------------------------------------------

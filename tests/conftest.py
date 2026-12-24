@@ -101,6 +101,23 @@ def test_dataset(test_data_dir) -> Dataset:
     )
 
 
+@pytest.fixture(scope="session")
+def oracle_dataset(test_dataset) -> Dataset:
+    """Genes of the test dataset for dense oracles, whose cost grows with the
+    square or cube of a gene's variants: all of the 50-gene subset's, and 100
+    of the 1000-gene subset's."""
+    sizes = test_dataset.variants_per_gene
+    genes = [gene for gene in test_dataset.genes if sizes[gene] <= 1200][:100]
+    return Dataset(
+        test_dataset.variant_df().filter(pl.col("gene").is_in(genes)),
+        gene_df=test_dataset.gene_df().filter(pl.col("gene").is_in(genes)),
+        beta_col=test_dataset.beta_col,
+        se_col=test_dataset.se_col,
+        sample_size=test_dataset.sample_size,
+        ldm=test_dataset.ldm_source,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Synthetic
 # ---------------------------------------------------------------------------

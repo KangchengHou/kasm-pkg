@@ -14,6 +14,9 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 import numpy as np
 import polars as pl
 import scipy.sparse as sps
+from scipy.linalg import eigh
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import LinearOperator, eigsh, splu
 
 from kasm.dataset import parse_variant_ids
 
@@ -22,15 +25,9 @@ _LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
 _CHUNK_MAGIC = b"KASMLD1\0"
 _I4 = np.dtype("<i4")
 _F8 = np.dtype("<f8")
-
-
-@dataclass(frozen=True)
-class KernelTraceStats:
-    """Trace quantities for a sparse kernel and an LDM."""
-
-    trace: float
-    self_pair_trace: float
-    diag_pair_weights: np.ndarray
+# Most LD entries one compiled pass of PanelBlocks.scaled_ldms aligns, counted
+# by an upper bound, unless one gene alone has more.
+_ALIGN_ENTRIES = 1 << 22
 
 
 def _variant_id_array(variant_ids) -> np.ndarray:
@@ -58,10 +55,13 @@ class LDM:
         return LDM(sps.eye(m, format="csr"), np.zeros(m), n_covered=0)
 
     def scale(self, d: np.ndarray) -> LDM:
-        coo = self._sparse.tocoo(copy=True)
-        coo.data = coo.data * (d[coo.row] * d[coo.col])
+        sparse = self._sparse
+        rows = np.repeat(np.arange(sparse.shape[0]), np.diff(sparse.indptr))
+        data = sparse.data * (d[rows] * d[sparse.indices])
         return LDM(
-            coo.tocsr(),
+            sps.csr_matrix(
+                (data, sparse.indices.copy(), sparse.indptr.copy()), shape=sparse.shape
+            ),
             d * self._mean,
             self.n_covered,
         )
@@ -81,8 +81,19 @@ class LDM:
 
     def __matmul__(self, other: np.ndarray) -> np.ndarray:
         """Multiply by a vector or a matrix whose columns are vectors."""
+        from kasm import _core
+
         other = np.asarray(other)
-        product = self._sparse @ other
+        sparse = self._sparse
+        # SciPy's own CSR product, summed in the same order, without its
+        # per-call dispatch, which dominates on a gene's small LD.
+        product = _core.sparse_product(
+            sparse.indptr,
+            sparse.indices,
+            sparse.data,
+            np.ascontiguousarray(other, dtype=float),
+            sparse.shape[1],
+        )
         mean_product = self._mean @ other
         if other.ndim == 1:
             product -= self._mean * mean_product
@@ -94,50 +105,19 @@ class LDM:
         """Return the matrix diagonal without materializing the matrix."""
         return self._sparse.diagonal() - self._mean**2
 
+    def is_diagonal(self) -> bool:
+        """Whether no two variants are correlated, as for a gene without LD."""
+        each = np.arange(self.shape[0])
+        return (
+            not self._mean.any()
+            and np.array_equal(self._sparse.indices, each)
+            and np.array_equal(self._sparse.indptr[:-1], each)
+        )
+
     def quadform(self, design: np.ndarray) -> np.ndarray:
         """Return ``design.T @ self @ design`` with one sparse multiply."""
         design = np.asarray(design)
         return design.T @ (self @ design)
-
-    def diag_pair_trace(
-        self, weights: np.ndarray, right_weights: np.ndarray | None = None
-    ) -> np.ndarray:
-        """Return square or rectangular diagonal-kernel pair traces without densifying."""
-        weights = np.asarray(weights)
-        right_weights = weights if right_weights is None else np.asarray(right_weights)
-        mean_squared = self._mean**2
-        weighted_mean = weights * self._mean[:, None]
-        result = (
-            weights.T @ self._sparse.multiply(self._sparse) @ right_weights
-            - 2.0
-            * (weighted_mean.T @ (self._sparse @ (right_weights * self._mean[:, None])))
-            + np.outer(weights.T @ mean_squared, right_weights.T @ mean_squared)
-        )
-        return np.asarray(result)
-
-    def kernel_trace_stats(self, kernel: sps.spmatrix) -> KernelTraceStats:
-        """Return a kernel's trace and pair-trace inputs without densifying."""
-        kernel_mean = kernel @ self._mean
-        mean_kernel_mean = float(self._mean @ kernel_mean)
-        sparse_kernel_mean = self._sparse @ kernel_mean
-        trace = float(kernel.multiply(self._sparse.T).sum() - mean_kernel_mean)
-
-        pair_trace = 0.0
-        diag_pair_weights = np.zeros(self.shape[0])
-        for start in range(0, self.shape[0], 256):
-            stop = min(start + 256, self.shape[0])
-            kernel_sparse_rows = kernel[start:stop] @ self._sparse
-            pair_trace += float(
-                kernel_sparse_rows.multiply(self._sparse[start:stop] @ kernel).sum()
-            )
-            diag_pair_weights += np.asarray(
-                kernel_sparse_rows.multiply(self._sparse[start:stop]).sum(axis=0)
-            ).ravel()
-        pair_trace -= 2.0 * float(sparse_kernel_mean @ kernel_mean)
-        pair_trace += mean_kernel_mean**2
-        diag_pair_weights -= 2.0 * self._mean * sparse_kernel_mean
-        diag_pair_weights += self._mean**2 * mean_kernel_mean
-        return KernelTraceStats(trace, pair_trace, diag_pair_weights)
 
     def stored_upper_pairs(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return stored upper-triangle pair coordinates and LD values.
@@ -307,6 +287,96 @@ class PanelBlocks:
             (self.data[entries], self.indices[entries], indptr), shape=(size, size)
         )
         return _aligned_ldm(matrix, self.mean[first:last], self.located[rows])
+
+    def scaled_ldms(self, genes, rows, scale: np.ndarray):
+        """Yield each gene's LD scaled to ``D R D``, aligned in compiled passes.
+
+        ``genes`` are dataset gene numbers, ``rows`` their row slices, and
+        ``scale`` the diagonal ``d`` over every dataset row. Gene by gene these
+        are exactly ``self.ldm(gene, rows).scale(scale[rows])``; a pass aligns
+        at most ``_ALIGN_ENTRIES`` entries, so memory stays bounded.
+        """
+        from kasm import _core
+
+        genes = np.asarray(genes, dtype=np.intp)
+        starts = np.asarray([r.start for r in rows], dtype=np.int64)
+        sizes = np.asarray([r.stop - r.start for r in rows], dtype=np.int64)
+        ends = np.cumsum(sizes)
+        # A gene has at most its block's stored entries and one per variant
+        # off the panel.
+        block = self.block[genes]
+        on_panel = block >= 0
+        entries = sizes.copy()
+        entries[on_panel] += np.diff(self.nnz_offset)[block[on_panel]]
+        entry_ends = np.cumsum(entries)
+        first = 0
+        while first < len(genes):
+            done = int(ends[first - 1]) if first else 0
+            spent = int(entry_ends[first - 1]) if first else 0
+            last = max(
+                first + 1,
+                int(np.searchsorted(entry_ends, spent + _ALIGN_ENTRIES, "right")),
+            )
+            offset = np.concatenate(([0], ends[first:last] - done))
+            take = np.repeat(starts[first:last] - offset[:-1], sizes[first:last])
+            take += np.arange(offset[-1])
+            located = self.located[take]
+            indptr, indices, data, mean = _core.aligned_ld(
+                {
+                    "located": located,
+                    "scale": np.ascontiguousarray(scale[take], dtype=float),
+                    "block": block[first:last],
+                    "gene_offset": offset,
+                    "row_offset": self.row_offset,
+                    "indptr_offset": self.indptr_offset,
+                    "nnz_offset": self.nnz_offset,
+                    "indptr": self.indptr,
+                    "indices": self.indices,
+                    "data": self.data,
+                    "mean": self.mean,
+                }
+            )
+            for begin, end in zip(offset[:-1].tolist(), offset[1:].tolist()):
+                lo, hi = int(indptr[begin]), int(indptr[end])
+                n = end - begin
+                # A gene's own offsets fit int32, which spares SciPy a scan
+                # of their range.
+                yield LDM(
+                    sps.csr_matrix(
+                        (
+                            data[lo:hi],
+                            indices[lo:hi] - begin,
+                            (indptr[begin : end + 1] - lo).astype(np.int32),
+                        ),
+                        shape=(n, n),
+                    ),
+                    mean[begin:end],
+                    n_covered=int(np.count_nonzero(located[begin:end] >= 0)),
+                )
+            first = last
+
+    def dense(self, gene: int, rows: slice) -> np.ndarray:
+        """The same LD as :meth:`ldm`, as a dense symmetric array."""
+        from kasm import _core
+
+        n = rows.stop - rows.start
+        out = np.empty((n, n))
+        _core.dense_ldm(
+            dict(
+                located=self.located[rows],
+                scale=np.ones(n),
+                block=self.block[gene : gene + 1],
+                row_offset=self.row_offset,
+                indptr_offset=self.indptr_offset,
+                nnz_offset=self.nnz_offset,
+                indptr=self.indptr,
+                indices=self.indices,
+                data=self.data,
+                mean=self.mean,
+            ),
+            out,
+        )
+        return out
 
 
 @dataclass(frozen=True)
@@ -551,7 +621,6 @@ class LDMLoader:
         The result matches :meth:`load_gene_ldm` gene by gene.
         """
         from kasm import _core
-        from kasm.dataset import _id_buffer
 
         genes = list(genes)
         block = np.asarray(
@@ -562,15 +631,13 @@ class LDMLoader:
         end = np.zeros(len(genes), dtype=np.int64)
         begin[present] = self._byte_offsets[block[present]]
         end[present] = self._byte_offsets[block[present] + 1]
-        requested, offset = _id_buffer(variant_ids)
         n_ids = np.empty(len(genes), dtype=np.int64)
         located = np.empty(len(variant_ids), dtype=np.int32)
         _core.match_panel_ids(
             self._variant_bytes,
             begin,
             end,
-            requested,
-            offset,
+            variant_ids,
             np.asarray(gene_offset, dtype=np.int64),
             n_ids,
             located,
@@ -614,3 +681,268 @@ class LDMLoader:
 
     def __contains__(self, gene: str) -> bool:
         return gene in self._gene_position
+
+
+# ---------------------------------------------------------------------------
+# Pseudo-inverse quadratic forms of every gene's LD
+# ---------------------------------------------------------------------------
+
+_EPS = np.finfo(float).eps
+
+
+def _block_eigen(sparse: sps.csr_matrix, vectors):
+    """Eigenvalues of a symmetric sparse matrix and vectors rotated into its
+    eigenbasis, one connected block at a time.
+
+    Eigenpair ``k`` of a block is stored at the block's ``k``-th row, so every
+    position stays inside its block.
+    """
+    n = sparse.shape[0]
+    _, labels = connected_components(sparse, directed=False)
+    sizes = np.bincount(labels)
+    eigenvalues = sparse.diagonal().astype(float)
+    rotated = [np.array(vector, dtype=float) for vector in vectors]
+    if sizes.max(initial=1) == 1:
+        return eigenvalues, rotated
+    order = np.argsort(labels, kind="stable")
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    position = np.empty(n, dtype=np.intp)
+    position[order] = np.arange(n) - np.repeat(starts, sizes)
+    entries = sparse.tocoo()
+    entry_size = sizes[labels[entries.row]]
+    # The blocks of more than one row and their entries, each grouped by
+    # size in their own order, so that each size reads only its own.
+    blocks_by_size = np.flatnonzero(sizes > 1)
+    blocks_by_size = blocks_by_size[np.argsort(sizes[blocks_by_size], kind="stable")]
+    block_sizes, first_block = np.unique(sizes[blocks_by_size], return_index=True)
+    block_bounds = np.append(first_block, len(blocks_by_size))
+    entries_by_size = np.flatnonzero(entry_size > 1)
+    entries_by_size = entries_by_size[
+        np.argsort(entry_size[entries_by_size], kind="stable")
+    ]
+    entry_bounds = np.searchsorted(
+        entry_size[entries_by_size], np.append(block_sizes, sizes.max() + 1)
+    )
+    # A block's slot among the blocks of its size.
+    slot = np.empty(len(sizes), dtype=np.intp)
+    for k, size in enumerate(block_sizes):
+        blocks = blocks_by_size[block_bounds[k] : block_bounds[k + 1]]
+        slot[blocks] = np.arange(len(blocks))
+        chosen = entries_by_size[entry_bounds[k] : entry_bounds[k + 1]]
+        rows, cols = entries.row[chosen], entries.col[chosen]
+        dense = np.zeros((len(blocks), size, size))
+        dense[slot[labels[rows]], position[rows], position[cols]] = entries.data[chosen]
+        values, basis = np.linalg.eigh(dense)
+        members = order[starts[blocks][:, None] + np.arange(size)]
+        eigenvalues[members] = values
+        for out, vector in zip(rotated, vectors):
+            out[members] = np.einsum("bik,bi->bk", basis, vector[members])
+    return eigenvalues, rotated
+
+
+def _dense_pinv_quadform(covariance, vector, rtol):
+    """``vector' R+ vector`` and the retained rank from a dense eigensolve.
+
+    LAPACK's QR driver defines the reference answer; the default MRRR driver
+    can fail on near-singular LD.
+    """
+    values, basis = eigh(
+        (covariance + covariance.T) / 2, driver="ev", check_finite=False
+    )
+    scale = np.max(np.abs(values), initial=0.0)
+    support = np.abs(values) > scale * rtol
+    if np.any(values[support] < 0):
+        raise np.linalg.LinAlgError("LD has negative supported eigenvalues")
+    projected = vector @ basis[:, support]
+    return max(float(np.sum(projected**2 / values[support])), 0.0), int(support.sum())
+
+
+# A gene with a connected LD block above this size is solved from a sparse
+# factorization; the eigendecomposition of the block costs its size cubed.
+_LARGE_BLOCK = 256
+
+
+def _shifted_solver(sparse, mean, shift):
+    """Solve with ``R - shift I`` for ``R = S - m m'``, and count its negative
+    eigenvalues (Sylvester inertia), or None when the factorization of the
+    sparse part pivoted off its diagonal."""
+    n = len(mean)
+    factor = splu(
+        (sparse - shift * sps.identity(n)).tocsc(),
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.0,
+        options={"SymmetricMode": True},
+    )
+    if not np.array_equal(factor.perm_r, factor.perm_c):
+        return None
+    direction = factor.solve(mean)
+    schur = 1.0 - mean @ direction
+
+    def solve(values):
+        partial = factor.solve(values)
+        return partial + np.multiply.outer(direction, mean @ partial / schur)
+
+    return solve, int((factor.U.diagonal() < 0).sum()) + int(schur < 0)
+
+
+def _sparse_pinv_quadform(sparse, mean, vector, rtol):
+    """``vector' R+ vector`` and the retained rank for one gene's sparse
+    ``R = S - m m'``, or None when they are not settled to rounding error.
+
+    The dropped eigenvalues are counted by inertia at the cut and their
+    eigenvectors found by inverse iteration; the solve on their complement is
+    refined until its residual no longer changes the quadratic form.
+    """
+    n = len(mean)
+
+    def apply(values):
+        return sparse @ values - np.multiply.outer(mean, mean @ values)
+
+    rng = np.random.default_rng(0)
+    largest = abs(
+        eigsh(
+            LinearOperator((n, n), matvec=apply, dtype=float),
+            k=1,
+            v0=rng.standard_normal(n),
+            return_eigenvectors=False,
+        )[0]
+    )
+    cut = rtol * largest
+    solvers = [_shifted_solver(sparse, mean, shift) for shift in (-cut, cut, -cut / 8)]
+    if None in solvers:
+        return None
+    (_, negative), (_, dropped), (solve, _) = solvers
+    if negative:
+        raise np.linalg.LinAlgError("LD has negative supported eigenvalues")
+    null = np.zeros((n, 0))
+    if dropped:
+        basis = rng.standard_normal((n, min(dropped + 8, n)))
+        for _ in range(60):
+            basis = np.linalg.qr(solve(basis))[0]
+            image = apply(basis)
+            ritz, rotation = np.linalg.eigh(basis.T @ image)
+            null = basis @ rotation[:, :dropped]
+            error = image @ rotation[:, :dropped] - null * ritz[:dropped]
+            if np.abs(error).max() <= 4 * _EPS * largest:
+                break
+        else:
+            return None
+        if ritz[dropped - 1] > cut:
+            return None
+    target = vector - null @ (null.T @ vector)
+    solution, residual = np.zeros(n), target
+    for _ in range(30):
+        step = solve(residual)
+        solution += step - null @ (null.T @ step)
+        residual = target - apply(solution)
+        value, correction = solution @ target, solution @ residual
+        if abs(correction) <= 1e-13 * value:
+            return float(value + correction), n - dropped
+    return None
+
+
+def _pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
+    """Per gene, ``vector' R+ vector`` and the rank of ``R+`` for the gene
+    blocks of ``R = S - m m'``, dropping eigenvalues ``|l| <= rtol max|l|``;
+    also how many genes needed the secular equation and a dense eigensolve.
+
+    Genes with a large connected block are solved from a sparse factorization
+    of ``S``, the rest from the eigenbasis of their blocks.
+    """
+    sparse = sps.csr_matrix((sparse + sparse.T) / 2)
+    n_genes = len(gene_offset) - 1
+    gene_of = np.repeat(np.arange(n_genes), np.diff(gene_offset))
+    _, labels = connected_components(sparse, directed=False)
+    block_size = np.bincount(labels)[labels]
+    value, rank = np.zeros(n_genes), np.zeros(n_genes, dtype=np.int64)
+    solved = np.zeros(n_genes, dtype=bool)
+    for gene in np.unique(gene_of[block_size > _LARGE_BLOCK]):
+        rows = slice(gene_offset[gene], gene_offset[gene + 1])
+        result = _sparse_pinv_quadform(
+            sparse[rows, rows], mean[rows], vector[rows], rtol
+        )
+        if result is not None:
+            value[gene], rank[gene] = result
+            solved[gene] = True
+    rest = np.flatnonzero(~solved)
+    if not rest.size:
+        return value, rank, 0, 0
+    rows = np.flatnonzero(~solved[gene_of])
+    value[rest], rank[rest], n_secular, n_dense = _block_pinv_quadforms(
+        sparse[rows][:, rows],
+        mean[rows],
+        vector[rows],
+        np.append(0, np.cumsum(np.diff(gene_offset)[rest])),
+        rtol,
+    )
+    return value, rank, n_secular, n_dense
+
+
+def _block_pinv_quadforms(sparse, mean, vector, gene_offset, rtol):
+    """``_pinv_quadforms`` from the eigenbasis of ``S``'s connected blocks.
+
+    This is exactly the dense eigendecomposition's answer without forming
+    ``R``. In the eigenbasis of ``S``'s small connected blocks, a gene's ``R``
+    is ``diag(d) - z z'``. Directions where ``z`` vanishes keep their
+    eigenvalue ``d``; on the rest, Sylvester inertia of the secular function
+    ``1 - sum z^2 / (d - s)`` counts the eigenvalues above the cut, and when
+    every one clears it the quadratic form is a Sherman-Morrison solve. The
+    other genes, such as those where ``S`` is singular along ``m``, are solved
+    from every root of the secular equation in compiled code, and densely
+    only if LAPACK's root finder fails.
+    """
+    sizes = np.diff(gene_offset)
+    starts = gene_offset[:-1]
+    gene_of = np.repeat(np.arange(len(sizes)), sizes)
+    d, (z, c) = _block_eigen(sparse, (mean, vector))
+    z2 = z * z
+    rho = np.add.reduceat(z2, starts)
+    # The largest eigenvalue lies between max(second d, d_top - z_top^2) and
+    # d_top, so the cut does too.
+    high = np.maximum.reduceat(d, starts)
+    top = np.maximum.reduceat(
+        np.where(d == high[gene_of], np.arange(len(d)), -1), starts
+    )
+    others = d.copy()
+    others[top] = -np.inf
+    second = np.maximum.reduceat(others, starts)
+    low = np.maximum(second, high - z2[top])
+    cut_high, cut_low = (rtol * high)[gene_of], (rtol * low)[gene_of]
+    largest = np.maximum(np.maximum.reduceat(np.abs(d), starts), rho)
+    negligible = np.sqrt(rho)[gene_of] * np.abs(z) <= (8 * _EPS * largest)[gene_of]
+    dropped = negligible & (np.abs(d) <= cut_high)
+    unsure = dropped != (negligible & (np.abs(d) <= cut_low))
+    keep = ~dropped
+    retained = np.add.reduceat(keep.astype(np.int64), starts)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        kept_z2 = np.where(keep, z2, 0.0)
+        above = np.add.reduceat((keep & (d > cut_high)).astype(np.int64), starts)
+        secular = 1.0 - np.add.reduceat(
+            kept_z2 / np.where(keep, d - cut_high, 1.0), starts
+        )
+        exact = (
+            (high > 0)
+            & ~np.logical_or.reduceat(unsure, starts)
+            & (above + (secular > 0) - 1 == retained)
+        )
+        kept_d = np.where(keep, d, 1.0)
+        kept_c = np.where(keep, c, 0.0)
+        gamma = 1.0 - np.add.reduceat(kept_z2 / kept_d, starts)
+        coupling = np.add.reduceat(np.where(keep, z, 0.0) * kept_c / kept_d, starts)
+        value = np.add.reduceat(kept_c * kept_c / kept_d, starts) + coupling**2 / gamma
+    value = np.maximum(value, 0.0)
+    rank = retained.copy()
+    from kasm import _core
+
+    secular = np.flatnonzero(~exact)
+    value[secular], rank[secular], status = _core.rank_one_pinv_quadforms(
+        d, z, c, np.asarray(gene_offset, dtype=np.int64), secular, rtol
+    )
+    if np.any(status == 1):
+        raise np.linalg.LinAlgError("LD has negative supported eigenvalues")
+    dense = secular[status == 2]
+    for gene in dense:
+        rows = slice(gene_offset[gene], gene_offset[gene + 1])
+        covariance = sparse[rows, rows].toarray() - np.outer(mean[rows], mean[rows])
+        value[gene], rank[gene] = _dense_pinv_quadform(covariance, vector[rows], rtol)
+    return value, rank, len(secular), len(dense)

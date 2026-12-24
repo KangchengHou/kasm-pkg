@@ -487,24 +487,27 @@ def test_fixed_enrichment_does_not_compute_random_suffstats(
     assert result.total_hsq > 0
 
 
-def test_fixed_enrichment_loads_each_selected_gene_ldm_once(
+def test_fixed_enrichment_aligns_each_selected_gene_ldm_once(
     fitted, significant, monkeypatch
 ):
-    original = fitted.dataset.load_ldm
-    loaded = []
+    original = fitted.dataset._scaled_ldms
+    aligned = []
 
-    def record(gene):
-        loaded.append(gene)
-        return original(gene)
+    def record(genes, scale):
+        aligned.append(list(genes))
+        return original(genes, scale)
 
     def fail(*args, **kwargs):
         raise AssertionError("fixed enrichment must not materialize a variant frame")
 
-    monkeypatch.setattr(fitted.dataset, "load_ldm", record)
+    monkeypatch.setattr(fitted.dataset, "_scaled_ldms", record)
+    monkeypatch.setattr(fitted.dataset, "load_ldm", fail)
     monkeypatch.setattr(fitted.dataset, "variant_df", fail)
     fit_fixed_effects(fitted, extra_enrich_col=ANNOTATION, include_genes=significant)
 
-    assert loaded == [gene for gene in fitted.dataset.genes if gene in set(significant)]
+    assert aligned == [
+        [gene for gene in fitted.dataset.genes if gene in set(significant)]
+    ]
 
 
 def test_fixed_enrichment_is_the_ratio_of_ratios(fitted, significant):

@@ -12,8 +12,8 @@ runnable against `tests/data/n50/` and update it with interface changes.
 - Prefer reliable established libraries. Check existing dependency APIs and types
   before reimplementing capabilities or adding packages.
 - Use Python, Polars tables, and NumPy/SciPy numerics. The hot numerical core
-  (the per-gene LD sweep, LD panel loading, alternating random-effect fits and
-  the burden weight objective) is C++17 in `src/cpp/`, bound with nanobind as
+  (the per-gene LD sweep, covar-extension moments, LD panel loading, alternating
+  random-effect fits and the burden weight objective) is C++17 in `src/cpp/`, bound with nanobind as
   `kasm._core` and calling SciPy's LAPACK; keep it single-threaded.
   Numerical computations take NumPy arrays and SciPy CSR buffers, not pandas, Dataset, or Model.
 - `kasm.fitting` keeps a Python twin of the compiled fit for PSD-constrained fits;

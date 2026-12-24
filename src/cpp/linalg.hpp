@@ -1,4 +1,4 @@
-// Small dense linear algebra for the fitting core, on SciPy's LAPACK.
+// Small dense linear algebra for the compiled core, on SciPy's LAPACK.
 //
 // Matrices are row-major. The LAPACK routines are the ones SciPy exports in
 // scipy.linalg.cython_lapack, bound when the module is imported, so the core
@@ -22,6 +22,7 @@ struct Lapack {
                  double*, int*, int*, int*);
   void (*dgelsd)(int*, int*, int*, double*, int*, double*, int*, double*, double*, int*,
                  double*, int*, int*, int*);
+  void (*dlaed4)(int*, int*, double*, double*, double*, double*, double*, int*);
 };
 extern Lapack lapack;
 
@@ -50,5 +51,22 @@ void svd(const double* a, int m, int n, std::vector<double>& s, std::vector<doub
 
 // Minimum-norm least squares (dgelsd, as numpy.linalg.lstsq with rcond=None).
 std::vector<double> lstsq(const double* a, int m, int n, const double* b);
+
+// c' R+ c and the rank of R+ for R = diag(d) - z z' of order n, where R+
+// keeps the eigenvalues with |l| > rtol max|l|.
+struct PinvQuadform {
+  enum Status { kSolved = 0, kNegativeSupport, kNoConvergence };
+  double value = 0.0;
+  int rank = 0;
+  Status status = kSolved;
+};
+
+// The pseudo-inverse quadratic form a dense eigendecomposition of R gives, in
+// O(n^2) time and O(n) memory, by the merge step of LAPACK's divide and
+// conquer eigensolver: dlaed2's deflation, dlaed4's secular equation roots and
+// dlaed3's Gu-Eisenstat eigenvectors. The status flags a retained negative
+// eigenvalue or a root dlaed4 could not find; the value and rank are then 0.
+PinvQuadform rank_one_pinv_quadform(const double* d, const double* z, const double* c, int n,
+                                    double rtol);
 
 }  // namespace kasm

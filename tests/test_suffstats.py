@@ -13,6 +13,7 @@ from conftest import SYNTHETIC_MAF_BINS, MAF_BINS
 
 from kasm import Dataset, KernelOptions, Model, fitting
 from kasm import suffstats as suffstats_module
+from kasm._npz import read_npz
 from kasm.suffstats import (
     JKSuffStats,
     SuffStats,
@@ -498,6 +499,25 @@ def test_statistics_do_not_depend_on_input_row_order(synthetic, synthetic_datase
 # ---------------------------------------------------------------------------
 # Save and load
 # ---------------------------------------------------------------------------
+
+
+def test_read_npz_reads_every_array_of_stored_and_compressed_archives(tmp_path):
+    arrays = {
+        "matrix": np.arange(12.0).reshape(3, 4),
+        "fortran": np.asfortranarray(np.arange(6.0).reshape(2, 3)),
+        "empty": np.zeros((5, 0, 3)),
+        "scalar": np.array(7),
+        "labels": np.array(["a", "bc"], dtype=str),
+        "flags": np.array([True, False]),
+    }
+    for save in (np.savez, np.savez_compressed):
+        path = tmp_path / f"{save.__name__}.npz"
+        save(path, **arrays)
+        loaded = read_npz(path)
+        assert loaded.keys() == arrays.keys()
+        for name, value in arrays.items():
+            assert loaded[name].dtype == value.dtype
+            np.testing.assert_array_equal(loaded[name], value)
 
 
 def test_save_load_round_trip_is_exact(synthetic_dataset, tmp_path):
