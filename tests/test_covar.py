@@ -548,7 +548,7 @@ def stacked_window_covar_kernels(frame, *, explicit):
 @pytest.mark.parametrize("sweep_variants", [1 << 18, 2000])
 @pytest.mark.parametrize("per_gene", [True, False])
 def test_window_pairs_match_the_explicit_pairs_they_stand_for(
-    test_dataset, monkeypatch, with_indep, sweep_variants, per_gene
+    oracle_dataset, monkeypatch, with_indep, sweep_variants, per_gene
 ):
     from kasm import suffstats
 
@@ -564,7 +564,7 @@ def test_window_pairs_match_the_explicit_pairs_they_stand_for(
                 stacked_window_covar_kernels, explicit=explicit
             )
         model = kasm.Model(
-            test_dataset,
+            oracle_dataset,
             kasm.KernelOptions(
                 maf_col="AF",
                 burden_by_maf=False,

@@ -980,9 +980,9 @@ def _dense_reference(model, rtol=1e-6):
 
 @pytest.mark.parametrize("maf_scaled", [False, True])
 def test_ld_pinv_quadform_matches_dense_eigendecomposition(
-    synthetic_dataset, synthetic_dataset_no_ld, test_dataset, maf_scaled
+    synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset, maf_scaled
 ):
-    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, test_dataset):
+    for dataset in (synthetic_dataset, synthetic_dataset_no_ld, oracle_dataset):
         maf_col = "af" if "af" in dataset.variant_df().columns else "AF"
         model = kasm.Model(
             dataset,
@@ -1111,7 +1111,7 @@ def test_sparse_pinv_quadform_matches_dense_eigendecomposition(
 
 
 def test_large_blocks_are_solved_from_the_sparse_factorization(
-    synthetic_dataset, test_dataset, monkeypatch
+    synthetic_dataset, oracle_dataset, monkeypatch
 ):
     from kasm import ldm
 
@@ -1123,7 +1123,7 @@ def test_large_blocks_are_solved_from_the_sparse_factorization(
 
     monkeypatch.setattr(ldm, "_LARGE_BLOCK", 2)
     monkeypatch.setattr(ldm, "_sparse_pinv_quadform", recording)
-    for dataset in (synthetic_dataset, test_dataset):
+    for dataset in (synthetic_dataset, oracle_dataset):
         model = kasm.Model(dataset, kasm.KernelOptions(burden_cols=["constant"]))
         result = model.compute_ld_pinv_quadform()
         values, ranks = _dense_reference(model)
