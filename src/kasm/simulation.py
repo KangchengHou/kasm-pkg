@@ -158,6 +158,45 @@ def _factor_in_order(correlation: np.ndarray, rank: int) -> np.ndarray:
     return np.vstack([leading, rest.T])
 
 
+def _noise_factor(correlation: np.ndarray, kept) -> tuple[np.ndarray, np.ndarray, int]:
+    """A lower Cholesky factor of a gene's LD, the variants in its order, and its rank.
+
+    An LD correlation matrix is routinely singular: variants in perfect LD, or absent
+    from the reference panel. A pivoted Cholesky is the positive semidefinite
+    factorization, so there is no failure case to branch on, and it drops the null
+    directions at LAPACK's own rank tolerance instead of an ad-hoc eigenvalue cutoff.
+    The matrix is symmetric, so its transpose is the Fortran-ordered array LAPACK
+    factorizes in place. ``kept``, if given, are the variants to factorize, in order.
+    """
+    if kept is None:
+        triangular, pivots, rank, _ = lapack.dpstrf(
+            correlation.T, lower=1, overwrite_a=1
+        )
+        return triangular, pivots - 1, rank
+    kept = np.asarray(kept)
+    order = np.r_[kept, np.setdiff1d(np.arange(len(correlation)), kept)]
+    rank = len(kept)
+    return _factor_in_order(correlation[np.ix_(order, order)], rank), order, rank
+
+
+def noise_ranks(
+    model, *, factor_order: Mapping[str, np.ndarray] | None = None
+) -> np.ndarray:
+    """The rank of each gene's LD, in the order of the dataset's genes.
+
+    :func:`simulate_sumstats` draws this many standard normal numbers for each gene
+    and replicate, all replicates of a gene together. With the ranks, processes that
+    simulate different genes can each start at their place in one random stream.
+    """
+    blocks = model.dataset._panel_blocks()
+    ranks = []
+    for position, gene in enumerate(model.dataset.genes):
+        correlation = blocks.dense(position, model.dataset.gene_slice(gene))
+        kept = (factor_order or {}).get(gene)
+        ranks.append(_noise_factor(correlation, None)[2] if kept is None else len(kept))
+    return np.array(ranks, dtype=np.int64)
+
+
 def simulate_sumstats(
     model,
     beta: np.ndarray,
@@ -207,23 +246,9 @@ def simulate_sumstats(
         scale = model.variant_scale(gene)
         marginal = (correlation @ (scale[:, None] * values[rows])) / scale[:, None]
         largest = max(largest, len(correlation))
-        # An LD correlation matrix is routinely singular: variants in perfect
-        # LD, or absent from the reference panel. A pivoted Cholesky is the
-        # positive semidefinite factorization, so there is no failure case to
-        # branch on, and it drops the null directions at LAPACK's own rank
-        # tolerance instead of an ad-hoc eigenvalue cutoff. The matrix is
-        # symmetric, so its transpose is the Fortran-ordered array LAPACK
-        # factorizes in place.
-        if factor_order and gene in factor_order:
-            kept = np.asarray(factor_order[gene])
-            order = np.r_[kept, np.setdiff1d(np.arange(len(correlation)), kept)]
-            rank = len(kept)
-            triangular = _factor_in_order(correlation[np.ix_(order, order)], rank)
-        else:
-            triangular, pivots, rank, _ = lapack.dpstrf(
-                correlation.T, lower=1, overwrite_a=1
-            )
-            order = pivots - 1
+        triangular, order, rank = _noise_factor(
+            correlation, (factor_order or {}).get(gene)
+        )
         deficient += rank < len(triangular)
         # Noise L z in that order: L's leading rank x rank block is lower
         # triangular and the rows below it are full.

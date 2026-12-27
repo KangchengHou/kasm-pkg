@@ -637,7 +637,9 @@ replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
 3. Both use NumPy's global random state; seed it per replicate. Pivoting
    breaks ties between variants in a gene's LD by rounding, so in a few genes
    the noise of a seed can depend on the processor; `factor_order=` fixes the
-   order of those genes.
+   order of those genes. `noise_ranks()` gives how many numbers a gene's noise
+   takes from the random state for each replicate, so that several processes can
+   simulate different genes from one stream.
 4. Coefficients transfer between observed-SE and MAF-scaled models as unscaled
    per-allele effects, which does not preserve heritability. Define simulation
    truth from the transported effects.
@@ -965,6 +967,6 @@ burden_scale = reloaded.gene_scale(model, burden_col="constant")
 | `jackknife_se` | delete-one-block standard error | [Statistics](#sufficient-statistics-and-the-jackknife) |
 | `EnrichResult`, `pool_enrichment` | enrichment moments and pooling | [Enrichment](#enrichment) |
 | `combine_random_hsq` | sum joint random fits | [Multi-model](#multi-model-fitting) |
-| `simulate_burden_effects`, `simulate_sumstats` | simulation | [Simulation](#simulation) |
+| `simulate_burden_effects`, `simulate_sumstats`, `noise_ranks` | simulation | [Simulation](#simulation) |
 | `CovarResult`, `GroupPairs`, `WindowPairs`, `compute_random_covar`, `covar` | effect concordance | [Covar](#covar-effect-concordance) |
 | `configure_logging`, `logger` | logging | [Logging](#logging) |

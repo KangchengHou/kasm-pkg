@@ -27,6 +27,7 @@ from kasm.kernels import KernelId, KernelLayout, KernelOptions
 from kasm.ldm import LDM, LDMLoader
 from kasm.model import Model
 from kasm.simulation import (
+    noise_ranks,
     simulate_burden_effects,
     simulate_sumstats,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "fit_random_effects",
     "jackknife_se",
     "logger",
+    "noise_ranks",
     "parse_variant_ids",
     "pool_enrichment",
     "simulate_burden_effects",

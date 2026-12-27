@@ -126,6 +126,15 @@ def test_factor_order_fixes_the_noise_of_a_seed(test_dataset):
 
     pivoted = simulate()
     np.testing.assert_allclose(simulate(orders), pivoted, rtol=1e-6)
+    after = np.random.standard_normal()
+
+    # The noise takes one number for each rank and replicate.
+    ranks = kasm.noise_ranks(model, factor_order=orders)
+    np.testing.assert_array_equal(ranks, kasm.noise_ranks(model))
+    assert ranks[:20].tolist() == [len(order) for order in orders.values()]
+    np.random.seed(3)
+    np.random.standard_normal((ranks.sum(), 2))
+    assert np.random.standard_normal() == after
 
     # Another order of the first gene changes that gene's noise alone.
     first = test_dataset.genes[0]
