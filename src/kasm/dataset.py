@@ -174,14 +174,15 @@ class Dataset:
         sample_size: float,
         ldm: str | Path | None = None,
     ):
-        variant_df = _prepare_variant_df(variant_df)
+        _check_variant_df(variant_df)
         for col in (beta_col, se_col):
             if col not in variant_df.columns:
                 raise KeyError(f"variant_df has no column {col!r}")
         if not np.isfinite(sample_size) or sample_size <= 0:
             raise ValueError(f"sample_size must be positive, got {sample_size!r}")
 
-        variant_df, aligned_gene_df = _align_gene_df(variant_df, gene_df)
+        keep, aligned_gene_df = _align_gene_df(variant_df, gene_df)
+        variant_df = _owned_variant_df(variant_df, keep)
 
         self.beta_col = beta_col
         self.se_col = se_col
@@ -191,6 +192,8 @@ class Dataset:
         # The aligned panel blocks once loaded. Datasets of the same variants and
         # panel share this list, so whichever needs them first loads them for all.
         self._blocks: list = []
+        # The blocks of the few genes that were asked for last, by these genes.
+        self._few_blocks: dict = {}
         # Read-only arrays derived from the variant columns, shared by every
         # Model on this Dataset.
         self._derived: dict = {}
@@ -321,6 +324,7 @@ class Dataset:
         derived._ldm_source = None if ldm is None else str(ldm)
         derived._ldm_loader = None
         derived._blocks = []
+        derived._few_blocks = {}
         return derived
 
     @property
@@ -395,40 +399,54 @@ class Dataset:
         """Yield each gene's LD scaled by ``scale``, a diagonal over every variant.
 
         Gene by gene, exactly ``load_ldm(gene).scale(scale[gene_slice(gene)])``,
-        read from the panel blocks in compiled passes.
+        read from the panel blocks in compiled passes. A few genes alone need
+        not unpack the whole panel.
         """
-        return self._panel_blocks().scaled_ldms(
-            [self._gene_number[gene] for gene in genes],
-            [self._gene_slices[gene] for gene in genes],
-            scale,
+        from kasm.ldm import _OWN_BLOCKS_SHARE
+
+        genes = tuple(genes)
+        slices = [self._gene_slices[gene] for gene in genes]
+        if self._blocks or len(genes) >= _OWN_BLOCKS_SHARE * self.n_genes:
+            numbers = [self._gene_number[gene] for gene in genes]
+            return self._panel_blocks().scaled_ldms(numbers, slices, scale)
+        if genes not in self._few_blocks:
+            self._few_blocks.clear()
+            self._few_blocks[genes] = self._load_panel_blocks(genes)
+        ends = np.cumsum([0, *(rows.stop - rows.start for rows in slices)])
+        return self._few_blocks[genes].scaled_ldms(
+            range(len(genes)),
+            [slice(*bounds) for bounds in zip(ends[:-1], ends[1:], strict=True)],
+            np.concatenate([scale[rows] for rows in slices] or [scale[:0]]),
         )
 
     def _panel_blocks(self):
         """Every gene's aligned panel block, loaded once for all shared copies."""
         if not self._blocks:
-            self._blocks.append(self._load_panel_blocks())
+            self._blocks.append(self._load_panel_blocks(self._genes))
         return self._blocks[0]
 
-    def _load_panel_blocks(self):
+    def _load_panel_blocks(self, genes):
+        """The aligned blocks of some genes, whose rows follow one another."""
         from kasm.ldm import PanelBlocks
 
+        slices = [self._gene_slices[gene] for gene in genes]
+        sizes = [rows.stop - rows.start for rows in slices]
+        gene_offset = np.cumsum([0, *sizes], dtype=np.int64)
         if self.ldm_source is None:
-            return PanelBlocks.identity(self.n_genes, self.n_variants)
-        gene_offset = np.asarray(
-            [0, *(self._gene_slices[gene].stop for gene in self._genes)],
-            dtype=np.int64,
-        )
+            return PanelBlocks.identity(len(genes), int(gene_offset[-1]))
         loader = self._get_ldm_loader()
-        for gene in self._genes:
+        for gene in genes:
             if gene not in loader:
                 logger.debug(
                     "event=ldm_gene_missing gene=%s source=%s fallback=identity",
                     gene,
                     self.ldm_source,
                 )
-        return loader._load_blocks(
-            self._genes, self._variant_df["variant"], gene_offset
-        )
+        ids = self._variant_df["variant"]
+        if len(genes) < self.n_genes:
+            parts = [ids.slice(rows.start, size) for rows, size in zip(slices, sizes)]
+            ids = pl.concat(parts or [ids.slice(0, 0)], rechunk=True)
+        return loader._load_blocks(genes, ids, gene_offset)
 
     def close(self) -> None:
         """Release the LD panel handle."""
@@ -492,11 +510,10 @@ def _float_series(values: pl.Series) -> pl.Series:
     )
 
 
-def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
-    """Validate and canonicalize IDs without changing variant-table row order."""
-    if not isinstance(variant_df, pl.DataFrame):
+def _check_variant_df(frame: pl.DataFrame) -> None:
+    """Validate a variant table's labels."""
+    if not isinstance(frame, pl.DataFrame):
         raise TypeError("variant_df must be a Polars DataFrame")
-    frame = variant_df
     missing = set(INDEX_NAMES) - set(frame.columns)
     if missing:
         raise ValueError(
@@ -516,19 +533,27 @@ def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
     if np.any(hashes[1:] == hashes[:-1]) and ids.is_duplicated().any():
         raise ValueError("variant_df has duplicate variant IDs")
 
-    numeric_columns = [
-        column for column, dtype in frame.schema.items() if _numeric_dtype(dtype)
-    ]
-    frame = frame.with_columns(
-        [_float_series(frame[column]) for column in numeric_columns]
-    ).rechunk()
-    return frame
+
+def _owned_variant_df(frame: pl.DataFrame, keep: pl.Series | None) -> pl.DataFrame:
+    """The rows ``keep`` of a variant table, all for None, with every numeric
+    column in one Float64 buffer independent of the caller's input."""
+    columns = []
+    for values in frame:
+        numeric = _numeric_dtype(values.dtype)
+        if keep is not None:
+            # Filtering copies the column, but could pass on one whole chunk.
+            values = values.rechunk().filter(keep)
+            if values.dtype == pl.Float64 and not values.null_count():
+                numeric = False
+        columns.append(_float_series(values) if numeric else values)
+    return pl.DataFrame(columns).rechunk()
 
 
 def _align_gene_df(
     variant_df: pl.DataFrame, gene_df: pl.DataFrame | None
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Apply the gene-table inner overlap and align its numeric covariates."""
+) -> tuple[pl.Series | None, pl.DataFrame]:
+    """Which variants' genes are in the gene table, None for all of them, and
+    the table's numeric covariates aligned to these genes."""
     genes = variant_df["gene"].unique(maintain_order=True).to_list()
     if gene_df is None:
         logger.info(
@@ -541,7 +566,7 @@ def _align_gene_df(
             variant_df.height,
             variant_df.height,
         )
-        return variant_df, pl.DataFrame({"gene": genes}).rechunk()
+        return None, pl.DataFrame({"gene": genes}).rechunk()
     if isinstance(gene_df, pl.DataFrame):
         frame = gene_df
         if "gene" not in frame.columns:
@@ -565,11 +590,10 @@ def _align_gene_df(
     )
     if aligned.is_empty():
         raise ValueError("variant_df and gene_df have no overlapping genes")
-    input_variants = variant_df.height
+    keep = None
     if aligned.height < len(genes):
-        variant_df = variant_df.filter(
-            pl.col("gene").is_in(aligned["gene"].implode())
-        ).rechunk()
+        keep = variant_df["gene"].is_in(aligned["gene"].implode())
+    retained = variant_df.height if keep is None else int(keep.sum())
     aligned = aligned.drop("_gene_rank")
     aligned = aligned.with_columns(
         [
@@ -596,9 +620,9 @@ def _align_gene_df(
         len(genes),
         aligned.height,
         len(genes) - aligned.height,
-        input_variants,
         variant_df.height,
-        input_variants - variant_df.height,
+        retained,
+        variant_df.height - retained,
         frame.height - aligned.height,
     )
-    return variant_df, aligned.rechunk()
+    return keep, aligned.rechunk()

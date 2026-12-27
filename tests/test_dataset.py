@@ -417,6 +417,39 @@ def test_dataset_owns_normalized_input_buffers():
     np.testing.assert_array_equal(dataset.variant_values("score"), [1.0, 2.0])
 
 
+@pytest.mark.parametrize("n_chunks", [1, 3])
+def test_dataset_without_some_genes_owns_normalized_buffers(n_chunks):
+    """Rows of genes that are not in the gene table go in the same copy."""
+    beta = np.array([0.1, 0.2, 0.3])
+    variant_df = pl.DataFrame(
+        {
+            "variant": ["1:1:A:G", "1:2:C:T", "1:3:C:T"],
+            "gene": ["G", "H", "I"],
+            "beta": beta,
+            "se": [0.01, 0.02, 0.03],
+            "score": np.array([1, 2, 3], dtype=np.int32),
+            "flag": [True, False, False],
+        }
+    )
+    if n_chunks > 1:
+        variant_df = pl.concat(variant_df.iter_slices(1), rechunk=False)
+    assert variant_df["beta"].n_chunks() == n_chunks
+    dataset = Dataset(
+        variant_df,
+        gene_df=pl.DataFrame({"gene": ["I", "G"], "x": [1, 2]}),
+        beta_col="beta",
+        se_col="se",
+        sample_size=100.0,
+    )
+    beta[:] = 9.0
+    assert dataset.genes == ["G", "I"]
+    assert dataset.variant_df()["variant"].to_list() == ["1:1:A:G", "1:3:C:T"]
+    np.testing.assert_array_equal(dataset.beta, [0.1, 0.3])
+    np.testing.assert_array_equal(dataset.variant_values("score"), [1.0, 3.0])
+    np.testing.assert_array_equal(dataset.variant_values("flag"), [1.0, 0.0])
+    np.testing.assert_array_equal(dataset.gene_values("x"), [2.0, 1.0])
+
+
 def test_polars_frames_are_independent_snapshots(synthetic_dataset):
     expected_variant = synthetic_dataset.variant_values("score").copy()
     expected_gene = synthetic_dataset.gene_values("constraint_low").copy()
@@ -739,6 +772,25 @@ def test_a_dataset_on_few_genes_unpacks_only_their_blocks(
     np.testing.assert_array_equal(
         part.load_ldm(gene).toarray(), synthetic_dataset.load_ldm(gene).toarray()
     )
+
+
+def test_a_few_genes_scaled_ld_unpacks_only_their_blocks(test_dataset):
+    """It is the same as from the whole panel, for any genes in any order."""
+    whole, few = (test_dataset.with_ldm(test_dataset.ldm_source) for _ in range(2))
+    copy = few.with_variant_columns({"BETA": 2 * few.beta})
+    whole._panel_blocks()
+    scale = np.random.default_rng(3).uniform(0.5, 2.0, size=few.n_variants)
+    for genes in (few.genes[7:4:-2], few.genes[:1], []):
+        for dataset in (few, copy):
+            pairs = zip(
+                dataset._scaled_ldms(genes, scale),
+                whole._scaled_ldms(genes, scale),
+                strict=True,
+            )
+            for got, expected in pairs:
+                np.testing.assert_array_equal(got.toarray(), expected.toarray())
+        assert not few._blocks
+        assert list(few._few_blocks) == list(copy._few_blocks) == [tuple(genes)]
 
 
 def test_the_cached_panel_is_let_go_before_another_is_unpacked(
