@@ -345,36 +345,25 @@ std::vector<int> int64_vector(const nb::dict& d, const char* key) {
   return to_ints(exact<Ints>(d[key], key));
 }
 
-// One kernel's pairs and outputs over the CovarData's genes, with its listed
-// runs checked to hold variants of their gene.
+// One kernel's pairs and outputs over the CovarData's genes.
 kasm::CovarKernel covar_kernel(const nb::dict& k, const kasm::CovarData& data) {
   const std::size_t genes = static_cast<std::size_t>(data.n_genes);
   const std::size_t rows = static_cast<std::size_t>(data.n_rows);
   kasm::CovarKernel kernel;
   kernel.with_indep = nb::cast<bool>(k["with_indep"]);
-  kernel.group = sized<Ints>(k, "group", rows, false);
-  kernel.position = sized<Doubles>(k, "position", rows, false);
-  kernel.low = sized<Doubles>(k, "low", genes, false);
-  kernel.high = sized<Doubles>(k, "high", rows, false);
+  kernel.listed_only = nb::cast<bool>(k["listed_only"]);
   kernel.support = sized<Bools>(k, "support", rows, false);
-  kernel.listed_only = sized<Bools>(k, "listed_only", genes, false);
-  kernel.listed_ptr = sized<Ints>(k, "listed_ptr", rows + 1, false);
-  Int32s start = exact<Int32s>(k["listed_start"], "listed_start");
-  Int32s stop = exact<Int32s>(k["listed_stop"], "listed_stop");
-  kernel.listed_start = start.data();
-  kernel.listed_stop = stop.data();
-  if (kernel.listed_ptr[0] != 0 || start.size() != stop.size() ||
-      kernel.listed_ptr[rows] != static_cast<std::int64_t>(start.size()))
-    throw std::invalid_argument("invalid covar kernel runs");
-  for (std::size_t i = 0; i < rows; ++i)
-    if (kernel.listed_ptr[i + 1] < kernel.listed_ptr[i])
-      throw std::invalid_argument("invalid covar kernel runs");
-  for (std::size_t g = 0; g < genes; ++g) {
-    const std::int64_t off = data.gene_offset[g], end = data.gene_offset[g + 1];
-    for (std::int64_t t = kernel.listed_ptr[off]; t < kernel.listed_ptr[end]; ++t)
-      if (start.data()[t] < 0 || stop.data()[t] <= start.data()[t] || stop.data()[t] > end - off)
-        throw std::invalid_argument("invalid covar kernel runs");
+  if (!kernel.listed_only) {
+    kernel.group = sized<Ints>(k, "group", rows, false);
+    kernel.position = sized<Doubles>(k, "position", rows, false);
+    kernel.low = nb::cast<double>(k["low"]);
+    kernel.high = sized<Doubles>(k, "high", rows, false);
   }
+  kernel.listed_ptr = sized<Ints>(k, "listed_ptr", rows + 1, false);
+  bool ok = kernel.listed_ptr[0] == 0;
+  for (std::size_t i = 0; i < rows; ++i) ok = ok && kernel.listed_ptr[i] <= kernel.listed_ptr[i + 1];
+  if (!ok) throw std::invalid_argument("invalid covar kernel rows");
+  kernel.listed = sized<Int32s>(k, "listed", kernel.listed_ptr[rows], false);
   const std::size_t added = kernel.with_indep ? 2 : 1, width = data.n_base + added;
   kernel.pair_trace = sized<Writable>(k, "pair_trace", genes * added * width, false);
   kernel.trace = sized<Writable>(k, "trace", genes * added, false);

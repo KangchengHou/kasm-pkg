@@ -18,19 +18,18 @@ namespace kasm {
 // One covar kernel over the genes of a CovarData, and its gene-major outputs.
 struct CovarKernel {
   bool with_indep = false;  // add the diagonal kernel of the variants K pairs
-  // Two variants of a gene that share a group (a code, negative for none) pair
-  // when their positions p <= q have low <= q - p < high, with high taken at p,
-  // unless the pair is listed. In a gene with listed_only, the listed pairs
-  // are the kernel. Members of a group must be in the support.
-  const int64_t* group = nullptr;       // n_rows
-  const double* position = nullptr;     // n_rows
-  const double* low = nullptr;          // n_genes
+  bool listed_only = false;  // the listed pairs are the kernel
+  // Otherwise two variants of a gene that share a group (a code, negative for
+  // none) pair when their positions p <= q have low <= q - p < high, with high
+  // taken at p, unless the pair is listed. Members of a group must be in the
+  // support.
+  const int64_t* group = nullptr;    // n_rows
+  const double* position = nullptr;  // n_rows
+  double low = 0.0;
   const double* high = nullptr;         // n_rows
   const bool* support = nullptr;        // n_rows
-  const bool* listed_only = nullptr;    // n_genes
   const int64_t* listed_ptr = nullptr;  // n_rows + 1: each variant's listed
-  const int32_t* listed_start = nullptr;  // partners, as runs [start, stop)
-  const int32_t* listed_stop = nullptr;   // within the gene
+  const int32_t* listed = nullptr;      // partners, ascending rows of the data
   // n_added = 1 + with_indep rows (the diagonal kernel first, K last) and
   // width = n_base + n_added columns.
   double* pair_trace = nullptr;   // n_added x width

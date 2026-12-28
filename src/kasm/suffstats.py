@@ -1413,7 +1413,7 @@ def _covar_suffstats(model, beta_tilde):
         raise ValueError(
             "extra_covar_kernel_fun cannot be combined with within_gene_group_col"
         )
-    from kasm.covar import _NAMES_CHANGED, _covar_kernels, _kernel_error
+    from kasm.covar import _covar_kernels, _kernel_rows
 
     dataset, layout = model.dataset, model.layout
     index = KernelIndex.from_layout(layout)
@@ -1438,32 +1438,30 @@ def _covar_suffstats(model, beta_tilde):
     gene_offset = np.asarray(
         [0, *(dataset.gene_slice(gene).stop for gene in genes)], dtype=np.int64
     )
-    covar_arrays, groups = {}, {}
+    kernels = _covar_kernels(model)
+    covar_arrays, groups, support = {}, {}, {}
+    for name, (group, _) in kernels.items():
+        options = model.options.kernel_groups[group]
+        groups[name] = group
+        support[group] = dataset.variant_values(options["independent_col"]).astype(bool)
+        added = 1 + options["extra_covar_with_indep"]
+        width = n_base + added
+        covar_arrays[name] = {
+            "pair_trace": np.empty((n_genes, added, width)),
+            "trace": np.empty((n_genes, added)),
+            "quadform": np.empty((n_genes, added)),
+            "numerator_weights": np.empty((n_genes, width)),
+            "denominator_weights": np.empty((n_genes, width)),
+            "pair_counts": np.empty(n_genes, dtype=np.int64),
+            "eligible": np.empty(n_genes, dtype=np.uint8),
+        }
     for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
         rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
-        offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
-        kernels = _covar_kernels(model, genes[g0:g1], offset)
-        if not covar_arrays:
-            for name, (group, _) in kernels.items():
-                groups[name] = group
-                added = 1 + model.options.kernel_groups[group]["extra_covar_with_indep"]
-                width = n_base + added
-                covar_arrays[name] = {
-                    "pair_trace": np.empty((n_genes, added, width)),
-                    "trace": np.empty((n_genes, added)),
-                    "quadform": np.empty((n_genes, added)),
-                    "numerator_weights": np.empty((n_genes, width)),
-                    "denominator_weights": np.empty((n_genes, width)),
-                    "pair_counts": np.empty(n_genes, dtype=np.int64),
-                    "eligible": np.empty(n_genes, dtype=np.uint8),
-                }
-        elif list(kernels) != list(covar_arrays):
-            raise ValueError(_NAMES_CHANGED)
         problem = _core.covar_moments(
             dict(
                 _sweep_ld(blocks, g0, g1, rows),
                 **positions,
-                gene_offset=offset,
+                gene_offset=gene_offset[g0 : g1 + 1] - gene_offset[g0],
                 scale=np.ascontiguousarray(scale[rows]),
                 beta=np.ascontiguousarray(beta_tilde[rows]),
                 burden=model._design(layout.burden_indices, None, rows).T,
@@ -1471,17 +1469,20 @@ def _covar_suffstats(model, beta_tilde):
                 n_base=n_base,
                 kernels=[
                     dict(
-                        pairs,
+                        _kernel_rows(kernel, rows),
+                        support=support[group][rows],
                         with_indep=covar_arrays[name]["trace"].shape[1] == 2,
                         **{key: out[g0:g1] for key, out in covar_arrays[name].items()},
                     )
-                    for name, (_, pairs) in kernels.items()
+                    for name, (group, kernel) in kernels.items()
                 ],
             )
         )
         if problem:
             kernel, gene, text = problem
-            raise _kernel_error(list(kernels)[kernel], genes[g0 + gene], text)
+            raise ValueError(
+                f"covar kernel {list(kernels)[kernel]!r} for {genes[g0 + gene]!r} {text}"
+            )
     for out in covar_arrays.values():
         out["eligible"] = out["eligible"].astype(bool)
     return covar_arrays, groups

@@ -701,19 +701,21 @@ replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
 
 A covar kernel selects variant pairs; fitting it measures whether those pairs
 share effects. Define covar kernels inside a kernel group with a module-level
-function that takes one gene's variant table and returns a mapping of names to
-binary, symmetric, zero-diagonal matrices, one row and column per variant:
-Boolean NumPy arrays or SciPy sparse matrices, or the arrays
-[below](#kernels-from-arrays). A kernel that fails a check raises an error
-naming its gene.
+function that takes the variant table of the whole dataset and returns a mapping
+of names to kernels. A kernel is a [dictionary of arrays](#kernels-from-arrays)
+or a [sparse matrix](#kernels-from-matrices), with an entry or a row for every
+variant of the table; only variants of the same gene pair.
 
 ```python
-def near_pairs(gene_variant_df):
+def near_pairs(variant_df):
+    everyone = np.ones(len(variant_df), dtype=bool)
     position = (
-        gene_variant_df["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
+        variant_df["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
     )
-    distance = np.abs(position[:, None] - position)
-    return {"near": (distance > 0) & (distance < 45), "far": distance >= 45}
+    return {
+        "near": {"groups": everyone, "position": position, "low": 1, "high": 45},
+        "far": {"groups": everyone, "position": position, "low": 45},
+    }
 
 
 covar_group = {
@@ -769,17 +771,15 @@ _, covar_without_indep = kasm.fit_random_effects(
 
 ### Kernels from arrays
 
-A matrix over a gene's variants takes time and memory with the square of their
-number. When classes and distances define the pairs, the function can return a
-dictionary of arrays in place of the matrix, which is many times faster over
-the whole exome:
+Arrays describe pairs that classes and distances define, in time and memory that
+grow with the number of variants and not of pairs:
 
 ```python
-def class_and_distance_pairs(gene_variant_df):
-    missense = (gene_variant_df["variant_class"] == "missense").to_numpy()
-    high = (gene_variant_df["am.pathogenicity"] > 0.564).to_numpy()
+def class_and_distance_pairs(variant_df):
+    missense = (variant_df["variant_class"] == "missense").to_numpy()
+    high = (variant_df["am.pathogenicity"] > 0.564).to_numpy()
     position = (
-        gene_variant_df["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
+        variant_df["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
     )
     return {
         "high_high": {"groups": missense & high},
@@ -795,8 +795,8 @@ array_covar_model = kasm.Model(
 ).compute_suffstats()
 ```
 
-A dictionary pairs every two variants that share a group and whose positions
-differ by at least `low` and less than `high`:
+A dictionary pairs every two variants of a gene that share a group and whose
+positions differ by at least `low` and less than `high`:
 
 1. `groups`: one integer code per variant, negative for none, or a Boolean
    array for a single group.
@@ -805,9 +805,40 @@ differ by at least `low` and less than `high`:
 3. `low` (default 0) and `high` (default infinity). `high` can also be one
    number per variant, taken at the variant of the pair with the smaller
    position; `position + high` must then not decrease with position in a group.
-4. `exclude`: a matrix of pairs to leave out, all of which the arrays pair.
+4. `exclude`: a sparse matrix of pairs to leave out, all of which the arrays
+   pair.
 
-One function can return matrices for some kernels and arrays for others.
+### Kernels from matrices
+
+Pairs that no rule of classes and distances gives, such as residues in contact
+in a protein's structure, can be a SciPy sparse matrix: binary, symmetric, with
+a zero diagonal, and with a row and a column per variant of the table:
+
+```python
+from scipy import sparse
+
+CONTACTS = [
+    ("4:11399542:G:C", "4:11399774:G:A"),
+    ("4:11399549:C:T", "4:11399822:C:T"),
+]
+
+
+def contact_pairs(variant_df):
+    row = {variant: i for i, variant in enumerate(variant_df["variant"])}
+    left, right = np.array([(row[a], row[b]) for a, b in CONTACTS]).T
+    pairs = sparse.coo_array(
+        (np.ones(len(left)), (left, right)), shape=(len(row), len(row))
+    )
+    return {"contact": pairs + pairs.T}
+
+
+contact_group = covar_group | {"extra_covar_kernel_fun": contact_pairs}
+contact_model = kasm.Model(
+    dataset, kasm.KernelOptions(**grouped, kernel_groups={"missense": contact_group})
+).compute_suffstats()
+```
+
+One function can return arrays for some kernels and matrices for others.
 
 ### Concordance from an existing fit
 

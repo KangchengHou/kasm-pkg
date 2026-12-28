@@ -61,146 +61,100 @@ class CovarResult:
             )
 
 
-def _listed_runs(matrix, support):
-    """A gene's matrix of pairs as runs of consecutive columns: each row's number
-    of runs, and every run's first column and the column after its last."""
-    n = len(support)
-    if not sps.issparse(matrix):
-        matrix = np.asarray(matrix)
-    if matrix.shape != (n, n):
-        raise ValueError(f"has shape {matrix.shape}, expected {(n, n)}")
-    if sps.issparse(matrix):
-        matrix = sps.csr_matrix(matrix, copy=True)
+def _listed_pairs(matrix, n):
+    """A matrix of pairs of ``n`` variants as sorted sparse rows without zeros."""
+    if np.shape(matrix) != (n, n):
+        raise ValueError(f"has shape {np.shape(matrix)}, expected {(n, n)}")
+    matrix = sps.csr_matrix(matrix)
+    if not matrix.has_canonical_format or (matrix.data != 1).any():
+        matrix = matrix.copy()
         matrix.sum_duplicates()
-        listed = matrix.data != 0
-        if (matrix.data[listed] != 1).any():
+        matrix.eliminate_zeros()
+        if (matrix.data != 1).any():
             raise ValueError("must be binary")
-        row = np.repeat(np.arange(n), np.diff(matrix.indptr))[listed]
-        start = matrix.indices[listed].astype(np.int64)
-        code = row * n + start
-        diagonal = (row == start).any()
-        symmetric = np.array_equal(code, np.sort(start * n + row))
-        # A run starts where the entry before it is not its neighbour.
-        first = np.ones(len(code), dtype=bool)
-        first[1:] = (np.diff(code) != 1) | (np.diff(row) != 0)
-        stop = start[np.append(first[1:], True)[: len(code)]] + 1
-        row, start = row[first], start[first]
-    else:
-        pairs = matrix.astype(bool)
-        if matrix.dtype != bool and not np.array_equal(matrix, pairs):
-            raise ValueError("must be binary")
-        diagonal, symmetric = pairs.diagonal().any(), np.array_equal(pairs, pairs.T)
-        padded = np.zeros((n, n + 2), dtype=bool)
-        padded[:, 1:-1] = pairs
-        row, edge = np.divmod(np.flatnonzero(padded[:, 1:] != padded[:, :-1]), n + 1)
-        row, start, stop = row[::2], edge[::2], edge[1::2]
-    if diagonal:
-        raise ValueError("must have zero diagonal")
-    if not symmetric:
-        raise ValueError("must be symmetric")
-    if not support[row].all():
-        raise ValueError("has entries outside its kernel group support")
-    return np.bincount(row, minlength=n), start.astype(np.int32), stop.astype(np.int32)
+    return matrix
 
 
 _ARRAY_KEYS = {"groups", "position", "low", "high", "exclude"}
 
 
-def _store_kernel(out, g, rows, kernel):
-    """Store the kernel of the ``g``-th gene, whose variants are ``rows``, in the
-    arrays that ``_core.covar_moments`` takes. Raises ValueError with what is wrong
-    with the kernel."""
+def _checked_kernel(kernel, n):
+    """A caller's kernel of ``n`` variants: a matrix as its ``listed`` pairs, a
+    dictionary with every array, and its ``exclude`` as ``listed``. Raises ValueError
+    with what is wrong with the kernel."""
     if not isinstance(kernel, Mapping):
-        out["listed_only"][g], listed = True, kernel
-    elif "groups" not in kernel or not kernel.keys() <= _ARRAY_KEYS:
+        return {"listed": _listed_pairs(kernel, n)}
+    if "groups" not in kernel or not kernel.keys() <= _ARRAY_KEYS:
         raise ValueError(
             "must have groups, and may have position, low, high and exclude; it has "
             f"{sorted(kernel)}"
         )
-    else:
-        shape = (rows.stop - rows.start,)
-        groups = np.asarray(kernel["groups"])
-        position = np.asarray(kernel.get("position", out["position"][rows]))
-        high = np.asarray(kernel.get("high", np.inf))
-        if groups.dtype.kind not in "biu":
-            raise ValueError("must have integer or Boolean groups")
-        if not groups.shape == position.shape == shape or high.shape not in ((), shape):
-            raise ValueError(
-                "must have one group and position, and at most one high, per variant"
-            )
-        # A Boolean group is code 0 for its members, -1 for the others.
-        out["group"][rows] = groups.astype(np.int64) - (groups.dtype == bool)
-        out["position"][rows] = position
-        out["low"][g] = kernel.get("low", 0.0)
-        out["high"][rows] = high
-        listed = kernel.get("exclude")
-    if listed is not None:
-        count, start, stop = _listed_runs(listed, out["support"][rows])
-        out["listed_ptr"][rows.start + 1 : rows.stop + 1] = count
-        out["listed_start"].append(start)
-        out["listed_stop"].append(stop)
+    checked = {
+        "groups": np.asarray(kernel["groups"]),
+        "position": np.asarray(kernel.get("position", 0.0)),
+        "low": float(kernel.get("low", 0.0)),
+        "high": np.asarray(kernel.get("high", np.inf)),
+    }
+    if checked["groups"].dtype.kind not in "biu":
+        raise ValueError("must have integer or Boolean groups")
+    if checked["groups"].shape != (n,) or any(
+        checked[key].shape not in ((), (n,)) for key in ("position", "high")
+    ):
+        raise ValueError(
+            "must have one group and position, and at most one high, per variant"
+        )
+    if kernel.get("exclude") is not None:
+        checked["listed"] = _listed_pairs(kernel["exclude"], n)
+    return checked
 
 
-_NAMES_CHANGED = (
-    "extra_covar_kernel_fun must return the same kernel names in the same order for "
-    "every gene"
-)
-
-
-def _covar_kernels(model, genes, offset):
-    """Every covar kernel of consecutive genes from the caller's functions, by its
-    qualified name: its kernel group and its arrays over the genes' variants, of
-    which gene ``g`` has ``offset[g]:offset[g + 1]``."""
-    dataset, kernels = model.dataset, {}
-    n = int(offset[-1])
-    first = dataset.gene_slice(genes[0]).start
+def _covar_kernels(model):
+    """Every covar kernel from the caller's functions, checked, by its qualified
+    name, with its kernel group."""
+    frame, kernels = model.dataset.variant_df(), {}
     for group, function in model.options.extra_covar_kernel_functions():
-        column = model.options.kernel_groups[group]["independent_col"]
-        support = dataset.variant_values(column)[first : first + n].astype(bool)
-        named = {}
-        for g, gene in enumerate(genes):
-            produced = function(dataset.variant_df(gene))
-            if not isinstance(produced, Mapping) or not produced:
+        produced = function(frame)
+        if not isinstance(produced, Mapping) or not produced:
+            raise ValueError(
+                "extra_covar_kernel_fun must return a non-empty mapping of names to "
+                "kernels"
+            )
+        for name, kernel in produced.items():
+            if not isinstance(name, str) or not name or ":" in name:
                 raise ValueError(
-                    "extra_covar_kernel_fun must return a non-empty mapping of names "
-                    "to kernels"
+                    "covar kernel names must be non-empty and cannot contain ':'"
                 )
-            if named and list(produced) != list(named):
-                raise ValueError(_NAMES_CHANGED)
-            for name, kernel in produced.items():
-                if name not in named:
-                    if not isinstance(name, str) or not name or ":" in name:
-                        raise ValueError(
-                            "covar kernel names must be non-empty and cannot contain "
-                            "':'"
-                        )
-                    named[name] = dict(
-                        support=support,
-                        group=np.full(n, -1),
-                        position=np.zeros(n),
-                        low=np.zeros(len(genes)),
-                        high=np.full(n, np.inf),
-                        listed_only=np.zeros(len(genes), dtype=bool),
-                        listed_ptr=np.zeros(n + 1, dtype=np.int64),
-                        listed_start=[np.empty(0, dtype=np.int32)],
-                        listed_stop=[np.empty(0, dtype=np.int32)],
-                    )
-                try:
-                    _store_kernel(
-                        named[name], g, slice(offset[g], offset[g + 1]), kernel
-                    )
-                except ValueError as error:
-                    raise _kernel_error(f"{group}:{name}", gene, error) from None
-        for name, out in named.items():
-            for key in ("listed_start", "listed_stop"):
-                out[key] = np.concatenate(out[key])
-            np.cumsum(out["listed_ptr"], out=out["listed_ptr"])
-            kernels[f"{group}:{name}"] = group, out
+            name = f"{group}:{name}"
+            try:
+                kernels[name] = group, _checked_kernel(kernel, len(frame))
+            except ValueError as error:
+                raise ValueError(f"covar kernel {name!r} {error}") from None
     return kernels
 
 
-def _kernel_error(name, gene, problem):
-    return ValueError(f"covar kernel {name!r} for {gene!r} {problem}")
+def _kernel_rows(kernel, rows):
+    """The arrays that ``_core.covar_moments`` takes of a checked kernel, for the
+    variants ``rows`` of some genes."""
+    n = rows.stop - rows.start
+    out = {"listed_only": "groups" not in kernel}
+    if "groups" in kernel:
+        groups = kernel["groups"][rows]
+        # A Boolean group is code 0 for its members, -1 for the others.
+        out["group"] = groups.astype(np.int64) - (groups.dtype == bool)
+        out["low"] = kernel["low"]
+        for key in ("position", "high"):
+            out[key] = np.broadcast_to(kernel[key], len(kernel["groups"]))[rows].astype(
+                float, order="C"
+            )
+    if "listed" in kernel:
+        listed = kernel["listed"]
+        ptr = listed.indptr[rows.start : rows.stop + 1].astype(np.int64)
+        out["listed"] = (listed.indices[ptr[0] : ptr[-1]] - rows.start).astype(np.int32)
+        out["listed_ptr"] = ptr - ptr[0]
+    else:
+        out["listed"] = np.empty(0, dtype=np.int32)
+        out["listed_ptr"] = np.zeros(n + 1, dtype=np.int64)
+    return out
 
 
 # ---------------------------------------------------------------------------
