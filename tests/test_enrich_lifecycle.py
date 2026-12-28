@@ -315,3 +315,101 @@ def test_single_explicit_group_enrichment_needs_no_independent_column(model):
     fit, info = kasm.fit_random_effects(grouped, extra_enrich_col="binary")
     assert tuple(fit.kernel_group_names) == ("target",)
     assert np.isfinite(info.annot_hsq)
+
+
+def _model_with_annotation(monkeypatch, model, name, values):
+    """A MAF-split model with ``constant`` and ``base``, and an enrichment column."""
+    from dataclasses import replace
+
+    dataset = kasm.Dataset(
+        model.dataset.variant_df().with_columns(pl.Series(name, values)),
+        beta_col="beta",
+        se_col="se",
+        sample_size=10000,
+    )
+    inject_ld(monkeypatch, dataset, model.dataset.load_ldm)
+    return kasm.Model(
+        dataset,
+        replace(
+            model.options,
+            burden_cols=["constant", "base"],
+            maf_col="af",
+            maf_bins={"low": (0, 0.01), "high": (0.01, 1)},
+            burden_by_maf=True,
+        ),
+    ).compute_suffstats(extra_enrich_cols=[name])
+
+
+def test_collinear_enrichment_kernels_are_dropped(model, monkeypatch, tmp_path, caplog):
+    """An annotation of whole genes makes its kernels equal its cross kernels with
+    ``constant``. Either of a pair spans the same covariance, so the enrichment
+    does not depend on which one is dropped."""
+    from kasm.enrichment import _random_enrich_result
+    from kasm.random_effects import _drop_collinear, _fit_random_effects
+    from kasm.suffstats import _select_jk_extension
+
+    whole = np.isin(model.dataset.variant_df()["gene"], ["G00", "G03", "G07"])
+    model = _model_with_annotation(monkeypatch, model, "whole", whole.astype(float))
+    options = {"exclude_genes": [], "n_jk_blocks": 4, "extra_enrich_col": "whole"}
+    fit, info = kasm.fit_random_effects(model, **options)
+    dropped = np.isin(fit.kernel_labels, info.dropped_kernels)
+    assert dropped.any()
+    assert all("constant" in label for label in info.dropped_kernels)
+    assert "event=enrich_kernels_dropped annotation=whole" in caplog.text
+    assert (fit.kernel_coef[dropped] == 0).all()
+    assert (fit.kernel_coef_jk[:, dropped] == 0).all()
+    assert (fit.kernel_coef_jk[:, ~dropped] != 0).any(axis=0).all()
+    assert np.isfinite([info.enrichment(), info.enrichment_se()]).all()
+    info.save(tmp_path / "enrichment.npz")
+    loaded = kasm.EnrichResult.load(tmp_path / "enrichment.npz")
+    assert loaded.dropped_kernels == info.dropped_kernels
+    _, fixed = kasm.fit_random_effects(
+        model, init_gene_coef=fit.gene_coef_dict, fix_gene_coef=True, **options
+    )
+    assert fixed.dropped_kernels == info.dropped_kernels
+
+    # Drop the annotation's own kernels instead.
+    jk = model.jk_suffstats
+    extension = jk.burden_extensions["whole"]
+    ids = extension.layout.kernel_ids
+    crosses_first = sorted(
+        extension.new_indices, key=lambda i: "constant" not in (ids[i].col, ids[i].col2)
+    )
+    selected = _select_jk_extension(jk, extension)
+    others = _drop_collinear(selected, crosses_first)
+    assert others and set(others) != set(info.dropped_kernels)
+    other = _random_enrich_result(
+        dict(vars(extension.payload), annotation="whole", total_het=jk.total_het),
+        _fit_random_effects(selected)["model"],
+    )
+    np.testing.assert_allclose(other.enrichment(), info.enrichment(), rtol=1e-6)
+    np.testing.assert_allclose(other.annot_hsq_jk, info.annot_hsq_jk, rtol=1e-6)
+
+
+def test_kernels_that_one_block_tells_apart_are_dropped_from_every_fit(
+    model, monkeypatch
+):
+    # Only G11, in the last block, has variants off the annotation, so without
+    # that block the annotation is one of whole genes.
+    genes = model.dataset.variant_df()["gene"].to_numpy()
+    whole = np.isin(genes, ["G00", "G03", "G07"])
+    partial = whole | ((genes == "G11") & (np.arange(len(genes)) % 8 < 4))
+    dropped = []
+    for values in (whole, partial):
+        annotated = _model_with_annotation(
+            monkeypatch, model, "annotation", values.astype(float)
+        )
+        fit, info = kasm.fit_random_effects(
+            annotated, exclude_genes=[], n_jk_blocks=4, extra_enrich_col="annotation"
+        )
+        dropped.append(info.dropped_kernels)
+        assert np.isfinite([info.enrichment(), info.enrichment_se()]).all()
+    assert dropped[0] == dropped[1] != ()
+
+
+def test_collinear_baseline_kernels_still_raise(model, monkeypatch):
+    whole = np.isin(model.dataset.variant_df()["gene"], ["G00", "G03", "G07"])
+    model = _model_with_annotation(monkeypatch, model, "whole", whole.astype(float))
+    baseline = model.with_burden_extension("whole")
+    with pytest.raises(np.linalg.LinAlgError, match="rank deficient"):
+        kasm.fit_random_effects(baseline, exclude_genes=[], n_jk_blocks=4)

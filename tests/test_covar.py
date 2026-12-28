@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from types import SimpleNamespace
 
 import numpy as np
@@ -57,6 +58,10 @@ def unsupported_group_covar_kernels(frame):
     return {"outside": sparse.csr_matrix(covar_kernel)}
 
 
+def unsupported_group_array_kernels(frame):
+    return {"outside": {"groups": np.ones(len(frame), dtype=bool)}}
+
+
 def class_a_near_covar_kernels(frame):
     selected = frame["is_a"].to_numpy().astype(bool)
     index = np.arange(len(frame))
@@ -73,7 +78,14 @@ def empty_covar_kernels(frame):
     return {"empty": sparse.csr_matrix((len(frame), len(frame)), dtype=float)}
 
 
-def _covar_model(dataset, *, maf_scaled=False):
+def _covar_model(
+    dataset,
+    *,
+    maf_scaled=False,
+    burden_cols=("constant", "score"),
+    kernel_fun=distance_covar_kernels,
+    with_indep=False,
+):
     frame = dataset.variant_df().with_columns(
         (pl.col("gene").cum_count().over("gene") - 1)
         .cast(pl.Float64)
@@ -94,9 +106,10 @@ def _covar_model(dataset, *, maf_scaled=False):
             burden_by_maf=False,
             kernel_groups={
                 "all": {
-                    "burden_cols": ["constant", "score"],
+                    "burden_cols": list(burden_cols),
                     "independent_col": "constant",
-                    "extra_covar_kernel_fun": distance_covar_kernels,
+                    "extra_covar_kernel_fun": kernel_fun,
+                    "extra_covar_with_indep": with_indep,
                 }
             },
             variant_variance_from_maf=maf_scaled,
@@ -121,16 +134,26 @@ def _base_dense_kernels(model, gene):
     return kernels
 
 
+# Three burden columns give several cross kernels, whose positions are
+# strided in the kernel index.
+@pytest.mark.parametrize("with_indep", [False, True])
+@pytest.mark.parametrize(
+    "burden_cols",
+    [("constant", "score"), ("constant", "score", "position_coordinate")],
+)
 def test_covar_statistics_match_dense_matrix_oracles(
-    synthetic_dataset,
+    synthetic_dataset, burden_cols, with_indep
 ):
-    model = _covar_model(synthetic_dataset)
+    model = _covar_model(
+        synthetic_dataset, burden_cols=burden_cols, with_indep=with_indep
+    )
     model.compute_suffstats()
     covar = model.suffstats.covar_extensions
+    n_base, added = model.n_kernels, 2 if with_indep else 1
 
     assert tuple(covar) == ("all:near", "all:far")
     assert all(
-        extension.pair_trace.shape == (model.dataset.n_genes, 1, model.n_kernels + 1)
+        extension.pair_trace.shape == (model.dataset.n_genes, added, n_base + added)
         for extension in covar.values()
     )
 
@@ -146,27 +169,29 @@ def test_covar_statistics_match_dense_matrix_oracles(
         covar_kernels = distance_covar_kernels(model.dataset.variant_df()[rows])
         for covar_kernel_index, name in enumerate(covar):
             kernel = covar_kernels[name.removeprefix("all:")].toarray()
-            assert covar[name].trace[gene_index, 0] == pytest.approx(
-                np.trace(kernel @ residual)
-            )
-            assert covar[name].quadform[gene_index, 0] == pytest.approx(
-                beta_tilde @ kernel @ beta_tilde
-            )
-            assert covar[name].pair_trace[gene_index, 0, -1] == pytest.approx(
-                np.trace(kernel @ residual @ kernel @ residual)
-            )
-            expected_cross = np.array(
-                [
-                    np.trace(base_kernel @ residual @ kernel @ residual)
-                    for base_kernel in base
-                ]
-            )
-            np.testing.assert_allclose(
-                covar[name].pair_trace[gene_index, 0, :-1],
-                expected_cross,
-                rtol=1e-9,
-                atol=1e-24,
-            )
+            # The added kernels in order: the paired variants' diagonal, then K.
+            added_kernels = [kernel]
+            if with_indep:
+                added_kernels.insert(0, np.diag((kernel.sum(axis=1) > 0) * 1.0))
+            for row, added_kernel in enumerate(added_kernels):
+                assert covar[name].trace[gene_index, row] == pytest.approx(
+                    np.trace(added_kernel @ residual)
+                )
+                assert covar[name].quadform[gene_index, row] == pytest.approx(
+                    beta_tilde @ added_kernel @ beta_tilde
+                )
+                expected = np.array(
+                    [
+                        np.trace(other @ residual @ added_kernel @ residual)
+                        for other in (*base, *added_kernels)
+                    ]
+                )
+                np.testing.assert_allclose(
+                    covar[name].pair_trace[gene_index, row],
+                    expected,
+                    rtol=1e-9,
+                    atol=1e-24,
+                )
 
 
 def test_random_suffstats_never_materialize_dense_ld(
@@ -191,11 +216,419 @@ def test_random_suffstats_never_materialize_dense_ld(
     )
 
 
-def test_covariance_kernels_must_be_binary():
-    weighted = sparse.csr_matrix([[0.0, 0.5], [0.5, 0.0]])
+def _covar_payload(model):
+    return {
+        name: (
+            extension.trace,
+            extension.quadform,
+            extension.pair_trace,
+            extension.payload.numerator_weights,
+            extension.payload.denominator_weights,
+            extension.payload.n_genes,
+            extension.payload.n_pairs,
+        )
+        for name, extension in model.suffstats.covar_extensions.items()
+    }
 
-    with pytest.raises(ValueError, match="must be binary"):
-        kasm.covar._validate_covar_kernel(weighted, 2, "weighted", "g")
+
+def _split_entries(matrix):
+    """The same kernel as CSR with every entry stored twice as halves, in
+    descending column order."""
+    matrix = sparse.csr_matrix(matrix)
+    indices = np.concatenate(
+        [
+            np.repeat(matrix.indices[start:stop][::-1], 2)
+            for start, stop in zip(matrix.indptr[:-1], matrix.indptr[1:])
+        ]
+    )
+    indptr = np.r_[0, np.cumsum(2 * np.diff(matrix.indptr))]
+    return sparse.csr_matrix(
+        (np.full(len(indices), 0.5), indices, indptr), shape=matrix.shape
+    )
+
+
+FAR_LAYOUTS = {
+    "GENE_A": sparse.coo_matrix,
+    "GENE_B": lambda kernel: kernel.toarray().astype(bool),
+    "GENE_C": sparse.csc_array,
+    "GENE_D": sparse.csr_array,
+    "GENE_E": sparse.coo_array,
+}
+
+
+def mixed_layout_covar_kernels(frame):
+    kernels, gene = distance_covar_kernels(frame), frame["gene"][0]
+    near = _split_entries(kernels["near"])
+    if gene in ("GENE_B", "GENE_D"):
+        position = frame["position_coordinate"].to_numpy()
+        everyone = np.ones(len(frame), dtype=bool)
+        near = {"groups": everyone, "position": position, "low": 0.5, "high": 1.5}
+    return {"near": near, "far": FAR_LAYOUTS[gene](kernels["far"])}
+
+
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 3, 7])
+def test_covar_kernels_in_any_layout_give_the_same_statistics(
+    synthetic_dataset, monkeypatch, sweep_variants
+):
+    from kasm import suffstats
+
+    reference = _covar_model(synthetic_dataset)
+    reference.compute_suffstats()
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = _covar_model(synthetic_dataset, kernel_fun=mixed_layout_covar_kernels)
+    model.compute_suffstats()
+    expected = _covar_payload(reference)
+    for name, arrays in _covar_payload(model).items():
+        for value, reference_value in zip(arrays, expected[name], strict=True):
+            np.testing.assert_array_equal(value, reference_value)
+
+
+def _adjacent_pairs(n, value=1.0):
+    left = np.arange(n - 1)
+    return sparse.csr_matrix(
+        (
+            np.full(2 * (n - 1), value),
+            (np.r_[left, left + 1], np.r_[left + 1, left]),
+        ),
+        shape=(n, n),
+    )
+
+
+def gene_d_defect_kernels(frame, *, defect):
+    n = len(frame)
+    if frame["gene"][0] != "GENE_D":
+        return {"k": _adjacent_pairs(n)}
+    defects = {
+        "shape": lambda: sparse.csr_matrix((n + 1, n + 1)),
+        "nan": lambda: _adjacent_pairs(n, np.nan),
+        "negative": lambda: _adjacent_pairs(n, -1.0),
+        "weighted": lambda: _adjacent_pairs(n, 0.5),
+        "diagonal": lambda: sparse.identity(n, format="csr"),
+        "one_sided": lambda: sparse.triu(_adjacent_pairs(n)),
+        # SciPy accepts a column index past the matrix without a full check.
+        "past_gene": lambda: sparse.csr_matrix(
+            (np.ones(1), np.array([n]), np.r_[0, np.ones(n, dtype=int)]),
+            shape=(n, n),
+        ),
+    }
+    return {"k": defects[defect]()}
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("shape", "has shape"),
+        ("nan", "must be binary"),
+        ("negative", "must be binary"),
+        ("weighted", "must be binary"),
+        ("diagonal", "must have zero diagonal"),
+        ("one_sided", "must be symmetric"),
+        ("past_gene", "must be symmetric"),
+    ],
+)
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 7])
+def test_covar_kernel_checks_name_the_offending_gene(
+    synthetic_dataset_no_ld, monkeypatch, defect, message, sweep_variants
+):
+    from kasm import suffstats
+
+    # Seven variants per chunk place GENE_D second in a later chunk.
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": functools.partial(
+                        gene_d_defect_kernels, defect=defect
+                    ),
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match=f"covar kernel 'all:k' for 'GENE_D' {message}"
+    ):
+        model.compute_suffstats()
+
+
+def real_covar_kernels(frame, *, listed):
+    """Kernels of few and of nearly all pairs, some empty in some genes."""
+    position = frame["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
+    close = np.abs(position[:, None] - position) < 30
+    missense = frame["variant_class"].to_numpy() == "missense"
+    high = missense & (frame["am.pathogenicity"].to_numpy() > 0.564)
+    kernels = {
+        "close": close,
+        "far": ~close,
+        "high_high": np.outer(high, high),
+        "high_low": np.outer(missense, missense) & (high[:, None] != high),
+    }
+    for pairs in kernels.values():
+        np.fill_diagonal(pairs, False)
+    if listed:
+        kernels = {
+            name: sparse.csr_matrix(pairs, dtype=float)
+            for name, pairs in kernels.items()
+        }
+    return kernels
+
+
+@pytest.mark.parametrize("with_indep", [False, True])
+def test_covar_statistics_on_real_ld_match_dense_matrix_oracles(
+    oracle_dataset, with_indep
+):
+    payloads = []
+    for listed in (False, True):
+        model = kasm.Model(
+            oracle_dataset,
+            kasm.KernelOptions(
+                maf_col="AF",
+                burden_by_maf=False,
+                kernel_groups={
+                    "all": {
+                        "burden_cols": ["constant"],
+                        "independent_col": "constant",
+                        "extra_covar_kernel_fun": functools.partial(
+                            real_covar_kernels, listed=listed
+                        ),
+                        "extra_covar_with_indep": with_indep,
+                    }
+                },
+            ),
+        )
+        model.compute_suffstats()
+        payloads.append(_covar_payload(model))
+    for name, arrays in payloads[0].items():
+        for value, listed_value in zip(arrays, payloads[1][name], strict=True):
+            np.testing.assert_array_equal(value, listed_value)
+
+    dataset = model.dataset
+    names = list(payloads[0])
+    expected = {name: ([], [], []) for name in names}
+    for gene in dataset.genes:
+        rows = dataset.gene_slice(gene)
+        beta_tilde = dataset.beta[rows] / (dataset.se[rows] ** 2 * dataset.sample_size)
+        residual = dataset.load_ldm(gene).scale(model.variant_scale(gene)).toarray()
+        base = [
+            residual @ kernel @ residual for kernel in _base_dense_kernels(model, gene)
+        ]
+        kernels = real_covar_kernels(dataset.variant_df(gene), listed=False)
+        for name in names:
+            kernel = kernels[name.removeprefix("all:")].astype(float)
+            added_kernels = [kernel]
+            if with_indep:
+                added_kernels.insert(0, np.diag((kernel.sum(axis=1) > 0) * 1.0))
+            sandwiches = base + [residual @ other @ residual for other in added_kernels]
+            trace, quadform, pair_trace = expected[name]
+            trace.append([np.sum(kernel * residual) for kernel in added_kernels])
+            quadform.append(
+                [beta_tilde @ kernel @ beta_tilde for kernel in added_kernels]
+            )
+            pair_trace.append(
+                [[np.sum(k * other) for other in sandwiches] for k in added_kernels]
+            )
+    for name in names:
+        for value, reference in zip(payloads[0][name][:3], expected[name], strict=True):
+            reference = np.asarray(reference)
+            # Each gene's values to 1e-10 of their column's size over the genes.
+            scale = np.abs(reference).max(axis=0, keepdims=True)
+            np.testing.assert_allclose(value / scale, reference / scale, atol=1e-10)
+
+
+def _pairs_of_arrays(kernel):
+    """The matrix that a dictionary of arrays stands for, by its definition."""
+    groups = np.asarray(kernel["groups"])
+    n = len(groups)
+    member = groups if groups.dtype == bool else groups >= 0
+    position = np.asarray(kernel.get("position", np.zeros(n)), dtype=float)
+    ahead = position - position[:, None]
+    high = np.broadcast_to(kernel.get("high", np.inf), n)[:, None]
+    within = (ahead >= kernel.get("low", 0)) & (ahead < high)
+    pairs = np.where(
+        ahead > 0, within, np.where(ahead < 0, within.T, within & within.T)
+    )
+    pairs &= (groups[:, None] == groups) & member[:, None] & member
+    np.fill_diagonal(pairs, False)
+    if "exclude" in kernel:
+        excluded = sparse.csr_matrix(kernel["exclude"]).toarray() != 0
+        assert not (excluded & ~pairs).any()
+        pairs &= ~excluded
+    return pairs
+
+
+def array_covar_kernels(frame, *, matrices):
+    """Kernels of classes and distances as arrays, or as the matrices they stand
+    for."""
+    n = len(frame)
+    position = frame["variant"].str.split(":").list.get(1).cast(pl.Int64).to_numpy()
+    missense = frame["variant_class"].to_numpy() == "missense"
+    exon = np.where(missense, 7 * frame["cds_exon"].cast(pl.Int64).to_numpy() + 3, -1)
+    # Some genes have no high missense variant, so high_other pairs nothing.
+    high = frame["am.pathogenicity"].to_numpy() > 0.564
+    everyone = np.ones(n, dtype=bool)
+    close = _pairs_of_arrays({"groups": everyone, "position": position, "high": 30})
+    # The first variant loses every pair, so it pairs with nothing.
+    close[0] = close[:, 0] = True
+    close[0, 0] = False
+    reach = np.maximum(position.max() - position - 200.0, 0)
+    kernels = {
+        "all": {"groups": everyone},
+        "nobody": {"groups": ~everyone},
+        "exon": {"groups": pl.Series(exon)},
+        "high_other": {"groups": missense, "position": high, "low": 1},
+        "near": {"groups": exon, "position": position, "high": 30.0},
+        "band": {"groups": missense, "position": -position, "low": 3, "high": 300},
+        "codon": {"groups": everyone, "position": position // 9, "low": 0, "high": 1},
+        "until": {"groups": everyone, "position": position, "high": reach},
+        "far": {"groups": everyone, "exclude": sparse.coo_matrix(close, dtype=float)},
+        "exon_far": {
+            "groups": exon,
+            "position": position,
+            "high": 2000,
+            "exclude": close
+            & _pairs_of_arrays({"groups": exon, "position": position, "high": 2000}),
+        },
+    }
+    # Some genes give matrices either way.
+    if matrices or n % 5 == 0:
+        kernels = {name: _pairs_of_arrays(kernel) for name, kernel in kernels.items()}
+    return kernels
+
+
+@pytest.mark.parametrize("with_indep", [False, True])
+def test_kernels_from_arrays_match_the_matrices_they_stand_for(
+    oracle_dataset, with_indep
+):
+    payloads = []
+    for matrices in (True, False):
+        model = kasm.Model(
+            oracle_dataset,
+            kasm.KernelOptions(
+                maf_col="AF",
+                burden_by_maf=False,
+                kernel_groups={
+                    "all": {
+                        "burden_cols": ["constant", "am.pathogenicity"],
+                        "independent_col": "constant",
+                        "extra_covar_kernel_fun": functools.partial(
+                            array_covar_kernels, matrices=matrices
+                        ),
+                        "extra_covar_with_indep": with_indep,
+                    }
+                },
+            ),
+        )
+        model.compute_suffstats()
+        payloads.append(_covar_payload(model))
+    expected, actual = payloads
+    assert expected["all:nobody"][-1].sum() == 0
+    assert all(
+        arrays[-1].sum() for name, arrays in expected.items() if name != "all:nobody"
+    )
+    for name, arrays in expected.items():
+        for value, reference in zip(actual[name], arrays, strict=True):
+            scale = np.max(np.abs(reference), initial=0.0)
+            np.testing.assert_allclose(value, reference, rtol=1e-10, atol=1e-12 * scale)
+
+
+def gene_d_array_defect_kernels(frame, *, defect):
+    n = len(frame)
+    everyone, index = np.ones(n, dtype=bool), np.arange(n)
+    if frame["gene"][0] != "GENE_D":
+        return {"k": {"groups": everyone, "position": index}}
+    changes = {
+        "unknown": {"width": 3},
+        "no_groups": {},
+        "groups_shape": {"groups": np.ones(n + 1, dtype=bool)},
+        "groups_dtype": {"groups": np.ones(n)},
+        "position_shape": {"position": np.arange(n + 1)},
+        "position_nan": {"position": np.where(index == 1, np.nan, index)},
+        "low": {"low": -1},
+        "high": {"low": 2, "high": 1},
+        "high_shape": {"high": np.ones(n + 1)},
+        "high_order": {"high": np.where(index == 0, 5.0, 1.0)},
+        "excluded_diagonal": {"exclude": np.eye(n, dtype=bool)},
+        "excluded_outside": {"high": 1, "exclude": _adjacent_pairs(n)},
+    }
+    kernel = {"groups": everyone, "position": index, **changes[defect]}
+    if defect == "no_groups":
+        del kernel["groups"]
+    return {"k": kernel}
+
+
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 7])
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        ("unknown", "must have groups, and may have"),
+        ("no_groups", "must have groups, and may have"),
+        ("groups_shape", "must have one group and position"),
+        ("groups_dtype", "must have integer or Boolean groups"),
+        ("position_shape", "must have one group and position"),
+        ("position_nan", "must have finite positions"),
+        ("low", "must have 0 <= low <= high"),
+        ("high", "must have 0 <= low <= high"),
+        ("high_shape", "must have one group and position"),
+        ("high_order", "must not have position . high decrease"),
+        ("excluded_diagonal", "must have zero diagonal"),
+        ("excluded_outside", "excludes pairs that it does not have"),
+    ],
+)
+def test_checks_of_kernels_from_arrays_name_the_offending_gene(
+    synthetic_dataset_no_ld, monkeypatch, defect, message, sweep_variants
+):
+    from kasm import suffstats
+
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": functools.partial(
+                        gene_d_array_defect_kernels, defect=defect
+                    ),
+                }
+            }
+        ),
+    )
+    with pytest.raises(
+        ValueError, match=f"covar kernel 'all:k' for 'GENE_D' {message}"
+    ):
+        model.compute_suffstats()
+
+
+def renamed_on_gene_c_kernels(frame):
+    name = "other" if frame["gene"][0] == "GENE_C" else "k"
+    return {name: _adjacent_pairs(len(frame))}
+
+
+@pytest.mark.parametrize("sweep_variants", [1 << 18, 7])
+def test_covar_kernel_names_must_not_change_between_genes(
+    synthetic_dataset_no_ld, monkeypatch, sweep_variants
+):
+    from kasm import suffstats
+
+    monkeypatch.setattr(suffstats, "_SWEEP_VARIANTS", sweep_variants)
+    model = kasm.Model(
+        synthetic_dataset_no_ld,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant"],
+                    "independent_col": "constant",
+                    "extra_covar_kernel_fun": renamed_on_gene_c_kernels,
+                }
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="same kernel names in the same order"):
+        model.compute_suffstats()
 
 
 def test_grouped_random_covar_has_aligned_additive_moments(
@@ -260,8 +693,11 @@ def _grouped_covar_kernel_model(synthetic_dataset_no_ld):
     return model
 
 
+@pytest.mark.parametrize(
+    "kernel_fun", [unsupported_group_covar_kernels, unsupported_group_array_kernels]
+)
 def test_grouped_covariance_rejects_entries_outside_group_support(
-    synthetic_dataset_no_ld,
+    synthetic_dataset_no_ld, kernel_fun
 ):
     frame = synthetic_dataset_no_ld.variant_df().with_columns(
         ((pl.col("gene").cum_count().over("gene") - 1) % 2 == 0)
@@ -281,7 +717,7 @@ def test_grouped_covariance_rejects_entries_outside_group_support(
                 "a": {
                     "burden_cols": ["is_a"],
                     "independent_col": "is_a",
-                    "extra_covar_kernel_fun": unsupported_group_covar_kernels,
+                    "extra_covar_kernel_fun": kernel_fun,
                 }
             }
         ),
@@ -810,7 +1246,7 @@ def test_covariance_indicator_validation(values):
             diagonal_indices=(), burden_indices=(), cross_pairs=(), cross_indices=()
         ),
         genes=("g",),
-        dataset=SimpleNamespace(variant_df=lambda gene: frame),
+        dataset=SimpleNamespace(variant_df=lambda gene=None: frame),
     )
     with pytest.raises(ValueError, match="0/1"):
         kasm.covar._group_projection(model, "indicator", "indicator")
@@ -974,15 +1410,23 @@ def test_group_projection_matches_dense_kernel_oracle():
         diagonal_indices=(2, 3, 4),
     )
     dataset = SimpleNamespace(
-        variant_df=lambda gene: pl.DataFrame({"is_missense": mask, "is_plof": ~mask}),
+        variant_df=lambda gene=None: pl.DataFrame(
+            {"is_missense": mask, "is_plof": ~mask}
+        ),
+        variants_per_gene={"g": len(mask)},
     )
+
+    def design(indices, gene, rows):
+        if indices == layout.burden_indices:
+            return burden_wgts[rows]
+        return diagonal[rows][:, [layout.diagonal_indices.index(i) for i in indices]]
+
     model = SimpleNamespace(
         layout=layout,
         dataset=dataset,
         genes=("g",),
         options=SimpleNamespace(kernel_groups=_CLASS_GROUPS),
-        burden_wgts=lambda gene: burden_wgts,
-        diag_kernel_weights=lambda gene: diagonal,
+        _design=design,
     )
     kernels = [
         np.outer(burden_wgts[:, 0], burden_wgts[:, 0]),

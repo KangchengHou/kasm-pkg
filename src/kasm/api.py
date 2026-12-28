@@ -14,6 +14,7 @@ import polars as pl
 
 from kasm import covar as _covar
 from kasm import fitting
+from kasm._logging import logger
 from kasm.dataset import Dataset
 from kasm.enrichment import (
     EnrichResult,
@@ -29,11 +30,13 @@ from kasm.model import Model
 from kasm.random_effects import (
     RandomFit,
     _assemble_random_reports,
+    _drop_collinear,
     _fit_random_effects,
     make_kernel_groups,
 )
 from kasm.suffstats import (
     JKSuffStats,
+    _maf_split_model,
     _select_covar_extension,
     _select_jk_extension,
 )
@@ -98,21 +101,11 @@ def _maf_trace_data(model, stats):
     """Return reporting traces retained during the shared gene reduction."""
     if model.options.burden_by_maf:
         return model, stats.blocks["tr1"]
-    trace_model = Model(
-        model.dataset,
-        replace(
-            model.options,
-            burden_by_maf=True,
-            burden_cols=None
-            if model.options.kernel_groups
-            else model.options.burden_cols,
-        ),
-    )
     if stats.maf_trace is None:
         raise ValueError(
             "MAF reporting traces are missing; recompute sufficient statistics"
         )
-    return trace_model, stats.maf_trace
+    return _maf_split_model(model), stats.maf_trace
 
 
 def _random_maf_components(
@@ -323,6 +316,7 @@ def fit_random_effects(
     init_gene_coef=None,
     fix_gene_coef: bool = False,
     extra_covar_kernel: str | None = None,
+    extra_covar_with_indep: bool | None = None,
     psd_burden_coef: bool = False,
     max_iter: int = 50,
     tol: float = 1e-6,
@@ -335,8 +329,9 @@ def fit_random_effects(
 
     Selecting ``extra_enrich_col`` returns ``(fit, enrichment)`` from one
     augmented fit. Selecting ``extra_covar_kernel`` returns ``(fit, covar)``
-    from one full covar-augmented fit. Otherwise return a RandomFit or the existing
-    model mapping.
+    from one full covar-augmented fit; ``extra_covar_with_indep=False`` fits
+    a kernel computed with its independent term without it. Otherwise return
+    a RandomFit or the existing model mapping.
     """
     if type(psd_burden_coef) is not bool:
         raise TypeError("psd_burden_coef must be Boolean")
@@ -379,6 +374,11 @@ def fit_random_effects(
     grouped = kernel_groups is not None or psd_burden_coef or configured_groups
     if extra_covar_kernel is not None and not isinstance(extra_covar_kernel, str):
         raise TypeError("extra_covar_kernel must be a string")
+    if extra_covar_with_indep is not None:
+        if type(extra_covar_with_indep) is not bool:
+            raise TypeError("extra_covar_with_indep must be Boolean or None")
+        if extra_covar_kernel is None:
+            raise ValueError("extra_covar_with_indep requires extra_covar_kernel")
     if extra_covar_kernel is not None and isinstance(model_or_models, Mapping):
         raise ValueError("extra covariance kernels require a single Model")
     mapping = isinstance(model_or_models, Mapping)
@@ -479,6 +479,7 @@ def fit_random_effects(
             base,
             extra_enrich_col=extra_enrich_col,
             extra_covar_kernel=extra_covar_kernel,
+            extra_covar_with_indep=extra_covar_with_indep,
             **fit_options,
         )
     else:
@@ -624,7 +625,12 @@ def _prepare_random_mapping(
 
 
 def _fit_extensions(
-    base, *, extra_enrich_col=None, extra_covar_kernel=None, **fit_options
+    base,
+    *,
+    extra_enrich_col=None,
+    extra_covar_kernel=None,
+    extra_covar_with_indep=None,
+    **fit_options,
 ):
     """Select one determined system per fit; keep the common solver lifecycle.
 
@@ -637,14 +643,35 @@ def _fit_extensions(
             raise KeyError(f"unknown burden extension: {extra_enrich_col!r}")
         extension = base.burden_extensions[extra_enrich_col]
         selected = _select_jk_extension(base, extension)
+        # A sparse annotation can make its kernels exactly collinear with others.
+        # Its own kernels are kept before its cross kernels with base columns.
+        kernel_ids = extension.layout.kernel_ids
+        candidates = sorted(
+            map(int, extension.new_indices),
+            key=lambda i: (
+                not {kernel_ids[i].col, kernel_ids[i].col2} <= {extra_enrich_col, None}
+            ),
+        )
+        dropped = _drop_collinear(
+            selected, candidates, fit_options.get("init_gene_coef")
+        )
+        if dropped:
+            logger.warning(
+                "event=enrich_kernels_dropped annotation=%s reason=collinear dropped=%s",
+                extra_enrich_col,
+                ",".join(dropped),
+            )
         fit = _fit_random_effects(selected, **fit_options)["model"]
         attribution = dict(
             vars(extension.payload),
             annotation=extra_enrich_col,
             total_het=base.total_het,
         )
-        return fit, _random_enrich_result(attribution, fit), selected
-    extension = _select_covar_extension(base.covar_extensions, extra_covar_kernel)
+        enrichment = _random_enrich_result(attribution, fit)
+        return fit, replace(enrichment, dropped_kernels=dropped), selected
+    extension = _select_covar_extension(
+        base.covar_extensions, extra_covar_kernel, extra_covar_with_indep
+    )
     selected = _select_jk_extension(base, extension)
     if len(extension.new_indices) > 1:
         # Exact D/indep redundancy is a rank failure, including in deletes.
@@ -730,6 +757,8 @@ def fit_fixed_effects(
                 "extra_enrich_col cannot be combined with burden_1d_wgts or "
                 "burden_indices"
             )
+    if burden_1d_wgts is not None and method != "burden_1d":
+        raise ValueError("burden_1d_wgts is only supported by method='burden_1d'")
     effective_burden_1d_wgts = (
         None
         if method != "burden_1d"

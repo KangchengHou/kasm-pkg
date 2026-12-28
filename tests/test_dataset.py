@@ -75,6 +75,82 @@ def test_public_variant_sorting_is_canonical_stable_and_collision_safe():
         kasm.sort_variant_df(frame.with_columns(pl.lit("chr2:3:C:A").alias("variant")))
 
 
+@pytest.mark.parametrize("far", [False, True], ids=["genome", "past_packing"])
+def test_variant_sorting_matches_sorting_the_parsed_keys(far):
+    """Ties at a position go by allele bytes, then gene with nulls first, then
+    row; genes then group in the order of their first variant."""
+    rng = np.random.default_rng(5)
+    rank = {str(c): c for c in range(1, 23)} | {"X": 23, "Y": 24, "MT": 25}
+    chroms, alleles = (
+        ["1", "2", "10", "22", "X", "Y", "MT"],
+        ["A", "AC", "A1", "*", "é"],
+    )
+    n = 400
+    start = 2**62 if far else 1
+    rows = [
+        (
+            str(rng.choice(chroms)),
+            int(start + rng.integers(0, 4)),
+            str(rng.choice(alleles)),
+            str(rng.choice(alleles)),
+            None if rng.random() < 0.1 else f"G{rng.integers(0, 9)}",
+        )
+        for _ in range(n)
+    ]
+    frame = pl.DataFrame(
+        {
+            "variant": [f"{c}:{p}:{r}:{a}" for c, p, r, a, _ in rows],
+            "gene": [g for *_, g in rows],
+            "row": np.arange(n),
+        }
+    )
+
+    def key(i):
+        c, p, r, a, g = rows[i]
+        return (
+            rank[c],
+            p,
+            r.encode(),
+            a.encode(),
+            g is not None,
+            (g or "").encode(),
+            i,
+        )
+
+    genomic = sorted(range(n), key=key)
+    assert kasm.sort_variant_df(frame)["row"].to_list() == sorted(
+        range(n), key=lambda i: key(i)[:4] + (i,)
+    )
+    place = {row: k for k, row in enumerate(genomic)}
+    first = {}
+    for row in genomic:
+        first.setdefault(rows[row][4], place[row])
+    grouped = sorted(
+        genomic,
+        key=lambda i: (-1 if rows[i][4] is None else first[rows[i][4]], place[i]),
+    )
+    assert kasm.sort_variant_df(frame, gene_col="gene")["row"].to_list() == grouped
+
+
+def test_variant_sorting_moves_runs_of_rows_together():
+    # Two genes each sorted within, out of genomic order: their rows move as
+    # two runs, into one chunk per column.
+    positions = range(1, 129)
+    frame = pl.DataFrame(
+        {
+            "variant": [f"1:{p + 1000}:A:G" for p in positions]
+            + [f"1:{p}:C:T" for p in positions],
+            "gene": ["B"] * 128 + ["A"] * 128,
+            "row": np.arange(256),
+            "value": np.linspace(0.0, 1.0, 256),
+        }
+    )
+    ordered = kasm.sort_variant_df(frame, gene_col="gene")
+    assert ordered["row"].to_list() == [*range(128, 256), *range(128)]
+    assert ordered.schema == frame.schema
+    assert ordered["value"].n_chunks() == 1
+
+
 def _dataset_from_rows(rows, **kwargs):
     variant_df = pl.DataFrame(
         {
@@ -153,6 +229,11 @@ def test_dataset_rejects_noncontiguous_gene_rows(test_variant_df, test_dataset):
 def test_rejects_variants_assigned_to_multiple_genes():
     with pytest.raises(ValueError, match="duplicate variant IDs"):
         _dataset_from_rows([("1:1:A:G", "G1"), ("1:1:A:G", "G2")])
+
+
+def test_rejects_null_gene_labels():
+    with pytest.raises(ValueError, match="gene labels must not be null"):
+        _dataset_from_rows([("1:1:A:G", "G1"), ("1:2:A:G", None)])
 
 
 def test_rejects_empty_variant_df():
@@ -352,6 +433,82 @@ def test_polars_frames_are_independent_snapshots(synthetic_dataset):
         synthetic_dataset.sample_size = 1
     with pytest.raises(AttributeError):
         synthetic_dataset.ldm_source = None
+
+
+def test_added_variant_columns_give_the_dataset_a_new_table_would(test_dataset):
+    rng = np.random.default_rng(0)
+    beta = rng.normal(scale=0.01, size=test_dataset.n_variants)
+    flag = rng.random(test_dataset.n_variants) < 0.3
+    blocks = test_dataset._panel_blocks()
+    derived = test_dataset.with_variant_columns({"BETA": beta, "flag": flag})
+    fresh = Dataset(
+        test_dataset.variant_df().with_columns(BETA=beta, flag=flag),
+        gene_df=test_dataset.gene_df(),
+        beta_col="BETA",
+        se_col="SE",
+        sample_size=test_dataset.sample_size,
+        ldm=test_dataset.ldm_source,
+    )
+    assert derived.variant_df().equals(fresh.variant_df())
+    assert derived.gene_df().equals(fresh.gene_df())
+    assert derived.genes == fresh.genes
+    assert derived._panel_blocks() is blocks
+    np.testing.assert_array_equal(derived.beta, beta)
+    assert not derived.variant_values("flag").flags.writeable
+    assert np.shares_memory(
+        derived.variant_values("flag"),
+        derived.variant_df()["flag"].to_numpy(allow_copy=False),
+    )
+    assert "flag" not in test_dataset.variant_df().columns
+    assert not np.array_equal(test_dataset.beta, beta)
+    options = kasm.KernelOptions(maf_col="AF", burden_cols=["constant", "flag"])
+    derived_stats = kasm.Model(derived, options).compute_suffstats().suffstats
+    fresh_stats = kasm.Model(fresh, options).compute_suffstats().suffstats
+    np.testing.assert_array_equal(derived_stats.quadform, fresh_stats.quadform)
+    np.testing.assert_array_equal(derived_stats.pair_trace(), fresh_stats.pair_trace())
+
+
+def test_copies_share_the_ld_that_any_of_them_loads(test_dataset):
+    dataset = Dataset(
+        test_dataset.variant_df(),
+        gene_df=test_dataset.gene_df(),
+        beta_col="BETA",
+        se_col="SE",
+        sample_size=test_dataset.sample_size,
+        ldm=test_dataset.ldm_source,
+    )
+    copy = dataset.with_variant_columns({"BETA": 2 * dataset.beta})
+    assert dataset._panel_blocks() is copy._panel_blocks()
+
+
+@pytest.mark.parametrize(
+    ("name", "values", "message"),
+    [
+        ("variant", np.zeros(3), "cannot set variant column"),
+        ("label", np.zeros(3), "is not numeric"),
+        ("score", np.zeros(2), "has shape"),
+        ("score", np.array(["a", "b", "c"]), "must be numeric"),
+        ("score", np.array([0.0, np.nan, 1.0]), "must be finite"),
+        ("se", np.array([0.1, 0.0, 0.1]), "must be positive"),
+    ],
+)
+def test_added_variant_columns_are_checked(name, values, message):
+    dataset = Dataset(
+        pl.DataFrame(
+            {
+                "variant": ["1:1:A:G", "1:2:C:T", "1:3:A:C"],
+                "gene": ["G", "G", "H"],
+                "beta": [0.1, 0.2, 0.3],
+                "se": [0.1, 0.1, 0.1],
+                "label": ["a", "b", "c"],
+            }
+        ),
+        beta_col="beta",
+        se_col="se",
+        sample_size=100.0,
+    )
+    with pytest.raises(ValueError, match=message):
+        dataset.with_variant_columns({name: values})
 
 
 def test_boolean_annotations_are_numeric_dataset_columns(synthetic):

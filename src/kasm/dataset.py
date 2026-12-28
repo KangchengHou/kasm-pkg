@@ -88,10 +88,21 @@ def parse_variant_ids(variant_ids) -> pl.DataFrame:
     )
 
 
+def _sorted_rows(*keys: pl.Series) -> pl.Series:
+    """The row numbers in the stable ascending order of the keys."""
+    frame = pl.DataFrame([key.alias(str(i)) for i, key in enumerate(keys)])
+    return frame.select(
+        pl.int_range(pl.len()).sort_by(frame.columns, maintain_order=True)
+    ).to_series()
+
+
 def sort_variant_df(
     frame: pl.DataFrame, *by: str, gene_col: str | None = None
 ) -> pl.DataFrame:
-    """Sort variants canonically, optionally grouping genes by genomic position."""
+    """Sort variants canonically, optionally grouping genes by genomic position.
+
+    Only the sort keys are sorted; the frame's rows then move once.
+    """
     if not isinstance(frame, pl.DataFrame) or "variant" not in frame.columns:
         raise ValueError("frame must be a Polars DataFrame with a variant column")
     if gene_col is not None:
@@ -99,36 +110,28 @@ def sort_variant_df(
             raise ValueError("gene_col cannot be combined with leading sort keys")
         if gene_col not in frame.columns:
             raise ValueError(f"frame must contain {gene_col!r}")
-        canonical = sort_variant_df(frame.sort(gene_col, maintain_order=True))
-        rank = "__kasm_gene_rank"
-        while rank in frame.columns:
-            rank = f"_{rank}"
-        first = canonical.select(gene_col, "variant").unique(
-            subset=gene_col, keep="first", maintain_order=True
-        )
-        genes = first.with_row_index(rank).select(gene_col, rank)
-        return sort_variant_df(
-            frame.join(genes, on=gene_col, how="left", validate="m:1"), rank
-        ).drop(rank)
     parsed = parse_variant_ids(frame["variant"])
-    temporary = []
-    for suffix in ("chrom_rank", "pos", "ref", "alt"):
-        name = f"__kasm_sort_{suffix}"
-        while name in frame.columns or name in temporary:
-            name = f"_{name}"
-        temporary.append(name)
-    return (
-        frame.with_columns(
-            *(
-                parsed[column].alias(name)
-                for column, name in zip(
-                    ("chrom_rank", "pos", "ref", "alt"), temporary, strict=True
+    genomic = [parsed[column] for column in ("chrom_rank", "pos", "ref", "alt")]
+    if gene_col is None:
+        order = _sorted_rows(*(frame[column] for column in by), *genomic)
+    else:
+        # Genomic order, ties by gene name; then each gene's variants together,
+        # genes in the order of their first variant, those without one first.
+        order = _sorted_rows(*genomic, frame[gene_col])
+        first = (
+            pl.DataFrame({"gene": frame[gene_col][order]})
+            .with_row_index("place")
+            .select(
+                pl.when(pl.col("gene").is_not_null()).then(
+                    pl.col("place").min().over("gene")
                 )
-            ),
+            )
+            .to_series()
         )
-        .sort(*by, *temporary, maintain_order=True)
-        .drop(*temporary)
-    )
+        order = order[_sorted_rows(first)]
+    if order.is_sorted():
+        return frame.clone()
+    return frame[order]
 
 
 class Dataset:
@@ -180,7 +183,9 @@ class Dataset:
         self._sample_size = float(sample_size)
         self._ldm_source = None if ldm is None else str(ldm)
         self._ldm_loader: LDMLoader | None = None
-        self._blocks = None
+        # The aligned panel blocks once loaded. Datasets of the same variants and
+        # panel share this list, so whichever needs them first loads them for all.
+        self._blocks: list = []
         # Read-only arrays derived from the variant columns, shared by every
         # Model on this Dataset.
         self._derived: dict = {}
@@ -259,6 +264,46 @@ class Dataset:
         """Float64 gene covariate values in dataset gene order. Read-only."""
         return _numeric_values(self._gene_columns, columns, slice(None), "gene_df")
 
+    def with_variant_columns(self, columns: Mapping[str, object]) -> Dataset:
+        """This dataset with numeric variant columns added or replaced.
+
+        ``columns`` maps each name to one finite number or Boolean per
+        variant, in dataset order; a replaced ``se_col`` must stay positive.
+        The result keeps this dataset's variants, genes, gene table, sample
+        size and LD, and shares its aligned LD, so it skips the checks and LD
+        alignment of a new ``Dataset``. Simulation replicates
+        and added indicator columns are built this way.
+        """
+        if not isinstance(columns, Mapping) or not columns:
+            raise ValueError("columns must be a non-empty mapping of names to values")
+        added = []
+        for name, values in columns.items():
+            if not isinstance(name, str) or name in INDEX_NAMES:
+                raise ValueError(f"cannot set variant column {name!r}")
+            if name in self._variant_df.columns and name not in self._variant_columns:
+                raise ValueError(f"variant column {name!r} is not numeric")
+            values = np.asarray(values)
+            if values.shape != (self.n_variants,):
+                raise ValueError(
+                    f"variant column {name!r} has shape {values.shape}, "
+                    f"expected {(self.n_variants,)}"
+                )
+            if values.dtype.kind not in "biuf":
+                raise ValueError(f"variant column {name!r} must be numeric")
+            values = np.array(values, dtype=np.float64, copy=True)
+            if not np.isfinite(values).all():
+                raise ValueError(f"variant column {name!r} must be finite")
+            if name == self.se_col and (values <= 0).any():
+                raise ValueError(f"{self.se_col!r} must be positive and finite")
+            added.append(pl.Series(name, values))
+        derived = object.__new__(Dataset)
+        derived.__dict__.update(self.__dict__)
+        derived._variant_df = self._variant_df.with_columns(added)
+        derived._variant_columns = _float_columns(derived._variant_df)
+        derived._ldm_loader = None
+        derived._derived = {}
+        return derived
+
     @property
     def beta(self) -> np.ndarray:
         return self.variant_values(self.beta_col)
@@ -315,8 +360,8 @@ class Dataset:
         # Once the panel is in memory, read the gene's block from it rather
         # than from the file. A loop over every gene primes it with
         # _panel_blocks(); one gene alone need not unpack the whole panel.
-        if self._blocks is not None:
-            return self._blocks.ldm(self._gene_number[gene], self._gene_slices[gene])
+        if self._blocks:
+            return self._blocks[0].ldm(self._gene_number[gene], self._gene_slices[gene])
         loader = self._get_ldm_loader()
         if gene not in loader:
             logger.debug(
@@ -328,29 +373,31 @@ class Dataset:
         return loader.load_gene_ldm(gene, self._gene_variant_ids(gene), _canonical=True)
 
     def _panel_blocks(self):
-        """Every gene's aligned panel block, loaded once per Dataset."""
-        if self._blocks is None:
-            from kasm.ldm import PanelBlocks
+        """Every gene's aligned panel block, loaded once for all shared copies."""
+        if not self._blocks:
+            self._blocks.append(self._load_panel_blocks())
+        return self._blocks[0]
 
-            gene_offset = np.asarray(
-                [0, *(self._gene_slices[gene].stop for gene in self._genes)],
-                dtype=np.int64,
-            )
-            if self.ldm_source is None:
-                self._blocks = PanelBlocks.identity(self.n_genes, self.n_variants)
-                return self._blocks
-            loader = self._get_ldm_loader()
-            for gene in self._genes:
-                if gene not in loader:
-                    logger.debug(
-                        "event=ldm_gene_missing gene=%s source=%s fallback=identity",
-                        gene,
-                        self.ldm_source,
-                    )
-            self._blocks = loader._load_blocks(
-                self._genes, self._variant_df["variant"], gene_offset
-            )
-        return self._blocks
+    def _load_panel_blocks(self):
+        from kasm.ldm import PanelBlocks
+
+        if self.ldm_source is None:
+            return PanelBlocks.identity(self.n_genes, self.n_variants)
+        loader = self._get_ldm_loader()
+        for gene in self._genes:
+            if gene not in loader:
+                logger.debug(
+                    "event=ldm_gene_missing gene=%s source=%s fallback=identity",
+                    gene,
+                    self.ldm_source,
+                )
+        gene_offset = np.asarray(
+            [0, *(self._gene_slices[gene].stop for gene in self._genes)],
+            dtype=np.int64,
+        )
+        return loader._load_blocks(
+            self._genes, self._variant_df["variant"], gene_offset
+        )
 
     def close(self) -> None:
         """Release the LD panel handle."""
@@ -429,6 +476,8 @@ def _prepare_variant_df(variant_df: pl.DataFrame) -> pl.DataFrame:
         raise ValueError("variant_df is empty")
     if frame["variant"].dtype != pl.String or frame["gene"].dtype != pl.String:
         raise ValueError("variant and gene labels must be strings")
+    if frame["gene"].null_count():
+        raise ValueError("gene labels must not be null")
 
     # Accepted IDs are canonical and unchanged. Distinct sorted hashes rule
     # out repeats; only equal hashes need the exact comparison.

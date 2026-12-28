@@ -216,7 +216,7 @@ class GeneSweep {
     if (!trace_only_) diagonal_moments(n, E, w, part, U);
     if (d_.total_het) {
       double sum = 0.0;
-      for (int i = 0; i < n; ++i) sum += d_.scale[off + i] * d_.scale[off + i];
+      for (int i = 0; i < n; ++i) sum += d_.panel.scale[off + i] * d_.panel.scale[off + i];
       d_.total_het[g] = sum;
     }
     if (attributed_) attribution_sums(n, off, w);
@@ -236,36 +236,7 @@ class GeneSweep {
 
   // Aligned, scaled sparse rows of D S D and the scaled mean m = D v.
   void align(int g, int n, int64_t off, Scratch& w) const {
-    // A gene without a block has every variant off the panel.
-    const int b = std::max(d_.block[g], 0);
-    const int64_t r0 = d_.row_offset[b];
-    const int n_panel = d_.block[g] < 0 ? 0 : static_cast<int>(d_.row_offset[b + 1] - r0);
-    w.inv.assign(n_panel, -1);
-    for (int i = 0; i < n; ++i)
-      if (d_.located[off + i] >= 0) w.inv[d_.located[off + i]] = i;
-    w.row_ptr.assign(n + 1, 0);
-    w.col.clear();
-    w.val.clear();
-    w.md.assign(n, 0.0);
-    const int32_t* indptr = d_.indptr + d_.indptr_offset[b];
-    const int64_t nnz0 = d_.nnz_offset[b];
-    for (int i = 0; i < n; ++i) {
-      const double di = d_.scale[off + i];
-      const int r = d_.located[off + i];
-      if (r < 0) {
-        w.col.push_back(i);
-        w.val.push_back(1.0 * (di * di));
-      } else {
-        for (int t = indptr[r]; t < indptr[r + 1]; ++t) {
-          const int j = w.inv[d_.indices[nnz0 + t]];
-          if (j < 0) continue;
-          w.col.push_back(j);
-          w.val.push_back(d_.data[nnz0 + t] * (di * d_.scale[off + j]));
-        }
-        w.md[i] = di * d_.mean[r0 + r];
-      }
-      w.row_ptr[i + 1] = static_cast<int>(w.col.size());
-    }
+    align_gene(d_.panel, g, n, off, w.inv, w.row_ptr, w.col, w.val, w.md);
   }
 
   template <class Part, class Design>
@@ -521,7 +492,7 @@ class GeneSweep {
     w.G2.assign(pairs_.size(), 0.0);
     w.DW.assign(nd, 0.0);
     for (int i = 0; i < n; ++i) {
-      const double d2 = d_.scale[off + i] * d_.scale[off + i];
+      const double d2 = d_.panel.scale[off + i] * d_.panel.scale[off + i];
       const double* u = w.U.data() + static_cast<std::size_t>(i) * nc;
       for (int x = w.nz_ptr[i]; x < w.nz_ptr[i + 1]; ++x) {
         const int a = w.nz[x];
@@ -545,7 +516,7 @@ class GeneSweep {
     w.DAW.assign(nd, 0.0);
     double het = 0.0;
     for (int i = 0; i < n; ++i) {
-      const double d2 = d_.scale[off + i] * d_.scale[off + i];
+      const double d2 = d_.panel.scale[off + i] * d_.panel.scale[off + i];
       const double ann = annotation[i];
       het += ann * d2;
       if (ann == 0.0) continue;

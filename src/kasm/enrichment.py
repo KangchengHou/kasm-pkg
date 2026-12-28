@@ -99,6 +99,8 @@ class EnrichResult:
     total_count: float | None = None
     annot_count_jk: np.ndarray | None = None
     total_count_jk: np.ndarray | None = None
+    # Kernels of the annotation left out of the fit as exactly collinear.
+    dropped_kernels: tuple[str, ...] = ()
     _ARRAY_FIELDS: ClassVar[tuple[str, ...]] = (
         "annot_hsq_jk",
         "total_hsq_jk",
@@ -109,7 +111,7 @@ class EnrichResult:
     )
 
     def save(self, path) -> None:
-        """Write moments and metadata to a compressed ``.npz``."""
+        """Write moments and metadata to an ``.npz``."""
         stored = {
             name: getattr(self, name)
             for name in self._ARRAY_FIELDS
@@ -124,7 +126,7 @@ class EnrichResult:
                 }
             )
         )
-        np.savez_compressed(path, **stored)
+        np.savez(path, **stored)
 
     @classmethod
     def load(cls, path) -> EnrichResult:
@@ -137,6 +139,7 @@ class EnrichResult:
         return cls(**values)
 
     def __post_init__(self):
+        object.__setattr__(self, "dropped_kernels", tuple(self.dropped_kernels))
         if not np.isfinite(
             [self.annot_hsq, self.total_hsq, self.annot_het, self.total_het]
         ).all():
