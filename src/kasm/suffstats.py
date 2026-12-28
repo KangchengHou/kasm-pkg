@@ -945,10 +945,6 @@ class JKSuffStats:
         return tuple(kernel.label for kernel in self.layout.kernel_ids)
 
     @property
-    def burden_labels(self):
-        return self.layout.burden_labels
-
-    @property
     def heritable(self):
         return np.asarray(self.layout.heritable_indices, dtype=np.intp)
 

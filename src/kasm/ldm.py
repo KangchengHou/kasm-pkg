@@ -572,3 +572,59 @@ class LDMLoader:
 
     def __contains__(self, gene: str) -> bool:
         return gene in self._gene_position
+
+
+def write_ldm(path: str | Path, genes) -> None:
+    """Write the LD within each gene, computed from genotypes, to a ``.ldm`` file.
+
+    ``genes`` gives each gene's name, variant IDs, and genotypes: a matrix of
+    samples x variants, sparse or dense, that counts the alternate allele of each
+    ID, without missing values. With a generator, one gene is in memory at a time.
+    A variant that does not vary has no correlations and is left out.
+    """
+    path = Path(path)
+    if path.suffix != ".ldm":
+        raise ValueError(f"LD panel must be a .ldm file, got {path}")
+    ids: dict[str, bytes] = {}
+    # The file takes its name once it is complete.
+    partial = path.with_suffix(".ldm.partial")
+    with ZipFile(partial, "w") as archive:
+
+        def add(name, payload):
+            archive.writestr(ZipInfo(name), payload, ZIP_DEFLATED)
+
+        for gene, variant_ids, genotypes in genes:
+            if gene in ids or str(gene).splitlines() != [gene]:
+                raise ValueError(
+                    f"genes must have distinct one-line names, got {gene!r}"
+                )
+            variant_ids = _variant_id_array(variant_ids)
+            if len(set(variant_ids)) != len(variant_ids):
+                raise ValueError(f"duplicate variant IDs in {gene!r}")
+            counts = sps.csc_matrix(genotypes, dtype=float)
+            if counts.shape[1] != len(variant_ids):
+                raise ValueError(
+                    f"genotypes of {gene!r} have shape {counts.shape}, not a column for "
+                    f"each of its {len(variant_ids)} variants"
+                )
+            if not ((counts.data >= 0) & (counts.data <= 2)).all():
+                raise ValueError(
+                    f"genotypes of {gene!r} must be allele counts from 0 to 2, with "
+                    "missing ones filled in"
+                )
+            n = counts.shape[0]
+            covariance = LDM(
+                (counts.T @ counts / n).tocsr(),
+                np.asarray(counts.sum(axis=0)).ravel() / n,
+            )
+            variance = covariance.diag()
+            # Rounding can leave a constant variant a little variance.
+            varies = np.flatnonzero(variance > 1e-9 * covariance._sparse.diagonal())
+            ldm = covariance.subset(varies).scale(variance[varies] ** -0.5)
+            add(f"matrix/{gene}.bin", _pack_chunk(ldm._sparse, ldm._mean))
+            ids[gene] = "\n".join(variant_ids[varies]).encode()
+        add("meta/genes.txt", "\n".join(ids))
+        offsets = _offsets([len(text) for text in ids.values()])
+        add("meta/gene_byte_offsets.i8", offsets.astype("<i8").tobytes())
+        add("meta/variant_ids.txt", b"".join(ids.values()))
+    partial.replace(path)

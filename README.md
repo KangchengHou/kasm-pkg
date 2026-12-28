@@ -125,7 +125,8 @@ To run KASM on your own data:
 1. **Input.** A Polars table with one row per variant: a `chr:pos:ref:alt`
    variant ID, its gene, the effect estimate and its SE, allele frequency, and
    annotation columns used as burden weights. Wrap it in `kasm.Dataset`, with
-   the GWAS sample size and, optionally, per-gene LD matrices via `ldm`.
+   the GWAS sample size and, optionally, per-gene LD matrices via `ldm`, which
+   `kasm.write_ldm` computes from genotypes.
 2. **Kernel options.** Declare kernels with `kasm.KernelOptions` (burden columns, MAF
    bins, overdispersion, independent and within-gene kernels) and bind them
    with `kasm.Model(dataset, options).compute_suffstats()`.

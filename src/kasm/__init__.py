@@ -22,7 +22,7 @@ from kasm.enrichment import EnrichResult, pool_enrichment
 from kasm.fixed_effects import FixedFit
 from kasm.fitting import jackknife_se
 from kasm.kernels import KernelId, KernelLayout, KernelOptions
-from kasm.ldm import LDM, LDMLoader
+from kasm.ldm import LDM, LDMLoader, write_ldm
 from kasm.model import Model
 from kasm.simulation import (
     simulate_burden_effects,
@@ -67,4 +67,5 @@ __all__ = [
     "simulate_burden_effects",
     "simulate_sumstats",
     "sort_variant_df",
+    "write_ldm",
 ]

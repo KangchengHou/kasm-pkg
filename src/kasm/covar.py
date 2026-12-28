@@ -16,14 +16,26 @@ import scipy.sparse as sps
 from kasm import fitting
 
 
+def _concordance(moments):
+    """Covariance over variance, along the last axis; nan where undefined.
+
+    Between two groups, the variance is the geometric mean of theirs.
+    """
+    covariance, first, *second = np.moveaxis(moments, -1, 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        variance = np.sqrt(first) * np.sqrt(second[0]) if second else first
+        ratio = covariance / variance
+    return np.where(np.isfinite(ratio), ratio, np.nan)
+
+
 @dataclass(frozen=True)
 class CovarResult:
-    """Additive covariance moments for one caller-selected pair set.
+    """Additive moments of the effects of one caller-selected pair set.
 
-    Self/kernel readouts contain (covariance, variance); cross-group readouts
-    contain only covariance. ``point`` has shape (n_moments,) and ``jk``
-    has shape (n_blocks, n_moments), with n_moments equal to 1 or 2.
-    The caller owns covar kernel identity.
+    ``point`` holds the pairs' covariance, then the variance of their variants'
+    effects; pairs between two groups have a variance for each group. ``jk`` has
+    a row of these two or three moments for each delete-block replicate. The
+    caller owns covar kernel identity.
     """
 
     point: np.ndarray
@@ -33,13 +45,27 @@ class CovarResult:
 
     def __post_init__(self):
         if (
-            self.point.shape not in ((1,), (2,))
+            self.point.shape not in ((2,), (3,))
             or self.jk.ndim != 2
             or self.jk.shape[1:] != self.point.shape
         ):
-            raise ValueError("point/jk must contain one or two aligned covar moments")
+            raise ValueError("point/jk must contain two or three aligned covar moments")
         if not np.isfinite(self.point).all() or not np.isfinite(self.jk).all():
             raise ValueError("point/jk moments must be finite")
+
+    def concordance(self) -> float:
+        """The covariance of the pairs' effects over the variance of the effects,
+        or the geometric mean of two groups' variances; nan unless the variances
+        are positive."""
+        return float(_concordance(self.point)) if min(self.point[1:]) > 0 else np.nan
+
+    def concordance_jk(self) -> np.ndarray:
+        """The ratio of each delete-block replicate, also with a negative variance."""
+        return _concordance(self.jk)
+
+    def concordance_se(self) -> float:
+        """The jackknife standard error of the concordance."""
+        return float(fitting.jackknife_se(self.concordance_jk()))
 
     def save(self, path) -> None:
         np.savez(
@@ -206,22 +232,16 @@ def _group_projection(model, group_col, group_col2):
 
         return rows, counts, per_gene
 
-    rows_a, na, per_gene = indicated(ma)
-    rows_b, nb, per_gene_b = (rows_a, na, per_gene) if is_self else indicated(mb)
+    groups = [indicated(mask) for mask in masks.values()]
+    designs = [
+        model._design(layout.burden_indices, None, rows) for rows, _, _ in groups
+    ]
+    sums = [per_gene(design) for (_, _, per_gene), design in zip(groups, designs)]
+    na, nb = groups[0][1], groups[-1][1]
     pairs = na * (na - 1) // 2 if is_self else na * nb
     has_pairs = pairs > 0
-    table = np.zeros((len(starts), layout.n_kernels, 2 if is_self else 1))
-    burden = model._design(layout.burden_indices, None, rows_a)
-    sum_a = per_gene(burden)
-    sum_b = (
-        sum_a
-        if is_self
-        else per_gene_b(model._design(layout.burden_indices, None, rows_b))
-    )
-    if is_self:
-        cov_denominator = (na * (na - 1)).astype(float)
-    else:
-        cov_denominator = (2 * na * nb).astype(float)
+    # The covariance of the pairs, then the variance in each group.
+    table = np.zeros((len(starts), layout.n_kernels, 1 + len(groups)))
     for kernel, left, right in (
         *((index, p, p) for p, index in enumerate(layout.burden_indices)),
         *(
@@ -229,25 +249,28 @@ def _group_projection(model, group_col, group_col2):
             for (left, right), index in zip(layout.cross_pairs, layout.cross_indices)
         ),
     ):
-        factor = 2.0 if kernel in layout.cross_indices else 1.0
+        # Summed over the pairs in both orders.
+        covariance = (
+            sums[0][:, left] * sums[-1][:, right]
+            + sums[0][:, right] * sums[-1][:, left]
+        )
+        for moment, ((_, counts, per_gene), design) in enumerate(
+            zip(groups, designs), start=1
+        ):
+            product = per_gene(design[:, left] * design[:, right])
+            np.divide(product, counts, out=table[:, kernel, moment], where=has_pairs)
         if is_self:
-            product = per_gene(burden[:, left] * burden[:, right])
-            covariance = sum_a[:, left] * sum_a[:, right] - product
-            np.divide(product, na, out=table[:, kernel, 1], where=has_pairs)
-            table[:, kernel, 1] *= factor
-        else:
-            covariance = (
-                sum_a[:, left] * sum_b[:, right] + sum_a[:, right] * sum_b[:, left]
-            )
-        np.divide(covariance, cov_denominator, out=table[:, kernel, 0], where=has_pairs)
-        table[:, kernel, 0] *= factor
-    if is_self:
-        independent = model._design(layout.independent_indices, None, rows_a)
+            covariance = covariance / 2 - product
+        np.divide(covariance, 2 * pairs, out=table[:, kernel, 0], where=has_pairs)
+        if kernel in layout.cross_indices:
+            table[:, kernel] *= 2
+    for moment, (rows, counts, per_gene) in enumerate(groups, start=1):
+        independent = model._design(layout.independent_indices, None, rows)
         for position, index in enumerate(layout.independent_indices):
             np.divide(
                 per_gene(independent[:, position]),
-                na,
-                out=table[:, index, 1],
+                counts,
+                out=table[:, index, moment],
                 where=has_pairs,
             )
     return table, pairs.astype(np.int64)
@@ -264,10 +287,11 @@ def compute_random_covar(
 ) -> CovarResult:
     """Project one baseline random fit on selected all-pairs indicator support.
 
-    group_col selects self pairs (>=2 variants); group_col1/group_col2 select cross pairs with >=1
-    variant at each endpoint. Self returns covariance and variance; cross returns
-    only covariance. The caller owns normalization and matching support across
-    calls. include_genes optionally restricts reporting to a
+    group_col selects self pairs, in genes with two variants or more;
+    group_col1/group_col2 select cross pairs, in genes with a variant of each. The
+    result has the covariance of the pairs and the variance in each group, from
+    the same genes: a gene that the fit excluded for a kernel group with a part in
+    the readout is left out. include_genes optionally restricts reporting to a
     common support without refitting. Uses the fit's exact point/JK coefficients
     and block labels. Overdispersion is sampling noise and contributes zero.
     """
@@ -310,7 +334,11 @@ def compute_random_covar(
         fit.kernel_group_names or (None,),
         fit.kernel_options.get("covariance_between_kernel_groups"),
     )
-    keep = (pair_counts > 0) & gene_group_mask.any(axis=1)
+    heritable = np.flatnonzero(np.isin(fit.kernel_labels, fit.heritable_labels))
+    projection, groups = projection[:, heritable], kernel_groups[heritable]
+    # A gene counts if the fit had it for every kernel with a part in the readout.
+    part = projection.any(axis=(0, 2))
+    keep = (pair_counts > 0) & gene_group_mask[:, groups[part]].all(axis=1)
     if include_genes is not None:
         include_genes = set(include_genes)
         if unknown := include_genes - set(genes):
@@ -319,17 +347,14 @@ def compute_random_covar(
     if not keep.any():
         raise ValueError("no eligible genes for the requested covariance readout")
     annot = model.gene_annot_matrix()
-    heritable = np.flatnonzero(np.isin(fit.kernel_labels, fit.heritable_labels))
-    groups = kernel_groups[heritable]
     # Each block's kept genes, summed against every gene annotation, so the
     # point is the total and a replicate is the total less its block.
-    weighted = projection[:, heritable] * gene_group_mask[:, groups, None]
     n_blocks = fit.n_jk_blocks
-    sums = np.empty((n_blocks, annot.shape[1], weighted[0].size))
+    sums = np.empty((n_blocks, annot.shape[1], projection[0].size))
     for block in range(n_blocks):
         rows = np.flatnonzero(keep & (block_of == block))
-        sums[block] = annot[rows].T @ weighted[rows].reshape(len(rows), sums.shape[2])
-    sums = sums.reshape(n_blocks, annot.shape[1], *weighted.shape[1:])
+        sums[block] = annot[rows].T @ projection[rows].reshape(len(rows), sums.shape[2])
+    sums = sums.reshape(n_blocks, annot.shape[1], *projection.shape[1:])
     total = sums.sum(axis=0)
     delete = total[None] if n_blocks == 1 else total - sums
     point = np.einsum(

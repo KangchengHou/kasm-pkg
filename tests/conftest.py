@@ -25,15 +25,13 @@ for _variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 
 from dataclasses import dataclass
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import numpy as np
 import polars as pl
 import pytest
-import scipy.sparse as sps
 
 from kasm.dataset import Dataset
-from kasm.ldm import _pack_chunk
+from kasm.ldm import write_ldm
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 SMALL_FIXTURE_NAME = "n50"
@@ -195,55 +193,6 @@ class Synthetic:
         return covariance / np.outer(sd, sd)
 
 
-def _zip_info(name: str) -> ZipInfo:
-    info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-    info.compress_type = ZIP_DEFLATED
-    info.external_attr = 0o644 << 16
-    return info
-
-
-def write_ldm(path: Path, panels: dict[str, tuple[list[str], np.ndarray]]) -> Path:
-    """Write a current-format test LDM from explicit genotype matrices."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    genes = sorted(panels)
-    byte_offsets = [0]
-    encoded_ids = []
-    with ZipFile(path, "w") as archive:
-        for gene in genes:
-            ids, genotypes = panels[gene]
-            genotypes = np.asarray(genotypes, dtype=np.float64)
-            if genotypes.ndim != 2 or genotypes.shape[1] != len(ids):
-                raise ValueError(f"invalid genotype matrix for {gene!r}")
-            second = genotypes.T @ genotypes / genotypes.shape[0]
-            mean = genotypes.mean(axis=0)
-            variance = np.diag(second) - mean**2
-            usable = variance > 0
-            ids = [variant for variant, keep in zip(ids, usable) if keep]
-            second = second[np.ix_(usable, usable)]
-            mean = mean[usable]
-            scaling = 1.0 / np.sqrt(variance[usable])
-            matrix = sps.csr_matrix(second * np.outer(scaling, scaling))
-            vector = scaling * mean
-            archive.writestr(
-                _zip_info(f"matrix/{gene}.bin"),
-                _pack_chunk(matrix, vector),
-                compresslevel=1,
-            )
-            encoded = "\n".join(ids).encode()
-            encoded_ids.append(encoded)
-            byte_offsets.append(byte_offsets[-1] + len(encoded))
-        metadata = {
-            "meta/genes.txt": "\n".join(genes).encode(),
-            "meta/gene_byte_offsets.i8": np.asarray(
-                byte_offsets, dtype="<i8"
-            ).tobytes(),
-            "meta/variant_ids.txt": b"".join(encoded_ids),
-        }
-        for name, payload in metadata.items():
-            archive.writestr(_zip_info(name), payload, compresslevel=1)
-    return path
-
-
 def _simulate_genotypes(rng: np.random.Generator) -> tuple[list[str], np.ndarray]:
     """Diploid dosages with block LD.
 
@@ -360,13 +309,14 @@ def synthetic(tmp_path_factory) -> Synthetic:
             panel = [vid for vid in panel if vid != SYNTHETIC_OFF_PANEL]
         panel_variants[gene] = panel
 
-    panels = {}
-    for gene, panel in panel_variants.items():
-        columns = [order.index(vid) for vid in panel]
-        panels[gene] = (panel, genotypes[:, columns])
-
     ldm_path = tmp_path_factory.mktemp("synthetic_ldm") / "exome.ldm"
-    write_ldm(ldm_path, panels)
+    write_ldm(
+        ldm_path,
+        (
+            (gene, panel, genotypes[:, [order.index(vid) for vid in panel]])
+            for gene, panel in panel_variants.items()
+        ),
+    )
     return Synthetic(
         variant_df=variant_df,
         gene_df=gene_df,
