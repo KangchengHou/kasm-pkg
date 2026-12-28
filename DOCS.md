@@ -814,35 +814,28 @@ One function can return matrices for some kernels and arrays for others.
 `compute_random_covar(model, fit, ...)` reads covariance moments for
 indicator-defined pairs from an existing fit, without refitting. The fit needs
 an independent kernel: without one, the variances leave out the effects that no
-burden direction captures, and the concordance is too high.
+burden direction captures, and the concordance is too high. The Baseline + Indep
+fit gives the concordance of all pairs:
 
 ```python
-high = dataset.variant_df()["am.pathogenicity"] > 0.564
-covar_indicator_model = kasm.Model(
-    dataset.with_variant_columns({"high": high, "other": ~high}), plus_indep
-).compute_suffstats()
-indicator_fit = kasm.fit_random_effects(
-    covar_indicator_model,
-    exclude_genes=signif_genes,
-    n_jk_blocks=10,
-    init_gene_coef=random_fit.gene_coef_dict,
-    fix_gene_coef=True,
+all_pairs = kasm.compute_random_covar(
+    indep_model, indep_random_fit, group_col="constant"
 )
-high_high = kasm.compute_random_covar(
-    covar_indicator_model, indicator_fit, group_col="high"
-)
-high_other = kasm.compute_random_covar(
-    covar_indicator_model, indicator_fit, group_col1="high", group_col2="other"
-)
+concordance = all_pairs.point[0] / all_pairs.point[1]
 ```
 
 1. `group_col` gives within-indicator moments, `(covariance, variance)`;
    `group_col1` with `group_col2` gives the cross covariance only. Cross
    indicators must not overlap.
-2. Moments are sums of per-gene pair and variance means. Pool across traits,
+2. An independent kernel gives all its variants the same variance. Variants with
+   high scores have larger independent effects, so for their pairs fit a covar
+   kernel with `extra_covar_with_indep=True` ([above](#kernels-from-arrays)).
+   For pairs between variant classes, give each class a kernel group with its
+   own independent kernel, joined by `covariance_between_kernel_groups`.
+3. Moments are sums of per-gene pair and variance means. Pool across traits,
    then form $P/V$, or $P_{12}/\sqrt{V_1 V_2}$ for a cross ratio, using common
    gene support.
-3. `include_genes` restricts support without changing the fit. Models with
+4. `include_genes` restricts support without changing the fit. Models with
    `within_gene_group_col` are not supported.
 
 ## Fixed-effect decomposition
