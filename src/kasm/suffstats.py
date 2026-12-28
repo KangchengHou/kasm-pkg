@@ -298,12 +298,44 @@ COVAR_PROJECTION_KEYS = (
 )
 
 
-def _select_covar_extension(extensions, name):
+def _select_covar_extension(extensions, name, with_indep=None):
+    """The covar extension of kernel ``name``; with ``with_indep`` False, an
+    extension computed with its independent kernel D gives the one without,
+    its moments with D's row and column left out."""
     if not isinstance(name, str):
         raise TypeError("extra_covar_kernel must be a string")
     if name not in extensions:
         raise KeyError(f"unknown covar kernel: {name!r}")
-    return extensions[name]
+    extension = extensions[name]
+    has_indep = len(extension.new_indices) > 1
+    if with_indep and not has_indep:
+        raise ValueError(
+            f"covar kernel {name!r} was computed without extra_covar_with_indep"
+        )
+    if with_indep is not False or not has_indep:
+        return extension
+    d = int(extension.new_indices[0])
+    keep = np.delete(np.arange(extension.layout.n_kernels), d)
+    layout = extension.layout
+    return replace(
+        extension,
+        trace=extension.trace[:, 1:],
+        quadform=extension.quadform[:, 1:],
+        pair_trace=np.delete(extension.pair_trace[:, 1:], d, axis=2),
+        layout=replace(
+            layout,
+            kernel_ids=tuple(layout.kernel_ids[i] for i in keep),
+            independent_indices=tuple(i for i in layout.independent_indices if i != d),
+            kernel_groups=tuple(layout.kernel_groups[i] for i in keep),
+        ),
+        payload=replace(
+            extension.payload,
+            **{
+                key: np.delete(getattr(extension.payload, key), d, axis=1)
+                for key in COVAR_PROJECTION_KEYS
+            },
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -781,10 +813,11 @@ class SuffStats:
             genes=base.genes,
             kernel_labels=extension.kernel_labels,
             burden_labels=extension.burden_labels,
+            maf_independent_trace=base.maf_independent_trace,
         )
 
     def save(self, path) -> None:
-        """Write the base and all compact extensions to one compressed ``.npz``."""
+        """Write the base and all compact extensions to one ``.npz``."""
         payload = dict(
             pair_trace_upper=self.pair_trace_upper,
             trace=self.trace,
@@ -799,7 +832,7 @@ class SuffStats:
         )
         _save_maf(payload, self)
         _save_extensions(payload, self)
-        np.savez_compressed(path, **payload)
+        np.savez(path, **payload)
 
     @classmethod
     def load(cls, path) -> SuffStats:
@@ -958,7 +991,7 @@ class JKSuffStats:
         )
         _save_maf(arrays, self)
         _save_extensions(arrays, self)
-        np.savez_compressed(path, **arrays)
+        np.savez(path, **arrays)
 
     @classmethod
     def load(cls, path, *, exclude_genes=None, n_jk_blocks=None):
@@ -1099,23 +1132,11 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
         np.full(layout.n_burden, -1), [position for *_, position in new_columns]
     ].astype(np.int32)
 
-    maf_model = maf_trace = independent_traces = None
+    independent_traces = None
     if model.options.maf_col is not None and model.options.maf_bins:
-        from kasm.model import Model
-
         independent_traces = np.zeros(
             (n_genes, len(layout.independent_indices), len(model.options.maf_bins))
         )
-        if not model.options.burden_by_maf:
-            options = replace(
-                model.options,
-                burden_by_maf=True,
-                burden_cols=None
-                if model.options.kernel_groups
-                else model.options.burden_cols,
-            )
-            maf_model = Model(dataset, options)
-            maf_trace = np.empty((n_genes, options.layout.n_kernels))
     diagonal_positions = [
         layout.diagonal_indices.index(i) for i in layout.independent_indices
     ]
@@ -1174,34 +1195,6 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
                 starts,
                 axis=0,
             )
-        if maf_model is not None:
-            maf_layout = maf_model.layout
-            trace_data = dict(
-                data,
-                design=np.ascontiguousarray(
-                    maf_model._design(maf_layout.burden_indices, None, rows).T
-                ),
-                owner=np.full(maf_layout.n_burden, -1, dtype=np.int32),
-                partition=None
-                if model.options.within_gene_group_col is None
-                else data["partition"],
-                diag=np.ascontiguousarray(
-                    maf_model._design(maf_layout.diagonal_indices, None, rows).T
-                ),
-                annotation=None,
-                total_het=None,
-                r_diag=None,
-            )
-            trace_target = dict(
-                _sweep_kernels(maf_layout, np.arange(maf_layout.n_burden)),
-                rows=np.zeros(0, dtype=np.int32),
-                columns=np.zeros(0, dtype=np.int32),
-                burden=np.arange(maf_layout.n_burden, dtype=np.int32),
-                new_burden=np.zeros(0, dtype=np.int32),
-                annotation=-1,
-                trace=maf_trace[g0:g1],
-            )
-            _core.gene_sweep(trace_data, [trace_target], True)
         logger.info(
             "event=suffstats_progress genes=%d/%d elapsed_seconds=%.3f",
             g1,
@@ -1220,7 +1213,7 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
         genes=tuple(dataset.genes),
         kernel_labels=base_labels,
         burden_labels=layout.burden_labels,
-        maf_trace=maf_trace,
+        maf_trace=_maf_split_trace(model),
         maf_independent_trace=independent_traces,
     )
     result = {}
@@ -1275,6 +1268,69 @@ def compute_suffstats(model, extra_enrich_cols=None) -> SuffStats:
             ),
         )
     return replace(stats, burden_extensions=result, covar_extensions=covar_extensions)
+
+
+def _maf_split_model(model):
+    """The model with its burden kernels split by MAF bin, for MAF reports."""
+    from kasm.model import Model
+
+    options = model.options
+    return Model(
+        model.dataset,
+        replace(
+            options,
+            burden_by_maf=True,
+            burden_cols=None if options.kernel_groups else options.burden_cols,
+        ),
+    )
+
+
+def _maf_split_trace(model):
+    """Each gene's trace of every kernel of the MAF-split model, None when the
+    model has no MAF bins or is split already."""
+    if not model.options.maf_bins or model.options.burden_by_maf:
+        return None
+    from kasm import _core
+
+    dataset, split = model.dataset, _maf_split_model(model)
+    layout, partition = split.layout, model.burden_partition_codes()
+    blocks, scale = dataset._panel_blocks(), model.variant_scale()
+    gene_offset = np.asarray(
+        [0, *(dataset.gene_slice(gene).stop for gene in dataset.genes)], dtype=np.int64
+    )
+    trace = np.empty((dataset.n_genes, layout.n_kernels))
+    kernels = _sweep_kernels(layout, np.arange(layout.n_burden))
+    none = np.zeros(0, dtype=np.int32)
+    for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
+        rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
+        data = dict(
+            _sweep_ld(blocks, g0, g1, rows),
+            gene_offset=gene_offset[g0 : g1 + 1] - gene_offset[g0],
+            scale=np.ascontiguousarray(scale[rows]),
+            beta=np.zeros(rows.stop - rows.start),
+            design=np.ascontiguousarray(
+                split._design(layout.burden_indices, None, rows).T
+            ),
+            owner=np.full(layout.n_burden, -1, dtype=np.int32),
+            partition=None if partition is None else partition[rows].astype(np.int32),
+            diag=np.ascontiguousarray(
+                split._design(layout.diagonal_indices, None, rows).T
+            ),
+            annotation=None,
+            total_het=None,
+            r_diag=None,
+        )
+        target = dict(
+            kernels,
+            rows=none,
+            columns=none,
+            burden=np.arange(layout.n_burden, dtype=np.int32),
+            new_burden=none,
+            annotation=-1,
+            trace=trace[g0:g1],
+        )
+        _core.gene_sweep(data, [target], True)
+    return trace
 
 
 def _sweep_kernels(layout, burden_columns):
@@ -1346,62 +1402,86 @@ def _target_slice(target, g0, g1):
 
 
 def _covar_suffstats(model, beta_tilde):
-    """Covar extensions, from each gene's scaled LD."""
+    """Covar extensions: a chunk of genes at a time, every kernel's moments
+    against the genes' scaled LD in one compiled pass."""
     if not model.options.extra_covar_kernel_functions():
         return {}, {}
-    from kasm.covar import _compute_covar_ext, _covar_extension_inputs
+    if model.options.within_gene_group_col is not None:
+        raise ValueError(
+            "extra_covar_kernel_fun cannot be combined with within_gene_group_col"
+        )
+    from kasm.covar import _NAMES_CHANGED, _covar_kernels, _kernel_error
 
     dataset, layout = model.dataset, model.layout
     index = KernelIndex.from_layout(layout)
-    covar_arrays, covar_groups = {}, {}
-    covar_names = None
-    for position, gene in enumerate(dataset.genes):
-        rows = dataset.gene_slice(gene)
-        ld = dataset.load_ldm(gene).scale(model.variant_scale(gene))
-        burden_wgts = model.burden_wgts(gene)
-        diag_weights = model.diag_kernel_weights(gene)
-        propagated = ld @ burden_wgts
-        emitted = []
-        for name, covar_ext in _covar_extension_inputs(model, gene):
-            emitted.append(name)
-            group = covar_ext["kernel_group"]
-            stats = _compute_covar_ext(
-                kernel=covar_ext["kernel"],
-                with_indep=covar_ext["with_indep"],
-                independent_indices=covar_ext["independent_indices"],
-                ldm=ld,
-                beta_tilde=beta_tilde[rows],
-                burden_wgts=burden_wgts,
-                diag_weights=diag_weights,
-                index=index,
-                propagated_burden_wgts=propagated,
-            )
-            if position == 0:
-                covar_groups[name] = group
+    diagonal_position = {k: p for p, k in enumerate(layout.diagonal_indices)}
+    independent = layout.independent_indices
+    positions = {
+        key: np.ascontiguousarray(value, dtype=np.int64)
+        for key, value in dict(
+            burden_index=index.burden_indices,
+            cross_left=index.cross_left,
+            cross_right=index.cross_right,
+            cross_index=index.cross_indices,
+            diag_index=index.diag_indices,
+            independent_index=independent,
+            independent_column=[diagonal_position[k] for k in independent],
+        ).items()
+    }
+    genes = dataset.genes
+    n_genes, n_base = dataset.n_genes, layout.n_kernels
+    blocks = dataset._panel_blocks()
+    scale = model.variant_scale()
+    gene_offset = np.asarray(
+        [0, *(dataset.gene_slice(gene).stop for gene in genes)], dtype=np.int64
+    )
+    covar_arrays, groups = {}, {}
+    for g0, g1 in _gene_chunks(gene_offset, _SWEEP_VARIANTS):
+        rows = slice(int(gene_offset[g0]), int(gene_offset[g1]))
+        offset = gene_offset[g0 : g1 + 1] - gene_offset[g0]
+        kernels = _covar_kernels(model, genes[g0:g1], offset)
+        if not covar_arrays:
+            for name, (group, _) in kernels.items():
+                groups[name] = group
+                added = 1 + model.options.kernel_groups[group]["extra_covar_with_indep"]
+                width = n_base + added
                 covar_arrays[name] = {
-                    key: np.empty(
-                        (dataset.n_genes, *np.shape(value)),
-                        dtype=np.asarray(value).dtype,
-                    )
-                    for key, value in stats.items()
+                    "pair_trace": np.empty((n_genes, added, width)),
+                    "trace": np.empty((n_genes, added)),
+                    "quadform": np.empty((n_genes, added)),
+                    "numerator_weights": np.empty((n_genes, width)),
+                    "denominator_weights": np.empty((n_genes, width)),
+                    "pair_counts": np.empty(n_genes, dtype=np.int64),
+                    "eligible": np.empty(n_genes, dtype=np.uint8),
                 }
-            if name not in covar_arrays or covar_groups[name] != group:
-                raise ValueError(
-                    "covar extension names or groups changed between genes"
-                )
-            for key, array in covar_arrays[name].items():
-                if np.shape(stats[key]) != array.shape[1:]:
-                    raise ValueError(
-                        f"covar extension {name!r} {key} shape changed between genes"
+        elif list(kernels) != list(covar_arrays):
+            raise ValueError(_NAMES_CHANGED)
+        problem = _core.covar_moments(
+            dict(
+                _sweep_ld(blocks, g0, g1, rows),
+                **positions,
+                gene_offset=offset,
+                scale=np.ascontiguousarray(scale[rows]),
+                beta=np.ascontiguousarray(beta_tilde[rows]),
+                burden=model._design(layout.burden_indices, None, rows).T,
+                diag=model._design(layout.diagonal_indices, None, rows).T,
+                n_base=n_base,
+                kernels=[
+                    dict(
+                        pairs,
+                        with_indep=covar_arrays[name]["trace"].shape[1] == 2,
+                        **{key: out[g0:g1] for key, out in covar_arrays[name].items()},
                     )
-                array[position] = stats[key]
-        if covar_names is None:
-            covar_names = tuple(emitted)
-        elif tuple(emitted) != covar_names:
-            raise ValueError(
-                "extra_covar_kernel_fun must return the same kernel names in the same order for every gene"
+                    for name, (_, pairs) in kernels.items()
+                ],
             )
-    return covar_arrays, covar_groups
+        )
+        if problem:
+            kernel, gene, text = problem
+            raise _kernel_error(list(kernels)[kernel], genes[g0 + gene], text)
+    for out in covar_arrays.values():
+        out["eligible"] = out["eligible"].astype(bool)
+    return covar_arrays, groups
 
 
 def _normalize_excluded_genes(exclude_genes, genes, kernel_group_names):
@@ -1794,27 +1874,3 @@ def _assemble_jk_blocks(base, rows, old, n_kernels):
     for key in ("ga1", "ng", "nv"):
         blocks[key] = base[key]
     return blocks
-
-
-# ---------------------------------------------------------------------------
-# Covar extensions reuse the diagonal moments of an LDM and arrays
-# ---------------------------------------------------------------------------
-
-
-def _diagonal_moments(ldm, beta_tilde, weights, propagated, index):
-    """Diagonal traces, quadratic forms, and cross-moments with burden kernels.
-
-    Propagated burden factors have shape (variants, burdens, partitions).
-    A single partition represents the ordinary unpartitioned burden design.
-    """
-    pair = np.zeros((weights.shape[1], index.n_kernels))
-    pair[:, index.burden_indices] = np.einsum(
-        "vd,vpe,vpe->dp", weights, propagated, propagated
-    )
-    pair[:, index.cross_indices] = 2 * np.einsum(
-        "vd,vce,vce->dc",
-        weights,
-        propagated[:, index.cross_left, :],
-        propagated[:, index.cross_right, :],
-    )
-    return weights.T @ ldm.diag(), weights.T @ (beta_tilde**2), pair

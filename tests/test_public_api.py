@@ -520,8 +520,11 @@ def test_grouped_fit_accepts_annotated_independent_kernels(
             },
             n_jk_blocks=1,
         )
+
+
+def test_grouped_fit_rejects_emptied_jackknife_block(synthetic_dataset):
     simple_model = kasm.Model(
-        dataset,
+        synthetic_dataset,
         kasm.KernelOptions(burden_cols=["constant"]),
     )
     simple_model.compute_suffstats()
@@ -530,20 +533,15 @@ def test_grouped_fit_accepts_annotated_independent_kernels(
     simple_model.compute_jk_suffstats(
         exclude_genes=simple_model.genes[:2], n_jk_blocks=3
     )
-    fit_with_empty_block = kasm.fit_random_effects(
-        simple_model,
-        exclude_genes=simple_model.genes[:2],
-        kernel_groups={"burden": ["constant"]},
-        n_jk_blocks=3,
-    )
-    assert fit_with_empty_block.n_jk_blocks == 3
-    np.testing.assert_allclose(
-        fit_with_empty_block.kernel_coef_jk[0], fit_with_empty_block.kernel_coef
-    )
-    np.testing.assert_allclose(
-        fit_with_empty_block.gene_coef_jk[0],
-        fit_with_empty_block.gene_coef,
-    )
+    # Its replicate would repeat the point estimate, so the standard error
+    # would be that of another number of blocks.
+    with pytest.raises(ValueError, match="every jackknife block.*empty blocks"):
+        kasm.fit_random_effects(
+            simple_model,
+            exclude_genes=simple_model.genes[:2],
+            kernel_groups={"burden": ["constant"]},
+            n_jk_blocks=3,
+        )
 
 
 def test_fit_time_grouping_keeps_overdispersion_parameters_distinct(
@@ -1182,3 +1180,40 @@ def test_boolean_psd_option_reaches_solver(synthetic_dataset, monkeypatch, enabl
     else:
         assert observed[0].psd_kernel_basis is None
         assert observed[0].psd_annotation_patterns is None
+
+
+@pytest.mark.parametrize("burden_by_maf", [True, False])
+def test_burden_extension_fit_reports_maf_components(test_dataset, burden_by_maf):
+    """MAF reporting traces survive selecting a burden extension."""
+    model = kasm.Model(
+        test_dataset,
+        kasm.KernelOptions(
+            maf_col="AF",
+            maf_bins=MAF_BINS,
+            burden_by_maf=burden_by_maf,
+            burden_cols=["constant"],
+            independent_col="constant",
+            overdispersion_cols=["am.pathogenicity"],
+        ),
+    ).compute_suffstats(extra_enrich_cols=["netsurfp.rsa_G1"])
+    extended = model.with_burden_extension("netsurfp.rsa_G1")
+    fit = kasm.fit_random_effects(extended, exclude_genes=[], n_jk_blocks=4)
+    np.testing.assert_allclose(fit.maf_components["hsq"].sum(), fit.hsq)
+
+
+def test_grouped_point_from_jk_suffstats_has_null_counts(test_dataset):
+    model = kasm.Model(
+        test_dataset,
+        kasm.KernelOptions(
+            kernel_groups={
+                "all": {
+                    "burden_cols": ["constant", "am.pathogenicity"],
+                    "overdispersion_cols": ["constant"],
+                }
+            }
+        ),
+    ).compute_suffstats()
+    stats = model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=4)
+    point = kasm.fit_random_effects(stats).point
+    assert point["kernel_group"].to_list() == [None, "all"]
+    assert point["n_genes"].to_list() == [len(model.genes), None]

@@ -12,9 +12,10 @@ runnable against `tests/data/n50/` and update it with interface changes.
 - Prefer reliable established libraries. Check existing dependency APIs and types
   before reimplementing capabilities or adding packages.
 - Use Python, Polars tables, and NumPy/SciPy numerics. The hot numerical core
-  (the per-gene LD sweep, LD panel loading, alternating random-effect fits and
-  the burden weight objective) is C++17 in `src/cpp/`, bound with nanobind as
-  `kasm._core` and calling SciPy's LAPACK; keep it single-threaded.
+  (the per-gene LD sweep, covar-extension moments, LD panel loading, alternating
+  random-effect fits and the burden weight objective) is C++17 in `src/cpp/`,
+  bound with nanobind as `kasm._core` and calling SciPy's LAPACK; keep it
+  single-threaded.
   Numerical computations take NumPy arrays and SciPy CSR buffers, not pandas, Dataset, or Model.
 - `kasm.fitting` keeps a Python twin of the compiled fit for PSD-constrained fits;
   change `src/cpp/fit.cpp` and the twin together (`tests/test_compiled_fits.py`
@@ -30,6 +31,9 @@ runnable against `tests/data/n50/` and update it with interface changes.
   compute SEs from valid raw JK estimates. Never discard estimates, mask SEs, or
   increase budgets solely for nonconvergence. Missing/non-finite outputs, invalid
   geometry, rank failures, and inner-solver failures still raise.
+  Exception: exactly collinear kernels of an enrichment extension are dropped
+  before the fit, from the point and every delete-block fit, and logged. Never
+  drop baseline kernels.
 - Dataset is immutable and Polars-native, with explicit `variant` and `gene`
   columns. Canonical `[chr]:[pos]:[ref]:[alt]` IDs define genomic ordering and LD alignment.
 - Missing genes use identity LD with a warning, not an error; off-panel variants
@@ -38,6 +42,7 @@ runnable against `tests/data/n50/` and update it with interface changes.
   genes remain the analysis and jackknife units.
 - Random JK preparation requires explicit `exclude_genes`; prepared fits reuse
   stored exclusions. Fixed fits require explicit `include_genes`.
+- Every jackknife block must keep a gene, in grouped fits too; an emptied block raises.
 - Simulations transport unscaled per-allele effects across SE/MAF scales, not h².
 
 ## Development

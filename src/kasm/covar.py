@@ -1,8 +1,8 @@
 """Covar extension statistics and effect-covar estimators.
 
-Each named covar kernel is fitted as ``base + one covar kernel``. The
-callable's sparse matrices therefore live only for one gene and are reduced
-immediately; no covar kernel-by-covar kernel trace tensor is retained.
+Each named covar kernel is fitted as ``base + one covar kernel``. Its
+moments are reduced gene by gene, so no covar kernel-by-covar kernel trace
+tensor is retained.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import numpy as np
 import scipy.sparse as sps
 
 from kasm import fitting
-from kasm.suffstats import _diagonal_moments
 
 
 @dataclass(frozen=True)
@@ -43,7 +42,7 @@ class CovarResult:
             raise ValueError("point/jk moments must be finite")
 
     def save(self, path) -> None:
-        np.savez_compressed(
+        np.savez(
             path,
             point=self.point,
             jk=self.jk,
@@ -62,179 +61,146 @@ class CovarResult:
             )
 
 
-def _produce_covar_kernels(model, frame):
-    names, kernel_groups, kernels = [], [], []
-    for kernel_group, function in model.options.extra_covar_kernel_functions():
-        produced = function(frame.clone())
-        if not isinstance(produced, Mapping) or not produced:
+def _listed_runs(matrix, support):
+    """A gene's matrix of pairs as runs of consecutive columns: each row's number
+    of runs, and every run's first column and the column after its last."""
+    n = len(support)
+    if not sps.issparse(matrix):
+        matrix = np.asarray(matrix)
+    if matrix.shape != (n, n):
+        raise ValueError(f"has shape {matrix.shape}, expected {(n, n)}")
+    if sps.issparse(matrix):
+        matrix = sps.csr_matrix(matrix, copy=True)
+        matrix.sum_duplicates()
+        listed = matrix.data != 0
+        if (matrix.data[listed] != 1).any():
+            raise ValueError("must be binary")
+        row = np.repeat(np.arange(n), np.diff(matrix.indptr))[listed]
+        start = matrix.indices[listed].astype(np.int64)
+        code = row * n + start
+        diagonal = (row == start).any()
+        symmetric = np.array_equal(code, np.sort(start * n + row))
+        # A run starts where the entry before it is not its neighbour.
+        first = np.ones(len(code), dtype=bool)
+        first[1:] = (np.diff(code) != 1) | (np.diff(row) != 0)
+        stop = start[np.append(first[1:], True)[: len(code)]] + 1
+        row, start = row[first], start[first]
+    else:
+        pairs = matrix.astype(bool)
+        if matrix.dtype != bool and not np.array_equal(matrix, pairs):
+            raise ValueError("must be binary")
+        diagonal, symmetric = pairs.diagonal().any(), np.array_equal(pairs, pairs.T)
+        padded = np.zeros((n, n + 2), dtype=bool)
+        padded[:, 1:-1] = pairs
+        row, edge = np.divmod(np.flatnonzero(padded[:, 1:] != padded[:, :-1]), n + 1)
+        row, start, stop = row[::2], edge[::2], edge[1::2]
+    if diagonal:
+        raise ValueError("must have zero diagonal")
+    if not symmetric:
+        raise ValueError("must be symmetric")
+    if not support[row].all():
+        raise ValueError("has entries outside its kernel group support")
+    return np.bincount(row, minlength=n), start.astype(np.int32), stop.astype(np.int32)
+
+
+_ARRAY_KEYS = {"groups", "position", "low", "high", "exclude"}
+
+
+def _store_kernel(out, g, rows, kernel):
+    """Store the kernel of the ``g``-th gene, whose variants are ``rows``, in the
+    arrays that ``_core.covar_moments`` takes. Raises ValueError with what is wrong
+    with the kernel."""
+    if not isinstance(kernel, Mapping):
+        out["listed_only"][g], listed = True, kernel
+    elif "groups" not in kernel or not kernel.keys() <= _ARRAY_KEYS:
+        raise ValueError(
+            "must have groups, and may have position, low, high and exclude; it has "
+            f"{sorted(kernel)}"
+        )
+    else:
+        shape = (rows.stop - rows.start,)
+        groups = np.asarray(kernel["groups"])
+        position = np.asarray(kernel.get("position", out["position"][rows]))
+        high = np.asarray(kernel.get("high", np.inf))
+        if groups.dtype.kind not in "biu":
+            raise ValueError("must have integer or Boolean groups")
+        if not groups.shape == position.shape == shape or high.shape not in ((), shape):
             raise ValueError(
-                "extra_covar_kernel_fun must return a non-empty mapping of names "
-                "to sparse matrices"
+                "must have one group and position, and at most one high, per variant"
             )
-        for local_name, kernel in produced.items():
-            if not isinstance(local_name, str) or not local_name or ":" in local_name:
+        # A Boolean group is code 0 for its members, -1 for the others.
+        out["group"][rows] = groups.astype(np.int64) - (groups.dtype == bool)
+        out["position"][rows] = position
+        out["low"][g] = kernel.get("low", 0.0)
+        out["high"][rows] = high
+        listed = kernel.get("exclude")
+    if listed is not None:
+        count, start, stop = _listed_runs(listed, out["support"][rows])
+        out["listed_ptr"][rows.start + 1 : rows.stop + 1] = count
+        out["listed_start"].append(start)
+        out["listed_stop"].append(stop)
+
+
+_NAMES_CHANGED = (
+    "extra_covar_kernel_fun must return the same kernel names in the same order for "
+    "every gene"
+)
+
+
+def _covar_kernels(model, genes, offset):
+    """Every covar kernel of consecutive genes from the caller's functions, by its
+    qualified name: its kernel group and its arrays over the genes' variants, of
+    which gene ``g`` has ``offset[g]:offset[g + 1]``."""
+    dataset, kernels = model.dataset, {}
+    n = int(offset[-1])
+    first = dataset.gene_slice(genes[0]).start
+    for group, function in model.options.extra_covar_kernel_functions():
+        column = model.options.kernel_groups[group]["independent_col"]
+        support = dataset.variant_values(column)[first : first + n].astype(bool)
+        named = {}
+        for g, gene in enumerate(genes):
+            produced = function(dataset.variant_df(gene))
+            if not isinstance(produced, Mapping) or not produced:
                 raise ValueError(
-                    "covar kernel names must be non-empty and cannot contain ':'"
+                    "extra_covar_kernel_fun must return a non-empty mapping of names "
+                    "to kernels"
                 )
-            names.append(f"{kernel_group}:{local_name}")
-            kernel_groups.append(kernel_group)
-            kernels.append(kernel)
-    if not names:
-        raise ValueError("no extra_covar_kernel_fun is configured")
-    if len(set(names)) != len(names):
-        raise ValueError("covar kernel names must be unique")
-    return tuple(names), tuple(kernel_groups), kernels
+            if named and list(produced) != list(named):
+                raise ValueError(_NAMES_CHANGED)
+            for name, kernel in produced.items():
+                if name not in named:
+                    if not isinstance(name, str) or not name or ":" in name:
+                        raise ValueError(
+                            "covar kernel names must be non-empty and cannot contain "
+                            "':'"
+                        )
+                    named[name] = dict(
+                        support=support,
+                        group=np.full(n, -1),
+                        position=np.zeros(n),
+                        low=np.zeros(len(genes)),
+                        high=np.full(n, np.inf),
+                        listed_only=np.zeros(len(genes), dtype=bool),
+                        listed_ptr=np.zeros(n + 1, dtype=np.int64),
+                        listed_start=[np.empty(0, dtype=np.int32)],
+                        listed_stop=[np.empty(0, dtype=np.int32)],
+                    )
+                try:
+                    _store_kernel(
+                        named[name], g, slice(offset[g], offset[g + 1]), kernel
+                    )
+                except ValueError as error:
+                    raise _kernel_error(f"{group}:{name}", gene, error) from None
+        for name, out in named.items():
+            for key in ("listed_start", "listed_stop"):
+                out[key] = np.concatenate(out[key])
+            np.cumsum(out["listed_ptr"], out=out["listed_ptr"])
+            kernels[f"{group}:{name}"] = group, out
+    return kernels
 
 
-def _validate_covar_kernel(
-    matrix, size: int, name: str, gene: str, support=None
-) -> sps.csr_matrix:
-    kernel = sps.csr_matrix(matrix, dtype=float, copy=True)
-    if kernel.shape != (size, size):
-        raise ValueError(
-            f"covar kernel {name!r} for {gene!r} has shape "
-            f"{kernel.shape}, expected {(size, size)}"
-        )
-    kernel.sum_duplicates()
-    kernel.eliminate_zeros()
-    if not np.isfinite(kernel.data).all():
-        raise ValueError(f"covar kernel {name!r} for {gene!r} must be finite")
-    if (kernel.data < 0).any():
-        raise ValueError(f"covar kernel {name!r} for {gene!r} must be nonnegative")
-    if np.any(kernel.data != 1):
-        raise ValueError(f"covar kernel {name!r} for {gene!r} must be binary")
-    if np.any(kernel.diagonal() != 0):
-        raise ValueError(f"covar kernel {name!r} for {gene!r} must have zero diagonal")
-    difference = kernel - kernel.T
-    if difference.nnz and np.max(np.abs(difference.data)) > 1e-12:
-        raise ValueError(f"covar kernel {name!r} for {gene!r} must be symmetric")
-    if support is not None and kernel[np.flatnonzero(~support)].nnz:
-        raise ValueError(
-            f"covar kernel {name!r} for {gene!r} has entries outside its "
-            "kernel group support"
-        )
-    return kernel
-
-
-def _covar_extension_inputs(model, gene):
-    """Generate each sparse covar extension on its owning group's support."""
-    if model.options.within_gene_group_col is not None:
-        raise ValueError(
-            "extra_covar_kernel_fun cannot be combined with within_gene_group_col"
-        )
-    frame = model.dataset.variant_df(gene)
-    names, groups, kernels = _produce_covar_kernels(model, frame)
-    for name, group, kernel in zip(names, groups, kernels, strict=True):
-        support = (
-            frame[model.options.kernel_groups[group]["independent_col"]]
-            .to_numpy()
-            .astype(bool)
-        )
-        yield (
-            name,
-            {
-                "kernel_group": group,
-                "kernel": _validate_covar_kernel(
-                    kernel, len(frame), name, gene, support
-                ),
-                "independent_indices": model.layout.independent_indices,
-                "with_indep": model.options.kernel_groups[group][
-                    "extra_covar_with_indep"
-                ],
-            },
-        )
-
-
-def _compute_covar_ext(
-    *,
-    kernel,
-    independent_indices,
-    ldm,
-    beta_tilde,
-    burden_wgts,
-    diag_weights,
-    index,
-    propagated_burden_wgts,
-    with_indep=False,
-):
-    """One sparse covar extension's rectangular moments and projection weights."""
-    n_base = index.n_kernels
-    n_added = 2 if with_indep else 1
-    covar_ext = {
-        "pair_trace": np.zeros((n_added, n_base + n_added)),
-        "trace": np.zeros(n_added),
-        "quadform": np.zeros(n_added),
-        "numerator_weights": np.zeros(n_base + n_added),
-        "denominator_weights": np.zeros(n_base + n_added),
-        "pair_counts": round(float(kernel.sum()) / 2),
-        "eligible": bool(kernel.nnz),
-    }
-    ordered = float(kernel.sum())
-    if ordered <= 0:
-        return covar_ext
-    kernel_stats = ldm.kernel_trace_stats(kernel)
-    covar_ext["trace"][-1] = kernel_stats.trace
-    covar_ext["quadform"][-1] = float(beta_tilde @ (kernel @ beta_tilde))
-    covar_ext["pair_trace"][-1, -1] = kernel_stats.self_pair_trace
-    projection = propagated_burden_wgts.T @ (kernel @ propagated_burden_wgts)
-    for position, base_index in enumerate(index.burden_indices):
-        covar_ext["pair_trace"][-1, base_index] = projection[position, position]
-    for left, right, base_index in zip(
-        index.cross_left, index.cross_right, index.cross_indices
-    ):
-        covar_ext["pair_trace"][-1, base_index] = 2.0 * projection[left, right]
-    if index.diag_indices.size:
-        covar_ext["pair_trace"][-1, index.diag_indices] = (
-            diag_weights.T @ kernel_stats.diag_pair_weights
-        )
-    kernel_projection = burden_wgts.T @ (kernel @ burden_wgts) / ordered
-    pair_degree = np.asarray(kernel.sum(axis=1)).ravel()
-    denominator_projection = (
-        burden_wgts.T @ (pair_degree[:, None] * burden_wgts) / ordered
-    )
-    for key, projection in zip(
-        ("numerator_weights", "denominator_weights"),
-        (kernel_projection, denominator_projection),
-        strict=True,
-    ):
-        for position, base_index in enumerate(index.burden_indices):
-            covar_ext[key][base_index] = projection[position, position]
-        for left, right, base_index in zip(
-            index.cross_left, index.cross_right, index.cross_indices
-        ):
-            covar_ext[key][base_index] = 2.0 * projection[left, right]
-    diagonal_position = {
-        base_index: position for position, base_index in enumerate(index.diag_indices)
-    }
-    for independent in independent_indices:
-        covar_ext["denominator_weights"][independent] = float(
-            pair_degree @ diag_weights[:, diagonal_position[independent]] / ordered
-        )
-    covar_ext["numerator_weights"][-1] = 1.0
-    if with_indep:
-        covar_membership = (pair_degree > 0).astype(float)
-        # Match the independent kernel convention: binary membership in the
-        # unscaled kernel; the existing scaled LD supplies the variant scale.
-        trace, quadform, pair = _diagonal_moments(
-            ldm,
-            beta_tilde,
-            covar_membership[:, None],
-            propagated_burden_wgts[:, :, None],
-            index,
-        )
-        covar_ext["trace"][0] = trace[0]
-        covar_ext["quadform"][0] = quadform[0]
-        covar_ext["pair_trace"][0, :n_base] = pair[0]
-        diagonal = ldm.diag_pair_trace(
-            covar_membership[:, None], np.column_stack((diag_weights, covar_membership))
-        )[0]
-        covar_ext["pair_trace"][0, index.diag_indices] = diagonal[:-1]
-        covar_ext["pair_trace"][0, -2] = diagonal[-1]
-        covar_ext["pair_trace"][0, -1] = covar_ext["pair_trace"][-1, -2] = (
-            covar_membership @ kernel_stats.diag_pair_weights
-        )
-        covar_ext["denominator_weights"][-2] = pair_degree @ covar_membership / ordered
-    return covar_ext
+def _kernel_error(name, gene, problem):
+    return ValueError(f"covar kernel {name!r} for {gene!r} {problem}")
 
 
 # ---------------------------------------------------------------------------
@@ -243,61 +209,94 @@ def _compute_covar_ext(
 
 
 def _group_projection(model, group_col, group_col2):
-    """Compute selected additive moments directly, without pair matrices."""
+    """Compute selected additive moments directly, without pair matrices.
+
+    Every gene's moments come from per-gene sums over its indicated variants,
+    formed for all genes at once from those variants' rows alone.
+    """
     is_self = group_col == group_col2
     layout = model.layout
-    diagonal_position = {
-        index: position for position, index in enumerate(layout.diagonal_indices)
-    }
-    burden_indices = [
+    frame = model.dataset.variant_df()
+    masks = {}
+    for column in dict.fromkeys((group_col, group_col2)):
+        if column not in frame.columns:
+            raise ValueError(f"unknown covariance indicator column: {column!r}")
+        values = frame[column].to_numpy()
+        if frame[column].null_count() or not np.isin(values, [0, 1]).all():
+            raise ValueError(
+                f"covariance indicator {column!r} must contain only non-null 0/1 values"
+            )
+        masks[column] = values.astype(bool)
+    ma, mb = masks[group_col], masks[group_col2]
+    if not is_self and (ma & mb).any():
+        raise ValueError("cross-covariance indicator columns must not overlap")
+
+    sizes = np.fromiter(
+        model.dataset.variants_per_gene.values(), dtype=np.intp, count=len(model.genes)
+    )
+    starts = np.cumsum(sizes) - sizes
+
+    def indicated(mask):
+        """The indicated rows, each gene's count of them, and a function
+        summing values on those rows by gene."""
+        rows = np.flatnonzero(mask)
+        first = np.searchsorted(rows, starts)
+        counts = np.diff(first, append=len(rows))
+        occupied = counts > 0
+
+        def per_gene(values):
+            sums = np.zeros((len(starts), *values.shape[1:]))
+            if rows.size:
+                sums[occupied] = np.add.reduceat(values, first[occupied], axis=0)
+            return sums
+
+        return rows, counts, per_gene
+
+    rows_a, na, per_gene = indicated(ma)
+    rows_b, nb, per_gene_b = (rows_a, na, per_gene) if is_self else indicated(mb)
+    pairs = na * (na - 1) // 2 if is_self else na * nb
+    has_pairs = pairs > 0
+    table = np.zeros((len(starts), layout.n_kernels, 2 if is_self else 1))
+    burden = model._design(layout.burden_indices, None, rows_a)
+    sum_a = per_gene(burden)
+    sum_b = (
+        sum_a
+        if is_self
+        else per_gene_b(model._design(layout.burden_indices, None, rows_b))
+    )
+    if is_self:
+        cov_denominator = (na * (na - 1)).astype(float)
+    else:
+        cov_denominator = (2 * na * nb).astype(float)
+    for kernel, left, right in (
         *((index, p, p) for p, index in enumerate(layout.burden_indices)),
         *(
             (index, left, right)
             for (left, right), index in zip(layout.cross_pairs, layout.cross_indices)
         ),
-    ]
-    rows, pairs = [], []
-    for gene in model.genes:
-        frame = model.dataset.variant_df(gene)
-        masks = {}
-        for column in dict.fromkeys((group_col, group_col2)):
-            if column not in frame.columns:
-                raise ValueError(f"unknown covariance indicator column: {column!r}")
-            values = frame[column].to_numpy()
-            if frame[column].null_count() or not np.isin(values, [0, 1]).all():
-                raise ValueError(
-                    f"covariance indicator {column!r} must contain only non-null 0/1 values"
-                )
-            masks[column] = values.astype(bool)
-        ma, mb = masks[group_col], masks[group_col2]
-        if not is_self and (ma & mb).any():
-            raise ValueError("cross-covariance indicator columns must not overlap")
-        na, nb = int(ma.sum()), int(mb.sum())
-        count = na * (na - 1) // 2 if is_self else na * nb
-        table = np.zeros((layout.n_kernels, 2 if is_self else 1))
-        pairs.append(count)
-        if count:
-            burden = model.burden_wgts(gene)
-            diagonal = model.diag_kernel_weights(gene) if is_self else None
-            for kernel, left, right in burden_indices:
-                u, v = burden[:, left], burden[:, right]
-                factor = 2.0 if kernel in layout.cross_indices else 1.0
-                if is_self:
-                    covariance = (u[ma].sum() * v[ma].sum() - (u[ma] * v[ma]).sum()) / (
-                        na * (na - 1)
-                    )
-                else:
-                    covariance = (
-                        u[ma].sum() * v[mb].sum() + v[ma].sum() * u[mb].sum()
-                    ) / (2 * na * nb)
-                table[kernel, 0] = factor * covariance
-                if is_self:
-                    table[kernel, 1] = factor * (u[ma] * v[ma]).mean()
-            if is_self:
-                for index in layout.independent_indices:
-                    table[index, 1] = diagonal[ma, diagonal_position[index]].mean()
-        rows.append(table)
-    return np.stack(rows), np.asarray(pairs, dtype=np.int64)
+    ):
+        factor = 2.0 if kernel in layout.cross_indices else 1.0
+        if is_self:
+            product = per_gene(burden[:, left] * burden[:, right])
+            covariance = sum_a[:, left] * sum_a[:, right] - product
+            np.divide(product, na, out=table[:, kernel, 1], where=has_pairs)
+            table[:, kernel, 1] *= factor
+        else:
+            covariance = (
+                sum_a[:, left] * sum_b[:, right] + sum_a[:, right] * sum_b[:, left]
+            )
+        np.divide(covariance, cov_denominator, out=table[:, kernel, 0], where=has_pairs)
+        table[:, kernel, 0] *= factor
+    if is_self:
+        independent = model._design(layout.independent_indices, None, rows_a)
+        for position, index in enumerate(layout.independent_indices):
+            np.divide(
+                per_gene(independent[:, position]),
+                na,
+                out=table[:, index, 1],
+                where=has_pairs,
+            )
+    return table, pairs.astype(np.int64)
 
 
 def compute_random_covar(
@@ -366,29 +365,30 @@ def compute_random_covar(
     if not keep.any():
         raise ValueError("no eligible genes for the requested covariance readout")
     annot = model.gene_annot_matrix()
-    heritable = np.isin(fit.kernel_labels, fit.heritable_labels)
-
-    def contract(gene_coef, kernel_coef, selected):
-        eta = (annot @ np.asarray(gene_coef, dtype=float)) * gene_group_mask
-        scales = np.zeros((len(genes), model.n_kernels))
-        scales[:, heritable] = eta[:, kernel_groups[heritable]]
-        return np.einsum(
-            "gk,gks,k->s",
-            scales[selected],
-            projection[selected],
-            np.asarray(kernel_coef, dtype=float),
-        )
-
-    point = contract(fit.gene_coef, fit.kernel_coef, keep)
-    jk = np.stack(
-        [
-            contract(
-                fit.gene_coef_jk[block],
-                fit.kernel_coef_jk[block],
-                keep & ((fit.n_jk_blocks == 1) | (block_of != block)),
-            )
-            for block in range(fit.n_jk_blocks)
-        ]
+    heritable = np.flatnonzero(np.isin(fit.kernel_labels, fit.heritable_labels))
+    groups = kernel_groups[heritable]
+    # Each block's kept genes, summed against every gene annotation, so the
+    # point is the total and a replicate is the total less its block.
+    weighted = projection[:, heritable] * gene_group_mask[:, groups, None]
+    n_blocks = fit.n_jk_blocks
+    sums = np.empty((n_blocks, annot.shape[1], weighted[0].size))
+    for block in range(n_blocks):
+        rows = np.flatnonzero(keep & (block_of == block))
+        sums[block] = annot[rows].T @ weighted[rows].reshape(len(rows), sums.shape[2])
+    sums = sums.reshape(n_blocks, annot.shape[1], *weighted.shape[1:])
+    total = sums.sum(axis=0)
+    delete = total[None] if n_blocks == 1 else total - sums
+    point = np.einsum(
+        "ak,k,aks->s",
+        np.asarray(fit.gene_coef, dtype=float)[:, groups],
+        np.asarray(fit.kernel_coef, dtype=float)[heritable],
+        total,
+    )
+    jk = np.einsum(
+        "bak,bk,baks->bs",
+        np.asarray(fit.gene_coef_jk, dtype=float)[:, :, groups],
+        np.asarray(fit.kernel_coef_jk, dtype=float)[:, heritable],
+        delete,
     )
     return CovarResult(point, jk, int(keep.sum()), int(pair_counts[keep].sum()))
 
@@ -397,7 +397,8 @@ def _project_covar_fit(stats, fit, extension):
     """Project additive moments from one full augmented fit."""
     n_blocks = stats.n_jk_blocks
 
-    positions = [extension.kernel_labels.index(label) for label in fit.kernel_labels]
+    labels = extension.kernel_labels
+    positions = [labels.index(label) for label in fit.kernel_labels]
     scales = np.ones((len(stats.gene_annot_names), len(fit.kernel_groups)))
     heritable = np.isin(fit.kernel_labels, fit.heritable_labels)
     scales[:, heritable] = fit.gene_coef[:, fit.kernel_groups[heritable]]

@@ -25,6 +25,7 @@ from kasm.kernels import KernelOptions
 from kasm.suffstats import (
     JKSuffStats,
     SuffStats,
+    _maf_split_trace,
     compute_jk_suffstats,
     compute_suffstats,
 )
@@ -78,8 +79,10 @@ class Model:
 
         ``compute_suffstats(extra_enrich_cols=...)`` reduces every requested
         extension alongside the base model in one LD pass. This method selects
-        one of those ordinary augmented models without reloading LD. It does
-        not assign enrichment semantics to the column.
+        one of those ordinary augmented models without repeating that pass;
+        with MAF bins and burden kernels that they do not split, it computes
+        the traces of the MAF report. It does not assign enrichment semantics
+        to the column.
         """
         base = self._require_suffstats()
         if column in (self.options.burden_cols or ()):
@@ -90,7 +93,9 @@ class Model:
                 f"compute_suffstats(extra_enrich_cols=[{column!r}]) first"
             )
         extended = self._with_burden_column(column)
-        extended.suffstats = base.with_burden_extension(column)
+        extended.suffstats = replace(
+            base.with_burden_extension(column), maf_trace=_maf_split_trace(extended)
+        )
         return extended
 
     def _with_burden_column(self, column: str) -> Model:
@@ -321,18 +326,27 @@ class Model:
         )
 
     def _design(
-        self, kernel_indices, gene: str | None, rows: slice | None = None, out=None
+        self,
+        kernel_indices,
+        gene: str | None,
+        rows: slice | np.ndarray | None = None,
+        out=None,
     ):
         """Stack each kernel's annotation column, masked to its MAF bin.
 
-        Rows are one gene's, the given slice, or every variant. Callers that
-        walk every gene should build the design over many genes at once
-        rather than one gene at a time. The result is column-major: the
-        transpose of a (kernels, m) array, ``out`` when given.
+        Rows are one gene's, the given slice or row indices, or every
+        variant. Callers that walk every gene should build the design over
+        many genes at once rather than one gene at a time. The result is
+        column-major: the transpose of a (kernels, m) array, ``out`` when
+        given.
         """
         if rows is None:
             rows = slice(None) if gene is None else self.dataset.gene_slice(gene)
-        m = len(range(*rows.indices(self.dataset.n_variants)))
+        m = (
+            len(range(*rows.indices(self.dataset.n_variants)))
+            if isinstance(rows, slice)
+            else len(rows)
+        )
 
         # Filled column by column into a column-major array: each copy is
         # contiguous, and the transpose is a free row-major (kernels, m) view.

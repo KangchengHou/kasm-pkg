@@ -22,6 +22,9 @@ import polars as pl
 from kasm import fitting
 from kasm._logging import logger
 
+# Variants scored at a time.
+_SCORE_ROWS = 1 << 15
+
 
 @dataclass(frozen=True)
 class RandomFit:
@@ -141,12 +144,19 @@ class RandomFit:
                 self.kernel_labels, self.heritable_labels
             )
             deleted = self.variance_jk[:, selected].sum(axis=1)
+            # Counting a group's variants needs the Model, so a fit from saved
+            # statistics has none.
+            counts = (
+                (None, None)
+                if self.kernel_group_counts is None
+                else self.kernel_group_counts[position]
+            )
             rows.append(
                 (
                     name,
                     float(self.variance[selected].sum()),
                     float(fitting.jackknife_se(deleted[:, None])[0]),
-                    *self.kernel_group_counts[position],
+                    *counts,
                 )
             )
         return pl.DataFrame(
@@ -264,7 +274,7 @@ class RandomFit:
         }
 
     def save(self, path) -> None:
-        """Write to a compressed ``.npz``."""
+        """Write to an ``.npz``."""
         stored = dict(  # noqa: C408
             kernel_coef=self.kernel_coef,
             gene_coef=self.gene_coef,
@@ -303,7 +313,7 @@ class RandomFit:
             value = getattr(self, name)
             if value is not None:
                 stored[name] = self._frame_bytes(value)
-        np.savez_compressed(path, **stored)
+        np.savez(path, **stored)
 
     @classmethod
     def load(cls, path) -> RandomFit:
@@ -407,7 +417,6 @@ class RandomFit:
 
         options = KernelOptions.from_recorded(self.kernel_options)
         model = Model(dataset, options)
-        burden_wgts = model.burden_wgts()
         # Match coefficients by label to support reordered MAF bins.
         layout = model.layout
         scoring_indices = (
@@ -422,21 +431,24 @@ class RandomFit:
         if missing:
             raise ValueError(f"this fit has no coefficient for kernels {missing}")
 
-        effsq = np.zeros(burden_wgts.shape[0])
+        def coefficient(kernel):
+            return coefficients[layout.kernel_ids[kernel].label]
 
-        def accumulate(kernel: int, values: np.ndarray) -> None:
-            effsq[:] += coefficients[layout.kernel_ids[kernel].label] * values
-
-        for column, kernel in enumerate(layout.burden_indices):
-            accumulate(kernel, burden_wgts[:, column] ** 2)
-        for kernel, (left, right) in zip(layout.cross_indices, layout.cross_pairs):
-            accumulate(kernel, 2.0 * burden_wgts[:, left] * burden_wgts[:, right])
-        diagonal_wgts = model.diag_kernel_weights()
-        diagonal_position = {
-            index: position for position, index in enumerate(layout.diagonal_indices)
-        }
-        for index in layout.independent_indices:
-            accumulate(index, diagonal_wgts[:, diagonal_position[index]])
+        # A run of variants at a time, so that the designs stay small.
+        effsq = np.zeros(dataset.n_variants)
+        for start in range(0, dataset.n_variants, _SCORE_ROWS):
+            rows = slice(start, min(start + _SCORE_ROWS, dataset.n_variants))
+            total = effsq[rows]
+            burden = model._design(layout.burden_indices, None, rows)
+            for column, kernel in enumerate(layout.burden_indices):
+                total += coefficient(kernel) * burden[:, column] ** 2
+            for kernel, (left, right) in zip(layout.cross_indices, layout.cross_pairs):
+                total += coefficient(kernel) * (
+                    2.0 * burden[:, left] * burden[:, right]
+                )
+            independent = model._design(layout.independent_indices, None, rows)
+            for column, kernel in enumerate(layout.independent_indices):
+                total += coefficient(kernel) * independent[:, column]
 
         return (
             dataset.variant_df()
@@ -588,6 +600,56 @@ def _prepare_gene_coef(values, annotations, kernel_group_names, context):
             raise ValueError(f"{label} values must be nonnegative")
         columns.append(column)
     return np.column_stack(columns)
+
+
+def _drop_collinear(stats, candidates, init_gene_coef=None) -> tuple[str, ...]:
+    """Leave collinear kernels out of a fit, and return their labels.
+
+    Of ``candidates``, those to keep first first, a kernel is dropped if it
+    depends linearly on the other heritable kernels, over all genes or without
+    one of the jackknife blocks, so that every fit has the same kernels. Its
+    moments in ``stats.blocks`` become zero, which the solver takes as absent.
+    """
+    layout, heritable = stats.layout, stats.heritable
+    gene_coef = np.ones(len(stats.gene_annot_names))
+    if init_gene_coef is not None:
+        grouped = stats.kernel_options.get("kernel_groups") is not None
+        gene_coef = _prepare_gene_coef(
+            init_gene_coef,
+            tuple(stats.gene_annot_names),
+            tuple(layout.kernel_group_names) if grouped else (),
+            "init_gene_coef",
+        )[:, 0]
+    pairs = stats.blocks["pt1"][:, heritable][:, :, heritable] @ gene_coef**2
+    total = pairs.sum(axis=0)
+    systems = np.concatenate([total[None], total - pairs])
+    # Unit diagonals; a kernel absent from a system depends on nothing there.
+    diagonal = np.einsum("bii->bi", systems)
+    scale = np.sqrt(np.where(diagonal > 0, diagonal, 1.0))
+    systems = systems / (scale[:, :, None] * scale[:, None, :])
+    np.einsum("bii->bi", systems)[diagonal <= 0] = 1.0
+
+    def deficient(kept):
+        values = np.linalg.svd(systems[:, kept][:, :, kept], compute_uv=False)
+        # A little more than the solver's own tolerance, which it must pass.
+        tolerance = 8 * len(heritable) * np.finfo(float).eps * values[:, 0]
+        return (values[:, -1] <= tolerance).any()
+
+    if not deficient(np.arange(len(heritable))):
+        return ()
+    position = {int(kernel): i for i, kernel in enumerate(heritable)}
+    kept = [i for kernel, i in position.items() if kernel not in candidates]
+    dropped = []
+    for kernel in candidates:
+        if deficient([*kept, position[kernel]]):
+            dropped.append(kernel)
+        else:
+            kept.append(position[kernel])
+    for key in ("pt0", "pt1", "tr0", "tr1", "qf0", "qf1"):
+        stats.blocks[key][:, dropped] = 0.0
+        if key.startswith("pt"):
+            stats.blocks[key][:, :, dropped] = 0.0
+    return tuple(stats.kernel_labels[kernel] for kernel in sorted(dropped))
 
 
 def _fit_random_effects(
@@ -748,19 +810,9 @@ def _fit_random_effects(
             )
         )
 
-    live = [set(stats[name].live_blocks.tolist()) for name in models]
-    missing = set(range(n_jk_blocks)) - set().union(*live)
-    if (
-        not supplied_mapping
-        and kernel_group_names_by_model["model"]
-        and not isinstance(stats["model"].excluded_genes, dict)
-    ):
-        # Grouped fits can have empty blocks on their retained support.
-        missing = set()
-    if missing:
-        raise ValueError(
-            f"every jackknife block must contain a retained gene; empty blocks: {sorted(missing)}"
-        )
+    fitting.require_nonempty_blocks(
+        np.concatenate([stat.live_blocks for stat in stats.values()]), n_jk_blocks
+    )
 
     started = time.monotonic()
     logger.info(
@@ -876,6 +928,24 @@ def _fit_random_effects(
     return output
 
 
+def _nonzero_variant_counts(dataset, columns):
+    """Per gene, its variants nonzero in any of ``columns``. Read-only, and
+    kept with the dataset, since every fit on it reports the same counts."""
+    key = ("nonzero_variant_counts", frozenset(columns))
+    counts = dataset._derived.get(key)
+    if counts is None:
+        sizes = np.fromiter(
+            dataset.variants_per_gene.values(), dtype=np.intp, count=dataset.n_genes
+        )
+        selected = np.zeros(dataset.n_variants, dtype=bool)
+        for column in columns:
+            selected |= dataset.variant_values(column) != 0
+        counts = np.add.reduceat(selected, np.cumsum(sizes) - sizes, dtype=np.int64)
+        counts.flags.writeable = False
+        dataset._derived[key] = counts
+    return counts
+
+
 def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
     """Finish geometry-dependent reports before releasing the training model."""
     from kasm.api import (
@@ -912,17 +982,10 @@ def _assemble_random_reports(result, model, stats=None, *, include_maf=True):
             }
             for position in range(len(result.kernel_group_names))
         ]
-        for gene_index, gene in enumerate(model.genes):
-            for position in range(len(result.kernel_group_names)):
-                if not gene_group_mask[gene_index, position]:
-                    continue
-                selected = np.column_stack(
-                    [
-                        model.dataset.variant_values(column, gene) != 0
-                        for column in columns[position]
-                    ]
-                ).any(axis=1)
-                counts[position] += (int(selected.any()), int(selected.sum()))
+        for position, group_columns in enumerate(columns):
+            per_gene = _nonzero_variant_counts(model.dataset, group_columns)
+            per_gene = per_gene[gene_group_mask[:, position]]
+            counts[position] = (np.count_nonzero(per_gene), per_gene.sum())
         updates["kernel_group_counts"] = counts
     if include_maf and model.options.maf_col is not None and model.options.maf_bins:
         trace_data = _maf_trace_data(model, stats)

@@ -20,24 +20,21 @@ def test_one_pass_prepares_burden_and_covar_extensions(
     synthetic_dataset_no_ld, monkeypatch, tmp_path
 ):
     model = _covar_model(synthetic_dataset_no_ld)
-    swept, loaded = [], []
+    swept = []
     original = suffstats._core.gene_sweep
-    load = model.dataset.load_ldm
 
     def sweep(data, targets, trace_only):
         swept.append([target["kind"].size for target in targets])
         return original(data, targets, trace_only)
 
-    def ld(gene):
-        loaded.append(gene)
-        return load(gene)
-
-    monkeypatch.setattr(suffstats._core, "gene_sweep", sweep)
-    monkeypatch.setattr(model.dataset, "load_ldm", ld)
-    model.compute_suffstats(extra_enrich_cols=["buried"])
+    with monkeypatch.context() as patch:
+        patch.setattr(suffstats._core, "gene_sweep", sweep)
+        patch.setattr(
+            model.dataset, "load_ldm", lambda *args: pytest.fail("statistics loaded LD")
+        )
+        model.compute_suffstats(extra_enrich_cols=["buried"])
     extended = model._with_burden_column("buried")
     assert swept == [[model.n_kernels, extended.n_kernels]]
-    assert loaded == list(model.genes)
     stats = model.suffstats
     assert tuple(stats.burden_extensions) == ("buried",)
     assert tuple(stats.covar_extensions) == ("all:near", "all:far")

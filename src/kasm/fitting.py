@@ -189,7 +189,9 @@ def _local_maximum(start, derivatives):
     ``scipy.optimize.root``) then pins the maximum down to rounding, below
     where value-based tests can see progress. Short exact paths keep the basin
     a start reaches insensitive to rounding, which hundreds of first-order steps
-    on this flat objective do not. The objective is scale-invariant; the penalty
+    on this flat objective do not. The trust region starts at a tenth of the
+    weights' norm, because one full-length step can jump between basins, and
+    rounding then decides where it lands. The objective is scale-invariant; the penalty
     ``(|w|^2 - 1)^2`` fixes the scale and keeps the Hessian nonsingular. A
     stationary point below the trust region's result, a saddle say, is rejected.
     The objective is divided by its value at the start, because the convergence
@@ -227,7 +229,12 @@ def _local_maximum(start, derivatives):
         jac=lambda w: penalized(w)[1],
         hess=lambda w: penalized(w)[2],
         method="trust-exact",
-        options={"gtol": 1e-8, "maxiter": 1000},
+        options={
+            "gtol": 1e-8,
+            "maxiter": 1000,
+            "initial_trust_radius": 0.1,
+            "max_trust_radius": 1.0,
+        },
     )
     weights = climbed.x / np.linalg.norm(climbed.x)
     value = penalized(weights)[3]

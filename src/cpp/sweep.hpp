@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "aligned.hpp"
+
 namespace kasm {
 
 // A kernel layout expressed over the sweep's design columns.
@@ -47,8 +49,7 @@ struct SweepData {
   int n_genes = 0, n_cols = 0, n_diag = 0, n_annot = 0;
   int64_t n_rows = 0;  // variants of all genes
   const int64_t* gene_offset = nullptr;  // n_genes + 1 rows of the per-variant arrays
-  const int32_t* located = nullptr;      // panel row of each variant, -1 off the panel
-  const double* scale = nullptr;
+  PanelArrays panel;
   const double* beta = nullptr;
   // Column-major: design (n_cols, n_rows), diag (n_diag, n_rows) and
   // annotation (n_annot, n_rows), each column contiguous.
@@ -57,17 +58,6 @@ struct SweepData {
   const int32_t* partition = nullptr;  // per variant, gene-local codes; null for none
   const double* diag = nullptr;
   const double* annotation = nullptr;
-  // Panel blocks: block b owns rows [row_offset[b], row_offset[b + 1]) of
-  // mean, indptr from indptr_offset[b], entries from nnz_offset[b]. Gene g
-  // reads block block[g], none when it is -1.
-  const int32_t* block = nullptr;
-  const int64_t* row_offset = nullptr;
-  const int64_t* indptr_offset = nullptr;
-  const int64_t* nnz_offset = nullptr;
-  const int32_t* indptr = nullptr;
-  const int32_t* indices = nullptr;
-  const double* data = nullptr;
-  const double* mean = nullptr;
   double* total_het = nullptr;  // per gene
   double* r_diag = nullptr;     // per variant: the scaled LD diagonal
 };
