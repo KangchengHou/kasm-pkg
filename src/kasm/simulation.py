@@ -18,7 +18,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
-from scipy.linalg import lapack
+from scipy.linalg import blas, lapack
 
 from kasm._logging import logger
 
@@ -193,15 +193,18 @@ def simulate_sumstats(model, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         # positive semidefinite factorization, so there is no failure case to
         # branch on, and it drops the null directions at LAPACK's own rank
         # tolerance instead of an ad-hoc eigenvalue cutoff.
-        triangular, pivots, rank, _ = lapack.dpstrf(correlation, lower=1, overwrite_a=1)
-        deficient += rank < len(triangular)
-        factor = np.zeros((len(triangular), rank))
-        factor[pivots - 1] = np.tril(triangular)[:, :rank]
-        betahat[rows] = (
-            marginal
-            + (factor @ np.random.standard_normal((factor.shape[1], values.shape[1])))
-            * se[rows][:, None]
+        # The matrix is symmetric, so its transpose is the Fortran-ordered array
+        # that LAPACK factorizes in place.
+        triangular, pivots, rank, _ = lapack.dpstrf(
+            correlation.T, lower=1, overwrite_a=1
         )
+        deficient += rank < len(triangular)
+        # The factor's rows are in pivot order: a lower triangle, then full rows.
+        draws = np.random.standard_normal((rank, values.shape[1]))
+        noise, order = np.empty(marginal.shape), pivots - 1
+        noise[order[:rank]] = blas.dtrmm(1.0, triangular[:rank, :rank], draws, lower=1)
+        noise[order[rank:]] = triangular[rank:, :rank] @ draws
+        betahat[rows] = marginal + noise * se[rows][:, None]
         if position % _LOG_EVERY == 0:
             logger.info(
                 "simulate_sumstats: %d/%d genes in %.1fs",
