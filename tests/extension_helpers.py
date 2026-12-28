@@ -1,6 +1,28 @@
 """Inspect determined solver inputs in dense-oracle tests."""
 
+import functools
+
 import numpy as np
+from scipy import sparse
+
+
+def by_gene(gene_kernels):
+    """A covar kernel function from one that returns a single gene's matrices."""
+
+    @functools.wraps(gene_kernels)
+    def kernels(frame, **options):
+        genes = [
+            gene_kernels(gene, **options)
+            for gene in frame.partition_by("gene", maintain_order=True)
+        ]
+        return {
+            name: sparse.block_diag(
+                [sparse.csr_array(gene[name]) for gene in genes], format="csr"
+            )
+            for name in genes[0]
+        }
+
+    return kernels
 
 
 def inject_ld(monkeypatch, dataset, ldm_of_gene):

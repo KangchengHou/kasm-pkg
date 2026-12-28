@@ -17,9 +17,10 @@ from kasm.suffstats import (
     _select_jk_extension,
 )
 from test_covar import _base_dense_kernels
-from extension_helpers import inject_ld
+from extension_helpers import by_gene, inject_ld
 
 
+@by_gene
 def covar_kernels(frame):
     kernel = np.zeros((len(frame), len(frame)))
     kernel[0, 1] = kernel[1, 0] = 1
@@ -30,6 +31,7 @@ def covar_kernels(frame):
     }
 
 
+@by_gene
 def complete_covar_kernel(frame):
     return {
         "all": sparse.csr_matrix(np.ones((len(frame), len(frame))) - np.eye(len(frame)))

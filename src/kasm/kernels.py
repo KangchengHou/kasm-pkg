@@ -194,8 +194,9 @@ class KernelOptions:
         Annotation columns given rank-one burden kernels.
     kernel_groups : dict or None
         Named kernel groups. Each value contains ``burden_cols`` and optional
-        ``independent_col``, ``overdispersion_cols``, and ``extra_covar_kernel_fun``. A
-        group's extra covariance kernel names are qualified as ``group:name``.
+        ``independent_col``, ``overdispersion_cols``, and ``extra_covar_kernel_fun``,
+        which takes the variant table of the whole dataset and returns a mapping
+        of names to covar kernels, qualified as ``group:name``.
         This form cannot be combined with top-level burden or independent
         options.
     covariance_between_kernel_groups : dict or None

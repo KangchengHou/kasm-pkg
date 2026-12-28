@@ -10,57 +10,111 @@
 namespace kasm {
 namespace {
 
-// One gene's inputs that every kernel shares: its aligned LD D S D as sparse
-// rows, the scaled mean m, and the rows x = [R U, U, m, beta, diag(S), 1].
+// Rows of a matrix with few nonzero columns: row i's at [ptr[i], ptr[i + 1]).
+struct SparseRows {
+  std::vector<int> ptr, col;
+  std::vector<double> val;
+  void clear() {
+    ptr.assign(1, 0);
+    col.clear();
+    val.clear();
+  }
+  void add_row(const double* row, int width) {
+    for (int c = 0; c < width; ++c)
+      if (row[c] != 0.0) {
+        col.push_back(c);
+        val.push_back(row[c]);
+      }
+    ptr.push_back(static_cast<int>(col.size()));
+  }
+};
+
+// One gene's inputs that every kernel shares: its aligned LD R = S - m m' as
+// S = D S D's sparse rows and the scaled mean m, m'U, and the rows
+// x = [U, 0, S U, m, beta, diag(S), 1], where [U, 0] and [S U, m] have few
+// nonzero entries, burden and spread, and give U and R U = S U - m (m'U).
+// For the diagonal columns c, by_diag holds the rows [(R o R) c, S (m o c), c]
+// and mean_square the sums of m_v^2 c_v.
 struct GeneInputs {
   int n = 0, width = 0;
-  std::vector<int> inv, row_ptr, col;
-  std::vector<double> val, mean, x;
-  std::vector<char> linked;  // whether a variant has LD off the diagonal
+  std::vector<int> inv, row_ptr, col, linked;  // linked: with LD off the diagonal
+  std::vector<double> val, mean, mean_burden, x, by_diag, mean_square;
+  SparseRows burden, spread;
 };
 
 void prepare(const CovarData& d, int g, int64_t off, GeneInputs& in) {
-  const int n = in.n, B = d.n_burden, width = in.width = 2 * B + 4;
+  const int n = in.n, B = d.n_burden, nd = d.n_diag, M = 2 * B + 1, width = in.width = M + 4;
   align_gene(d.panel, g, n, off, in.inv, in.row_ptr, in.col, in.val, in.mean);
   in.x.assign(static_cast<std::size_t>(n) * width, 0.0);
-  in.linked.assign(n, 0);
+  in.by_diag.assign(static_cast<std::size_t>(n) * 3 * nd, 0.0);
+  in.linked.clear();
+  in.burden.clear();
+  in.spread.clear();
+  in.mean_burden.assign(B, 0.0);
+  in.mean_square.assign(nd, 0.0);
   auto burden = [&](int i, int b) { return d.burden[static_cast<std::size_t>(b) * d.n_rows + off + i]; };
-  std::vector<double> mu(B, 0.0);  // m'U
-  for (int i = 0; i < n; ++i)
-    for (int b = 0; b < B; ++b) mu[b] += in.mean[i] * burden(i, b);
+  auto diag = [&](int i, int c) { return d.diag[static_cast<std::size_t>(c) * d.n_rows + off + i]; };
+  for (int i = 0; i < n; ++i) {
+    for (int b = 0; b < B; ++b) in.mean_burden[b] += in.mean[i] * burden(i, b);
+    for (int c = 0; c < nd; ++c) in.mean_square[c] += in.mean[i] * in.mean[i] * diag(i, c);
+  }
   for (int i = 0; i < n; ++i) {
     double* x = in.x.data() + static_cast<std::size_t>(i) * width;
-    for (int b = 0; b < B; ++b) {
-      x[b] = -in.mean[i] * mu[b];
-      x[B + b] = burden(i, b);
-    }
+    double* by_diag = in.by_diag.data() + static_cast<std::size_t>(i) * 3 * nd;
+    const double m = in.mean[i];
+    for (int b = 0; b < B; ++b) x[b] = burden(i, b);
     for (int t = in.row_ptr[i]; t < in.row_ptr[i + 1]; ++t) {
-      for (int b = 0; b < B; ++b) x[b] += in.val[t] * burden(in.col[t], b);
-      if (in.col[t] == i)
-        x[2 * B + 2] += in.val[t];
-      else
-        in.linked[i] = 1;
+      const int j = in.col[t];
+      const double ld = in.val[t];
+      for (int b = 0; b < B; ++b) x[B + 1 + b] += ld * burden(j, b);
+      for (int c = 0; c < nd; ++c) {
+        by_diag[c] += ld * ld * diag(j, c);
+        by_diag[nd + c] += ld * in.mean[j] * diag(j, c);
+      }
+      if (j == i)
+        x[M + 2] += ld;
+      else if (in.linked.empty() || in.linked.back() != i)
+        in.linked.push_back(i);
     }
-    x[2 * B] = in.mean[i];
-    x[2 * B + 1] = d.beta[off + i];
-    x[2 * B + 3] = 1.0;
+    for (int c = 0; c < nd; ++c) {
+      by_diag[c] += m * (m * in.mean_square[c] - 2.0 * by_diag[nd + c]);
+      by_diag[2 * nd + c] = diag(i, c);
+    }
+    x[M] = m;
+    x[M + 1] = d.beta[off + i];
+    x[M + 3] = 1.0;
+    in.burden.add_row(x, B + 1);
+    in.spread.add_row(x + B + 1, B + 1);
   }
 }
 
-// One gene's kernel: its variants in an order, and each rank's partners as
-// runs [start, stop) of ranks, ascending.
+// One gene's kernel: the variants that have partners in an order, and each
+// rank's partners as runs [start, stop) of ranks, ascending. A variant
+// without partners has rank -1.
 struct Runs {
   std::vector<int> order, rank, ptr, start, stop;
-  bool empty(int a) const { return ptr[a] == ptr[a + 1]; }
+  void clear(int n) {
+    order.clear();
+    rank.assign(n, -1);
+    ptr.assign(1, 0);
+    start.clear();
+    stop.clear();
+  }
+  // Partners of the row that is not yet closed; a run may go on the last one.
   void add(int from, int to) {
     if (from >= to) return;
+    if (static_cast<int>(stop.size()) > ptr.back() && stop.back() == from) {
+      stop.back() = to;
+      return;
+    }
     start.push_back(from);
     stop.push_back(to);
   }
+  void close_row() { ptr.push_back(static_cast<int>(start.size())); }
 };
 
 struct Variant {
-  uint64_t group;
+  int64_t group;
   double at, reach;
   int index;
   bool operator<(const Variant& b) const {
@@ -71,151 +125,199 @@ struct Variant {
 struct Scratch {
   Runs runs;
   std::vector<Variant> sorted;
-  std::vector<int> excluded, linked, before;
-  std::vector<double> running, y, sums, ok, squares, near, w;
+  std::vector<int64_t> next;
+  std::vector<int> excluded, before, filled;
+  std::vector<double> running, y, sums, ok, squares, outer, by_diag;
 };
 
-// Gene g's runs into w.runs; returns what is wrong with the kernel, or null.
-const char* load_runs(const CovarData& d, const CovarKernel& kernel, int g, Scratch& w) {
-  constexpr uint64_t kNone = UINT64_MAX;
-  const int64_t off = d.gene_offset[g];
-  const int n = static_cast<int>(d.gene_offset[g + 1] - off);
-  const bool listed_only = kernel.listed_only[g];
-  const double low = kernel.low[g];
-  // Members by group and position, then the variants without a group.
-  w.sorted.resize(n);
+// What is wrong with a gene's listed pairs, or null.
+const char* check_listed(const CovarKernel& kernel, int64_t off, int n, Scratch& w) {
+  const int64_t* ptr = kernel.listed_ptr + off;
+  // Rows come in order, so with symmetric pairs each variant j is met in the
+  // order of its own partners, of which next[j] is the first not met yet.
+  w.next.assign(ptr, ptr + n);
   for (int i = 0; i < n; ++i) {
-    w.sorted[i] = {kNone, 0.0, 0.0, i};
+    for (int64_t t = ptr[i]; t < ptr[i + 1]; ++t) {
+      const int64_t j = kernel.listed[t] - off;
+      if (j == i) return "must have zero diagonal";
+      if (j < 0 || j >= n) return "must pair variants of the same gene";
+      if (w.next[j] == ptr[j + 1] || kernel.listed[w.next[j]++] != off + i) return "must be symmetric";
+    }
+    if (ptr[i] < ptr[i + 1] && !kernel.support[off + i])
+      return "has entries outside its kernel group support";
+  }
+  return nullptr;
+}
+
+// The runs of a gene's groups and positions without the listed pairs; returns
+// what is wrong with them, or null.
+const char* window_runs(const CovarKernel& kernel, int64_t off, int n, Scratch& w) {
+  constexpr const char* kNotPaired = "excludes pairs that it does not have";
+  const double low = kernel.low;
+  const int64_t* listed = kernel.listed_ptr + off;
+  std::vector<Variant>& sorted = w.sorted;
+  sorted.clear();
+  for (int i = 0; i < n; ++i) {
     const int64_t v = off + i;
-    if (listed_only || kernel.group[v] < 0) continue;
+    if (kernel.group[v] < 0) {
+      if (listed[i] < listed[i + 1]) return kNotPaired;
+      continue;
+    }
     const double at = kernel.position[v], high = kernel.high[v];
     if (!kernel.support[v]) return "has members outside its kernel group support";
     if (!std::isfinite(at)) return "must have finite positions";
     if (!(0 <= low && low <= high)) return "must have 0 <= low <= high";
-    w.sorted[i] = {static_cast<uint64_t>(kernel.group[v]), at, at + high, i};
+    sorted.push_back({kernel.group[v], at, at + high, i});
   }
-  const std::vector<Variant>& sorted = w.sorted;
-  if (!std::is_sorted(sorted.begin(), sorted.end())) std::sort(w.sorted.begin(), w.sorted.end());
+  if (!std::is_sorted(sorted.begin(), sorted.end())) std::sort(sorted.begin(), sorted.end());
   Runs& k = w.runs;
-  k.order.resize(n);
-  k.rank.resize(n);
-  k.ptr.assign(1, 0);
-  k.start.clear();
-  k.stop.clear();
-  for (int a = 0; a < n; ++a) k.rank[k.order[a] = sorted[a].index] = a;
-  for (int first = 0, end; first < n; first = end) {
-    const uint64_t group = sorted[first].group;
-    for (end = first; end < n && sorted[end].group == group;) ++end;
+  const int members = static_cast<int>(sorted.size());
+  for (int a = 0; a < members; ++a) k.rank[sorted[a].index] = a;
+  // The ranks count all members at first, and before[a] those before a that
+  // have partners.
+  int m = 0;
+  w.before.resize(members + 1);
+  for (int first = 0, end; first < members; first = end) {
+    for (end = first; end < members && sorted[end].group == sorted[first].group;) ++end;
     // Along a group every bound moves forward with the member: [l0, l1) of the
     // partners before it and [r0, r1) of those after it.
     int l0 = first, l1 = first, r0 = first, r1 = first;
     for (int a = first; a < end; ++a) {
       const Variant& v = sorted[a];
-      if (group != kNone) {
-        if (a > first && v.reach < sorted[a - 1].reach)
-          return "must not have position + high decrease with position in a group";
-        while (l0 < a && sorted[l0].reach <= v.at) ++l0;
-        while (l1 < a && sorted[l1].at + low <= v.at) ++l1;
-        r0 = std::max(r0, a + 1);
-        while (r0 < end && sorted[r0].at < v.at + low) ++r0;
-        while (r1 < end && sorted[r1].at < v.reach) ++r1;
-      }
-      const int64_t from = kernel.listed_ptr[off + v.index], to = kernel.listed_ptr[off + v.index + 1];
-      if (listed_only) {
-        for (int64_t t = from; t < to; ++t) k.add(kernel.listed_start[t], kernel.listed_stop[t]);
-      } else if (from == to) {
-        k.add(l0, l1);
-        k.add(r0, r1);
-      } else {
-        w.excluded.clear();
-        for (int64_t t = from; t < to; ++t)
-          for (int j = kernel.listed_start[t]; j < kernel.listed_stop[t]; ++j)
-            w.excluded.push_back(k.rank[j]);
-        std::sort(w.excluded.begin(), w.excluded.end());
-        // The two runs, cut at the excluded partners.
-        auto next = w.excluded.begin();
-        for (auto [start, stop] : {std::pair(l0, l1), std::pair(r0, r1)}) {
-          for (; next != w.excluded.end() && *next < stop; ++next) {
-            if (*next < start) return "excludes pairs that it does not have";
-            k.add(start, *next);
-            start = *next + 1;
-          }
-          k.add(start, stop);
+      if (a > first && v.reach < sorted[a - 1].reach)
+        return "must not have position + high decrease with position in a group";
+      while (l0 < a && sorted[l0].reach <= v.at) ++l0;
+      while (l1 < a && sorted[l1].at + low <= v.at) ++l1;
+      r0 = std::max(r0, a + 1);
+      while (r0 < end && sorted[r0].at < v.at + low) ++r0;
+      while (r1 < end && sorted[r1].at < v.reach) ++r1;
+      w.excluded.clear();
+      for (int64_t t = listed[v.index]; t < listed[v.index + 1]; ++t)
+        w.excluded.push_back(k.rank[kernel.listed[t] - off]);
+      std::sort(w.excluded.begin(), w.excluded.end());
+      // The two runs, cut at the excluded partners.
+      auto next = w.excluded.begin();
+      for (auto [start, stop] : {std::pair(l0, l1), std::pair(r0, r1)}) {
+        for (; next != w.excluded.end() && *next < stop; ++next) {
+          if (*next < start) return kNotPaired;
+          k.add(start, *next);
+          start = *next + 1;
         }
-        if (next != w.excluded.end()) return "excludes pairs that it does not have";
+        k.add(start, stop);
       }
-      k.ptr.push_back(static_cast<int>(k.start.size()));
+      if (next != w.excluded.end()) return kNotPaired;
+      w.before[a] = m;
+      if (static_cast<int>(k.start.size()) == k.ptr.back()) continue;
+      k.close_row();
+      k.order.push_back(v.index);
+      ++m;
     }
+  }
+  w.before[members] = m;
+  for (const Variant& v : sorted) k.rank[v.index] = -1;
+  for (int a = 0; a < m; ++a) k.rank[k.order[a]] = a;
+  for (int& start : k.start) start = w.before[start];
+  for (int& stop : k.stop) stop = w.before[stop];
+  return nullptr;
+}
+
+// Gene g's runs into w.runs; returns what is wrong with the kernel, or null.
+const char* load_runs(const CovarData& d, const CovarKernel& kernel, int g, Scratch& w) {
+  const int64_t off = d.gene_offset[g];
+  const int n = static_cast<int>(d.gene_offset[g + 1] - off);
+  const int64_t* listed = kernel.listed_ptr + off;
+  Runs& k = w.runs;
+  k.clear(n);
+  if (listed[0] < listed[n])
+    if (const char* problem = check_listed(kernel, off, n, w)) return problem;
+  if (!kernel.listed_only) return window_runs(kernel, off, n, w);
+  for (int v = 0; v < n; ++v)
+    if (listed[v] < listed[v + 1]) {
+      k.rank[v] = static_cast<int>(k.order.size());
+      k.order.push_back(v);
+    }
+  for (int v : k.order) {
+    for (int64_t t = listed[v]; t < listed[v + 1]; ++t) {
+      const int a = k.rank[kernel.listed[t] - off];
+      k.add(a, a + 1);
+    }
+    k.close_row();
   }
   return nullptr;
 }
 
-// tr(K S K S) and each variant's (S K S)_vv and (K S)_vv for S = D S D =
-// diag(delta) + O. As K is zero on the diagonal, tr(K S K S) is
+// tr(K S K S), tr(S K) and, in w.squares, each variant's (S K S)_vv for
+// S = D S D = diag(delta) + O. As K is zero on the diagonal, tr(K S K S) is
 //   delta'K delta + 2 sum_yz O_yz (K diag(delta) K)_yz + tr(O K O K),
 // with the first term left to the caller. O holds few entries, all between
 // linked variants, so O K is formed between those alone.
-double ld_terms(const GeneInputs& in, Scratch& w) {
+std::pair<double, double> ld_terms(const GeneInputs& in, Scratch& w) {
   const Runs& k = w.runs;
-  const int n = in.n, delta = in.width - 2;
-  w.squares.assign(n, 0.0);
-  w.near.assign(n, 0.0);
-  // The linked variants in the kernel's order, and how many precede each rank.
-  w.linked.clear();
-  w.before.resize(n + 1);
-  for (int a = 0; a < n; ++a) {
-    w.before[a] = static_cast<int>(w.linked.size());
-    if (in.linked[k.order[a]]) w.linked.push_back(a);
-  }
-  const int m = w.before[n] = static_cast<int>(w.linked.size());
-  auto place = [&](int variant) { return w.before[k.rank[variant]]; };
-  // Each row of O K, from running sums of O's row along the kernel's order.
-  const std::size_t stride = m;
-  w.ok.resize(stride * stride);
-  auto ok = [&](int p) { return w.ok.data() + p * stride; };
-  for (int p = 0; p < m; ++p) {
-    const int v = k.order[w.linked[p]];
-    w.sums.assign(stride + 1, 0.0);
+  const int delta = in.width - 2;
+  // How many linked variants precede each rank.
+  w.before.assign(k.order.size() + 1, 0);
+  for (int v : in.linked)
+    if (k.rank[v] >= 0) w.before[k.rank[v] + 1] = 1;
+  std::partial_sum(w.before.begin(), w.before.end(), w.before.begin());
+  const std::size_t m = w.before.back();
+  // Calls f with the rank of each variant with a partner that v is in LD with,
+  // and the LD.
+  auto each_link = [&](int v, auto f) {
     for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t)
-      if (in.col[t] != v) w.sums[place(in.col[t]) + 1] = in.val[t];
-    std::partial_sum(w.sums.begin(), w.sums.end(), w.sums.begin());
-    for (int q = 0; q < m; ++q) {
-      double sum = 0.0;
-      for (int t = k.ptr[w.linked[q]]; t < k.ptr[w.linked[q] + 1]; ++t)
-        sum += w.sums[w.before[k.stop[t]]] - w.sums[w.before[k.start[t]]];
-      ok(p)[q] = sum;
-    }
-  }
+      if (in.col[t] != v && k.rank[in.col[t]] >= 0) f(k.rank[in.col[t]], in.val[t]);
+  };
   // The sum of delta over the partners that ranks a and b share.
   auto shared = [&](int a, int b) {
-    double total = 0.0;
+    double sum = 0.0;
     for (int s = k.ptr[a], t = k.ptr[b]; s < k.ptr[a + 1] && t < k.ptr[b + 1];) {
       const std::size_t from = std::max(k.start[s], k.start[t]), to = std::min(k.stop[s], k.stop[t]);
-      if (from < to) total += w.running[to * in.width + delta] - w.running[from * in.width + delta];
+      if (from < to) sum += w.running[to * in.width + delta] - w.running[from * in.width + delta];
       k.stop[s] < k.stop[t] ? ++s : ++t;
     }
-    return total;
+    return sum;
   };
-  double total = 0.0;
-  for (int p = 0; p < m; ++p) {
-    const int a = w.linked[p], v = k.order[a];
-    for (int q = 0; q < p; ++q) total += 2.0 * ok(p)[q] * ok(q)[p];
-    total += ok(p)[p] * ok(p)[p];
-    w.near[v] = ok(p)[p];
-    w.squares[v] = 2.0 * in.x[static_cast<std::size_t>(v) * in.width + delta] * ok(p)[p];
-    for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) {
-      if (in.col[t] == v) continue;
-      w.squares[v] += in.val[t] * ok(p)[place(in.col[t])];
-      total += 2.0 * in.val[t] * shared(a, k.rank[in.col[t]]);
-    }
+  w.squares.assign(in.n, 0.0);
+  w.filled.clear();
+  w.ok.clear();
+  double total = 0.0, trace = 0.0;
+  bool any = true;
+  for (int v : in.linked) {
+    // v's row of O K adds up K's rows of its links: a run adds the LD where it
+    // starts and takes it off where it stops, for a running sum.
+    if (any) w.sums.assign(m + 1, 0.0);
+    any = false;
+    const int a = k.rank[v];
+    each_link(v, [&](int b, double ld) {
+      if (a >= 0) total += 2.0 * ld * shared(a, b);
+      for (int t = k.ptr[b]; t < k.ptr[b + 1]; ++t) {
+        const int start = w.before[k.start[t]], stop = w.before[k.stop[t]];
+        if (start == stop) continue;
+        any = true;
+        w.sums[start] += ld;
+        w.sums[stop] -= ld;
+      }
+    });
+    if (!any) continue;
+    std::partial_sum(w.sums.begin(), w.sums.end(), w.sums.begin());
+    each_link(v, [&](int b, double ld) { w.squares[v] += ld * w.sums[w.before[b]]; });
+    if (a < 0) continue;
+    const double own = w.sums[w.before[a]];
+    trace += own;
+    total += own * own;
+    w.squares[v] += 2.0 * in.x[static_cast<std::size_t>(v) * in.width + delta] * own;
+    w.filled.push_back(w.before[a]);
+    w.ok.insert(w.ok.end(), w.sums.begin(), w.sums.end() - 1);
   }
-  return total;
+  for (std::size_t p = 0; p < w.filled.size(); ++p)
+    for (std::size_t q = 0; q < p; ++q)
+      total += 2.0 * w.ok[p * m + w.filled[q]] * w.ok[q * m + w.filled[p]];
+  return {total, trace};
 }
 
 const char* kernel_moments(const CovarData& d, const CovarKernel& kernel, int g, GeneInputs& in,
                            bool& ready, Scratch& w) {
   const int64_t off = d.gene_offset[g];
-  const int n = in.n, B = d.n_burden, nd = d.n_diag, nb = d.n_base;
+  const int B = d.n_burden, nd = d.n_diag, nb = d.n_base;
   const int added = kernel.with_indep ? 2 : 1, width = nb + added, last = added - 1;
   double* pair = kernel.pair_trace + static_cast<std::size_t>(g) * added * width;
   double* covar = pair + static_cast<std::size_t>(last) * width;
@@ -237,12 +339,14 @@ const char* kernel_moments(const CovarData& d, const CovarKernel& kernel, int g,
   if (!ready) prepare(d, g, off, in);
   ready = true;
 
-  // y = K x, from running sums of x along the kernel's order.
-  const int nx = in.width, M = 2 * B, BETA = M + 1, DELTA = M + 2, ONE = M + 3;
+  // y = K x by rank, from running sums of x along the kernel's order.
+  const int n = static_cast<int>(k.order.size());
+  const int nx = in.width, N = B + 1, M = 2 * B + 1, BETA = M + 1, DELTA = M + 2, ONE = M + 3;
   const std::size_t stride = nx;
   auto x = [&](int i) { return in.x.data() + i * stride; };
-  auto y = [&](int i) { return w.y.data() + i * stride; };
-  w.running.assign((n + 1) * stride, 0.0);
+  auto y = [&](int a) { return w.y.data() + a * stride; };
+  w.running.resize((n + 1) * stride);
+  std::fill(w.running.begin(), w.running.begin() + stride, 0.0);
   w.y.assign(n * stride, 0.0);
   for (int a = 0; a < n; ++a) {
     const double *from = w.running.data() + a * stride, *row = x(k.order[a]);
@@ -250,7 +354,7 @@ const char* kernel_moments(const CovarData& d, const CovarKernel& kernel, int g,
     for (int c = 0; c < nx; ++c) to[c] = from[c] + row[c];
   }
   for (int a = 0; a < n; ++a) {
-    double* out = y(k.order[a]);
+    double* out = y(a);
     for (int t = k.ptr[a]; t < k.ptr[a + 1]; ++t) {
       // A run of one variant is its row, without the running sums' rounding.
       const bool one = k.stop[t] == k.start[t] + 1;
@@ -261,76 +365,101 @@ const char* kernel_moments(const CovarData& d, const CovarKernel& kernel, int g,
     }
   }
 
-  // The burden and cross forms sum_i f_i a_il b_ir, twice for cross pairs.
-  const int nc = static_cast<int>(d.cross_index.size());
-  auto add_forms = [&](double f, const double* a, const double* b, double* out) {
-    for (int c = 0; c < B; ++c) out[d.burden_index[c]] += f * a[c] * b[c];
-    for (int c = 0; c < nc; ++c) {
-      const int l = d.cross_left[c], r = d.cross_right[c];
-      out[d.cross_index[c]] += f * (a[l] * b[r] + a[r] * b[l]);
+  // N x N sums over variants of f times a row of [U, 0] or [S U, m] by a row of
+  // K times it, or by itself, and the burden and cross forms of such a sum,
+  // where the last column takes m'U off.
+  auto outer = [&](int which) { return w.outer.data() + static_cast<std::size_t>(which) * N * N; };
+  auto add_outer = [&](const SparseRows& rows, int v, const double* b, double* sum) {
+    for (int s = rows.ptr[v]; s < rows.ptr[v + 1]; ++s) {
+      const double value = rows.val[s];
+      double* to = sum + rows.col[s] * N;
+      for (int r = 0; r < N; ++r) to[r] += value * b[r];
     }
   };
-  double mkm = 0.0, ordered = 0.0, self = 0.0, sandwich = 0.0;
+  auto add_square = [&](const SparseRows& rows, int v, double f, double* sum) {
+    for (int s = rows.ptr[v]; s < rows.ptr[v + 1]; ++s)
+      for (int t = rows.ptr[v]; t < rows.ptr[v + 1]; ++t)
+        sum[rows.col[s] * N + rows.col[t]] += f * rows.val[s] * rows.val[t];
+  };
+  auto take_forms = [&](double* sum, double* out) {
+    const double* mu = in.mean_burden.data();
+    for (int l = 0; l < B; ++l)
+      for (int r = 0; r < N; ++r) sum[l * N + r] -= mu[l] * sum[B * N + r];
+    auto form = [&](int l, int r) { return sum[l * N + r] - mu[r] * sum[l * N + B]; };
+    for (int c = 0; c < B; ++c) out[d.burden_index[c]] = form(c, c);
+    for (std::size_t c = 0; c < d.cross_index.size(); ++c)
+      out[d.cross_index[c]] = form(d.cross_left[c], d.cross_right[c]) + form(d.cross_right[c], d.cross_left[c]);
+  };
+  w.outer.assign(static_cast<std::size_t>(4) * N * N, 0.0);
+  double mkm = 0.0, ordered = 0.0, self = 0.0, sandwich = 0.0, mean2 = 0.0;
   for (int a = 0; a < n; ++a) {
-    if (k.empty(a)) continue;
-    const double *xi = x(k.order[a]), *yi = y(k.order[a]);
-    add_forms(1.0, xi, yi, covar);
-    add_forms(1.0, xi + B, yi + B, numer);
-    add_forms(yi[ONE], xi + B, xi + B, denom);
+    const int v = k.order[a];
+    const double *xi = x(v), *yi = y(a);
+    add_outer(in.spread, v, yi + N, outer(0));
+    add_outer(in.burden, v, yi, outer(1));
+    add_square(in.burden, v, yi[ONE], outer(2));
     mkm += xi[M] * yi[M];
+    mean2 += xi[M] * xi[M];
     quad[last] += xi[BETA] * yi[BETA];
     self += xi[DELTA] * yi[DELTA];
     ordered += yi[ONE];
   }
   kernel.pair_counts[g] = static_cast<int64_t>(ordered / 2.0 + 0.5);
-  self += ld_terms(in, w);
-  // w_v = (R K R)_vv = (S K S)_vv - 2 m_v (S K m)_v + m_v^2 m'K m.
-  w.w.resize(n);
-  for (int v = 0; v < n; ++v) {
-    double skm = 0.0;
-    for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) skm += in.val[t] * y(in.col[t])[M];
-    sandwich += y(v)[M] * skm;
-    const double m = in.mean[v];
-    w.w[v] = w.squares[v] - 2.0 * m * skm + m * m * mkm;
-    trace[last] += w.near[v];
+  const auto [linked_self, linked_trace] = ld_terms(in, w);
+  self += linked_self;
+  trace[last] = linked_trace - mkm;
+  // covar takes c'w for the diagonal columns c and w_v = (R K R)_vv =
+  // (S K S)_vv - 2 m_v (S K m)_v + m_v^2 m'K m. The diagonal kernel of the
+  // variants K pairs takes the sums over those variants of (R o R) c and w.
+  w.by_diag.assign(static_cast<std::size_t>(3) * nd, 0.0);
+  double* by_diag = w.by_diag.data();
+  auto add_diag = [&](int v, int which, double f, double* sum) {
+    const double* row = in.by_diag.data() + (static_cast<std::size_t>(v) * 3 + which) * nd;
+    for (int c = 0; c < nd; ++c) sum[c] += f * row[c];
+  };
+  for (int v : in.linked) add_diag(v, 2, w.squares[v], by_diag + nd);
+  for (int a = 0; a < n; ++a) {
+    const int v = k.order[a];
+    const double *xi = x(v), *yi = y(a);
+    const double m = xi[M];
+    double skm = 0.0, weight = m * m * mean2;
+    for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) {
+      const int u = in.col[t];
+      if (k.rank[u] < 0) continue;
+      skm += in.val[t] * y(k.rank[u])[M];
+      weight += in.val[t] * (in.val[t] - 2.0 * m * in.mean[u]);
+    }
+    sandwich += yi[M] * skm;
+    add_diag(v, 1, -2.0 * yi[M], by_diag + nd);
+    add_diag(v, 2, yi[ONE], by_diag + 2 * nd);
+    if (!kernel.with_indep) continue;
+    add_diag(v, 0, 1.0, by_diag);
+    add_square(in.spread, v, 1.0, outer(3));
+    pair[nb] += weight;
+    pair[nb + 1] += w.squares[v] - 2.0 * m * skm + m * m * mkm;
+    trace[0] += xi[DELTA] - m * m;
+    quad[0] += xi[BETA] * xi[BETA];
   }
-  trace[last] -= mkm;
-  covar[width - 1] = self - 2.0 * sandwich + mkm * mkm;
-  auto diag = [&](int c) { return d.diag + static_cast<std::size_t>(c) * d.n_rows + off; };
-  for (int c = 0; c < nd; ++c) covar[d.diag_index[c]] = std::inner_product(w.w.begin(), w.w.end(), diag(c), 0.0);
+  for (int c = 0; c < nd; ++c) {
+    pair[d.diag_index[c]] = by_diag[c];
+    covar[d.diag_index[c]] = by_diag[nd + c] + in.mean_square[c] * mkm;
+  }
   for (std::size_t q = 0; q < d.independent_index.size(); ++q)
-    for (int i = 0; i < n; ++i)
-      denom[d.independent_index[q]] += y(i)[ONE] * diag(d.independent_column[q])[i];
+    denom[d.independent_index[q]] = by_diag[2 * nd + d.independent_column[q]];
+  take_forms(outer(0), covar);
+  take_forms(outer(1), numer);
+  take_forms(outer(2), denom);
+  covar[width - 1] = self - 2.0 * sandwich + mkm * mkm;
   numer[width - 1] = ordered;
-  if (kernel.with_indep) denom[nb] = ordered;
+  if (kernel.with_indep) {
+    take_forms(outer(3), pair);
+    denom[nb] = ordered;
+    covar[nb] = pair[nb + 1];
+  }
   for (int c = 0; c < width; ++c) {
     numer[c] /= ordered;
     denom[c] /= ordered;
   }
-  if (!kernel.with_indep) return nullptr;
-
-  // The diagonal kernel of the variants K pairs: sum_uv c_u R_uv^2 x_v for x
-  // each diagonal column and c itself.
-  auto paired = [&](int i) { return y(i)[ONE] > 0.0; };
-  double mean2 = 0.0;
-  for (int i = 0; i < n; ++i)
-    if (paired(i)) mean2 += in.mean[i] * in.mean[i];
-  for (int v = 0; v < n; ++v) {
-    const double m = in.mean[v];
-    double weight = m * m * mean2;
-    for (int t = in.row_ptr[v]; t < in.row_ptr[v + 1]; ++t) {
-      const int u = in.col[t];
-      if (paired(u)) weight += in.val[t] * (in.val[t] - 2.0 * m * in.mean[u]);
-    }
-    for (int c = 0; c < nd; ++c) pair[d.diag_index[c]] += weight * diag(c)[v];
-    if (!paired(v)) continue;
-    pair[nb] += weight;
-    pair[nb + 1] += w.w[v];
-    trace[0] += x(v)[DELTA] - m * m;
-    quad[0] += x(v)[BETA] * x(v)[BETA];
-    add_forms(1.0, x(v), x(v), pair);
-  }
-  covar[nb] = pair[nb + 1];
   return nullptr;
 }
 
