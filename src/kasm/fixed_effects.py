@@ -182,6 +182,11 @@ def _fit_fixed_effects(
             raise ValueError("burden_indices contains invalid or repeated columns")
 
     genes = _select_genes(model.dataset.genes, include_genes)
+    if model.suffstats is None:  # compute_suffstats() has not checked the data.
+        model.dataset._check_ldm(genes)
+        model._warn_about_variants(
+            by_maf=model.options.burden_by_maf and method != "indep"
+        )
     burden_1d_wgts = (
         _validated_burden_1d_wgts(model, burden_1d_wgts)
         if method == "burden_1d"

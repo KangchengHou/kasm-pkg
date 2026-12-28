@@ -36,8 +36,9 @@ runnable against `tests/data/n50/` and update it with interface changes.
   drop baseline kernels.
 - Dataset is immutable and Polars-native, with explicit `variant` and `gene`
   columns. Canonical `[chr]:[pos]:[ref]:[alt]` IDs define genomic ordering and LD alignment.
-- Missing genes use identity LD with a warning, not an error; off-panel variants
-  get identity diagonals. LD content identity belongs in stats provenance.
+- Missing genes use identity LD, not an error; off-panel variants get identity
+  diagonals. Warn when fewer than half of the variants are on the panel. LD content
+  identity belongs in stats provenance.
 - Exons are within-gene burden groups under the parent gene LDM;
   genes remain the analysis and jackknife units.
 - Random JK preparation requires explicit `exclude_genes`; prepared fits reuse

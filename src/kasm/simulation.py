@@ -21,6 +21,7 @@ import numpy as np
 from scipy.linalg import blas, lapack
 
 from kasm._logging import logger
+from kasm.random_effects import _burden_psd_constraint_basis
 
 _LOG_EVERY = 2000
 
@@ -106,6 +107,24 @@ def simulate_burden_effects(
         scale[:, np.clip(groups, 0, None)],
         1.0,
     )
+    # mvn_sample sets negative eigenvalues to zero, which adds variance.
+    # psd_burden_coef=True prevents them, unless a covariance between kernel
+    # groups grows faster with its gene coefficients than the groups' variances.
+    scaled, n_genes = np.unique(kernel_coef, axis=0, return_counts=True)
+    eigenvalues = np.linalg.eigvalsh(
+        np.tensordot(scaled, _burden_psd_constraint_basis(layout), axes=1)
+    )
+    negative = eigenvalues.min(axis=1, initial=0) < -1e-6 * eigenvalues.max(
+        axis=1, initial=0
+    )
+    if negative.any():
+        logger.warning(
+            "event=negative_burden_variance genes=%d/%d set_to=0 "
+            "effect=more_heritability_than_the_fit "
+            "remedy=psd_burden_coef,no_covariance_between_kernel_groups",
+            n_genes[negative].sum(),
+            model.dataset.n_genes,
+        )
 
     beta = np.zeros((model.dataset.n_variants, n_sim))
     started = time.perf_counter()

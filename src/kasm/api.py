@@ -748,8 +748,6 @@ def fit_fixed_effects(
         raise TypeError("include_genes mapping requires a model mapping")
     genes = tuple(dict.fromkeys(include_genes))
     if extra_enrich_col is not None:
-        if not genes:
-            raise ValueError("enrichment requires at least one fixed gene")
         if method != "burden":
             raise ValueError("extra_enrich_col requires method='burden'")
         if burden_1d_wgts is not None or burden_indices is not None:

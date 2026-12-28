@@ -69,10 +69,43 @@ class Model:
             Finite enrichment columns to reduce in the same LD pass. Select one
             later with ``fit_random_effects(extra_enrich_col=...)``.
         """
+        options = self.options
+        unscaled = self.dataset.n_genes - np.count_nonzero(self.gene_annot_matrix())
+        if unscaled:
+            logger.warning(
+                "event=genes_without_annotation genes=%d/%d heritability=0",
+                unscaled,
+                self.dataset.n_genes,
+            )
+        self._warn_about_variants(
+            by_maf=options.burden_by_maf or options.overdispersion_by_maf
+        )
         requested = tuple(dict.fromkeys(extra_enrich_cols or ()))
         self.suffstats = compute_suffstats(self, extra_enrich_cols=requested or None)
         self.jk_suffstats = None
         return self
+
+    def _warn_about_variants(self, *, by_maf: bool) -> None:
+        """Warn about variants outside all MAF bins and standard errors off scale."""
+        dataset = self.dataset
+        if by_maf and self.n_unbinned:
+            logger.warning(
+                "event=variants_outside_maf_bins variants=%d/%d kernel_weight=0",
+                self.n_unbinned,
+                dataset.n_variants,
+            )
+        if self.options.variant_variance_from_maf:
+            # simulate_sumstats gives standard errors with a ratio of one. In real
+            # data it is the variance that covariates leave in the phenotype.
+            ratio = np.median(
+                dataset.sample_size * (dataset.se * self.variant_scale()) ** 2
+            )
+            if not 0.9 < ratio < 1.1:
+                logger.warning(
+                    "event=se_not_on_maf_scale median_n_se2_2pq=%.3g expected=1 "
+                    "option=variant_variance_from_maf",
+                    ratio,
+                )
 
     def with_burden_extension(self, column: str) -> Model:
         """Return an augmented model from one retained burden-column extension.

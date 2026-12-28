@@ -822,7 +822,19 @@ def _fit_random_effects(
     try:
         point = fitting.alternating_fit(inputs, init_gene_coef=starts, **fit_options)
     except np.linalg.LinAlgError as error:
-        raise np.linalg.LinAlgError(f"random fit point: {error}") from error
+        message = f"random fit point: {error}"
+        if starts is None and any(
+            source.layout.independent_indices and source.layout.overdispersion_indices
+            for source in models.values()
+        ):
+            # At the first start, every gene coefficient is one, and overdispersion
+            # kernels that cover all variants sum to the independent kernel.
+            message += (
+                "; only gene coefficients tell an independent kernel from the "
+                "overdispersion kernels: fix them from a fit without the independent "
+                "kernel (init_gene_coef=..., fix_gene_coef=True)"
+            )
+        raise np.linalg.LinAlgError(message) from error
     if n_jk_blocks == 1:
         replicates = [point]
     else:

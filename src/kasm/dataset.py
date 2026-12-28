@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -395,8 +396,45 @@ class Dataset:
             [0, *(self._gene_slices[gene].stop for gene in self._genes)],
             dtype=np.int64,
         )
-        return loader._load_blocks(
+        blocks = loader._load_blocks(
             self._genes, self._variant_df["variant"], gene_offset
+        )
+        self._log_ldm_alignment(
+            self.n_genes,
+            np.count_nonzero(blocks.block >= 0),
+            self.n_variants,
+            np.count_nonzero(blocks.located >= 0),
+        )
+        return blocks
+
+    def _check_ldm(self, genes) -> None:
+        """Log the alignment of genes that ``load_ldm`` reads from the file."""
+        if self.ldm_source is None or self._blocks:
+            return  # Without LD, or logged with the whole panel.
+        loader = self._get_ldm_loader()
+        present = [gene for gene in genes if gene in loader]
+        self._log_ldm_alignment(
+            len(genes),
+            len(present),
+            sum(self._variants_per_gene[gene] for gene in genes),
+            sum(
+                len(set(self._gene_variant_ids(gene)).intersection(loader._ids(gene)))
+                for gene in present
+            ),
+        )
+
+    def _log_ldm_alignment(self, genes, matched_genes, variants, matched) -> None:
+        # Other IDs, another genome build or versioned gene names match nothing,
+        # which would pass for data without LD.
+        logger.log(
+            logging.WARNING if matched < variants / 2 else logging.INFO,
+            "event=ldm_alignment source=%s input_genes=%d matched_genes=%d "
+            "input_variants=%d matched_variants=%d unmatched=identity",
+            self.ldm_source,
+            genes,
+            matched_genes,
+            variants,
+            matched,
         )
 
     def close(self) -> None:

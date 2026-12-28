@@ -343,7 +343,7 @@ def _fixed_enrich_result(model, result, enrichment_col):
     genes = result.per_gene.filter(pl.col("rank") < result.sample_size)[
         "gene"
     ].to_list()
-    if not genes:
+    if result.n_genes and not genes:
         raise ValueError("enrichment requires at least one estimable fixed gene")
     per_gene = per_gene.filter(pl.col("gene").is_in(genes))
     annotated, annotated_se = fitting.fixed_hsq_from_quadforms(

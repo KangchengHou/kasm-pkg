@@ -180,6 +180,30 @@ def test_ordinary_fixed_gene_coef_validate_contract(test_dataset, gene_coef, mes
         )
 
 
+def test_independent_kernel_needs_the_baseline_gene_coefficients(test_dataset):
+    """With equal gene coefficients it equals the overdispersion kernel."""
+    annotations = [f"oebin{i}" for i in range(1, 6)]
+    baseline, model = (
+        _simple_model(
+            test_dataset,
+            overdispersion=True,
+            independent=independent,
+            gene_annot_cols=annotations,
+        )
+        for independent in (False, True)
+    )
+    options = {"exclude_genes": [], "n_jk_blocks": 2}
+    with pytest.raises(np.linalg.LinAlgError, match="fix_gene_coef=True"):
+        kasm.fit_random_effects(model, **options)
+    fit = kasm.fit_random_effects(
+        model,
+        init_gene_coef=kasm.fit_random_effects(baseline, **options).gene_coef_dict,
+        fix_gene_coef=True,
+        **options,
+    )
+    assert np.isfinite([fit.hsq, fit.hsq_se]).all()
+
+
 def test_empty_fixed_gene_set_still_uses_the_standard_mixed_api(test_dataset):
     model = _simple_model(test_dataset, overdispersion=True)
     model.compute_jk_suffstats(exclude_genes=[], n_jk_blocks=2)

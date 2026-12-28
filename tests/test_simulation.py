@@ -310,8 +310,8 @@ def test_simulation_rejects_same_maf_label_with_different_bounds(
         kasm.simulate_burden_effects(target, random_fit(source))
 
 
-def test_a_negative_fitted_variance_is_truncated_to_zero(
-    synthetic_dataset_no_ld,
+def test_a_negative_fitted_variance_is_truncated_to_zero_with_a_warning(
+    synthetic_dataset_no_ld, caplog
 ):
     model = burden_model(synthetic_dataset_no_ld)
 
@@ -321,3 +321,25 @@ def test_a_negative_fitted_variance_is_truncated_to_zero(
     )
 
     np.testing.assert_array_equal(beta, np.zeros_like(beta))
+    assert "event=negative_burden_variance genes=5/5" in caplog.text
+
+
+@pytest.mark.parametrize(("scale", "warns"), [(1.0, False), (2.0, True)])
+def test_a_covariance_that_outgrows_its_variances_gives_a_warning(
+    synthetic_dataset_no_ld, caplog, scale, warns
+):
+    """Each kernel group has its own gene coefficients, the covariance as well."""
+    model = burden_model(
+        synthetic_dataset_no_ld,
+        burden_cols=["constant", "score"],
+        gene_annot_cols=["constraint_low", "constraint_high"],
+    )
+    fit = random_fit(
+        model,
+        {"B:constant": 0.2, "B:score": 0.2, "B:constant*score": 0.15},
+        [{}, {"constraint_low": scale}],
+        groups={"B:constant*score": 1},
+    )
+    kasm.simulate_burden_effects(model, fit)
+    n_low = int(model.gene_annot_matrix()[:, 0].sum())
+    assert (f"event=negative_burden_variance genes={n_low}/5" in caplog.text) == warns
