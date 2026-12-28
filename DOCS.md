@@ -249,7 +249,7 @@ wrong, although nothing stops:
 | `genes_without_annotation` | genes with 0 in every `gene_annot_cols` column count as having no heritability: annotate or drop them |
 | `variants_outside_maf_bins` | variants in none of the `maf_bins` have no weight in the kernels split by MAF: widen the bins or drop the variants |
 | `se_not_on_maf_scale` | `variant_variance_from_maf=True` with the standard errors of real data: use it for simulation only |
-| `negative_burden_variance` | `simulate_burden_effects()` set the negative variances of a fit to zero, which adds heritability: fit with `psd_burden_coef=True` |
+| `negative_burden_variance` | `simulate_burden_effects()` set the negative variances of a fit to zero, which adds heritability: fit with `psd_burden_coef=True`, and without `covariance_between_kernel_groups` |
 
 ## Datasets
 

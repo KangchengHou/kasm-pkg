@@ -96,24 +96,10 @@ def simulate_burden_effects(
         raise ValueError(
             f"fitted model does not cover simulation kernels {sorted(missing)}"
         )
-    positions = [fit.kernel_labels.index(label) for label in labels]
-    # mvn_sample sets negative eigenvalues to zero. That adds much variance to a
-    # fit whose burden covariance is not positive semidefinite to begin with.
-    eigenvalues = np.linalg.eigvalsh(
-        np.tensordot(
-            np.asarray(fit.kernel_coef)[positions],
-            _burden_psd_constraint_basis(layout),
-            axes=1,
-        )
-    )
-    if eigenvalues.min(initial=0) < -1e-6 * eigenvalues.max(initial=0):
-        logger.warning(
-            "event=negative_burden_variance set_to=0 "
-            "effect=more_heritability_than_the_fit remedy=psd_burden_coef"
-        )
     # Each kernel is scaled by its own group's gene coefficient, so a fit whose
     # pLoF and missense kernels scale differently with gene constraint
     # generates what it describes. Non-heritable kernels are left unscaled.
+    positions = [fit.kernel_labels.index(label) for label in labels]
     groups = fit.kernel_groups[positions]
     scale = fit.gene_scale(model)
     kernel_coef = np.asarray(fit.kernel_coef)[positions] * np.where(
@@ -121,6 +107,24 @@ def simulate_burden_effects(
         scale[:, np.clip(groups, 0, None)],
         1.0,
     )
+    # mvn_sample sets negative eigenvalues to zero, which adds variance.
+    # psd_burden_coef=True prevents them, unless a covariance between kernel
+    # groups grows faster with its gene coefficients than the groups' variances.
+    scaled, n_genes = np.unique(kernel_coef, axis=0, return_counts=True)
+    eigenvalues = np.linalg.eigvalsh(
+        np.tensordot(scaled, _burden_psd_constraint_basis(layout), axes=1)
+    )
+    negative = eigenvalues.min(axis=1, initial=0) < -1e-6 * eigenvalues.max(
+        axis=1, initial=0
+    )
+    if negative.any():
+        logger.warning(
+            "event=negative_burden_variance genes=%d/%d set_to=0 "
+            "effect=more_heritability_than_the_fit "
+            "remedy=psd_burden_coef,no_covariance_between_kernel_groups",
+            n_genes[negative].sum(),
+            model.dataset.n_genes,
+        )
 
     beta = np.zeros((model.dataset.n_variants, n_sim))
     started = time.perf_counter()

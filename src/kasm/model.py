@@ -69,29 +69,32 @@ class Model:
             Finite enrichment columns to reduce in the same LD pass. Select one
             later with ``fit_random_effects(extra_enrich_col=...)``.
         """
-        self._warn_about_data()
+        options = self.options
+        unscaled = self.dataset.n_genes - np.count_nonzero(self.gene_annot_matrix())
+        if unscaled:
+            logger.warning(
+                "event=genes_without_annotation genes=%d/%d heritability=0",
+                unscaled,
+                self.dataset.n_genes,
+            )
+        self._warn_about_variants(
+            by_maf=options.burden_by_maf or options.overdispersion_by_maf
+        )
         requested = tuple(dict.fromkeys(extra_enrich_cols or ()))
         self.suffstats = compute_suffstats(self, extra_enrich_cols=requested or None)
         self.jk_suffstats = None
         return self
 
-    def _warn_about_data(self) -> None:
-        """Warn about data that the kernels leave out or put on a wrong scale."""
-        dataset, options = self.dataset, self.options
-        unscaled = dataset.n_genes - np.count_nonzero(self.gene_annot_matrix())
-        if unscaled:
-            logger.warning(
-                "event=genes_without_annotation genes=%d/%d heritability=0",
-                unscaled,
-                dataset.n_genes,
-            )
-        if self.n_unbinned and (options.burden_by_maf or options.overdispersion_by_maf):
+    def _warn_about_variants(self, *, by_maf: bool) -> None:
+        """Warn about variants outside all MAF bins and standard errors off scale."""
+        dataset = self.dataset
+        if by_maf and self.n_unbinned:
             logger.warning(
                 "event=variants_outside_maf_bins variants=%d/%d kernel_weight=0",
                 self.n_unbinned,
                 dataset.n_variants,
             )
-        if options.variant_variance_from_maf:
+        if self.options.variant_variance_from_maf:
             # simulate_sumstats gives standard errors with a ratio of one. In real
             # data it is the variance that covariates leave in the phenotype.
             ratio = np.median(

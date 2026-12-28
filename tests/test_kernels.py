@@ -9,7 +9,7 @@ from conftest import (
     SYNTHETIC_MAF_BINS,
 )
 
-from kasm import Dataset, KernelId, KernelOptions, Model
+from kasm import Dataset, KernelId, KernelOptions, Model, fit_fixed_effects
 
 TWO_BINS = {"rare": (0, 1e-4), "common": (1e-4, 1.0)}
 
@@ -618,21 +618,28 @@ def test_data_that_the_kernels_miss_gives_a_warning(synthetic_dataset_no_ld, cap
     assert not caplog.records
 
     halved = consistent.with_variant_columns({"se": consistent.se / 2})
-    Model(
-        halved,
-        synthetic_options(
-            maf_bins={"rare": SYNTHETIC_MAF_BINS["rare"]},
-            gene_annot_cols=["constraint_low"],
-            variant_variance_from_maf=True,
-        ),
-    ).compute_suffstats()
+    options = synthetic_options(
+        maf_bins={"rare": SYNTHETIC_MAF_BINS["rare"]},
+        gene_annot_cols=["constraint_low"],
+        variant_variance_from_maf=True,
+    )
     n_common = int((maf >= SYNTHETIC_MAF_BINS["rare"][1]).sum())
-    assert [record.getMessage() for record in caplog.records] == [
+    expected = [
         "event=genes_without_annotation genes=2/5 heritability=0",
         f"event=variants_outside_maf_bins variants={n_common}/13 kernel_weight=0",
         "event=se_not_on_maf_scale median_n_se2_2pq=0.25 expected=1 "
         "option=variant_variance_from_maf",
     ]
+    Model(halved, options).compute_suffstats()
+    assert [record.getMessage() for record in caplog.records] == expected
+
+    # Fixed effects use no gene annotation, and method="indep" no MAF bins.
+    for method, first in (("burden", 1), ("indep", 2)):
+        caplog.clear()
+        fit_fixed_effects(
+            halved, kernel_options=options, include_genes=["GENE_A"], method=method
+        )
+        assert [record.getMessage() for record in caplog.records] == expected[first:]
 
 
 def test_rejects_non_finite_annotation_values(synthetic):
