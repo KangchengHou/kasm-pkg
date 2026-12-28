@@ -220,7 +220,8 @@ plus_annotation = kasm.KernelOptions(
 by_exon = kasm.KernelOptions(
     **common, burden_cols=["constant", *SCORES], within_gene_group_col="cds_exon"
 )
-# Baseline + Indep: adds an independent per-variant kernel.
+# Baseline + Indep: adds an independent per-variant kernel. Its gene
+# coefficients come from the Baseline fit; see "Gene coefficients".
 plus_indep = kasm.KernelOptions(
     **common, burden_cols=["constant", *SCORES], independent_col="constant"
 )
@@ -239,6 +240,16 @@ kasm.logger.info("analysis started")
 
 `configure_logging(level, filename=None)` also writes to a file when
 `filename` is given. Data alignment and fitting events are logged at INFO.
+Warnings print without any configuration. These five mean that a result is likely
+wrong, although nothing stops:
+
+| Event | Meaning and remedy |
+| --- | --- |
+| `ldm_alignment` | fewer than half of the variants are in the LDM, and the others get identity LD: check the variant IDs, gene IDs, and genome build |
+| `genes_without_annotation` | genes with 0 in every `gene_annot_cols` column count as having no heritability: annotate or drop them |
+| `variants_outside_maf_bins` | variants in none of the `maf_bins` have no weight in the kernels split by MAF: widen the bins or drop the variants |
+| `se_not_on_maf_scale` | `variant_variance_from_maf=True` with the standard errors of real data: use it for simulation only |
+| `negative_burden_variance` | `simulate_burden_effects()` set the negative variances of a fit to zero, which adds heritability: fit with `psd_burden_coef=True` |
 
 ## Datasets
 
@@ -296,6 +307,9 @@ An LDM file (`exome.ldm`) stores one sparse within-gene LD matrix per gene.
 
 1. A gene missing from the LDM uses identity LD, logged at debug level.
 2. A variant missing from an otherwise present gene gets an identity diagonal.
+3. The numbers of matched genes and variants are logged as
+   `event=ldm_alignment`, as a warning when fewer than half of the variants
+   match.
 
 `LDMLoader` gives direct read-only access.
 
@@ -352,7 +366,8 @@ The options are:
    groups and adds every cross-burden kernel between them, with its own gene
    coefficients. Independent kernels are never crossed.
 10. `variant_variance_from_maf`: use $2p(1-p)$ instead of the observed-SE
-    variant scale. Required for simulation.
+    variant scale. Required for simulation, and only right for simulated
+    standard errors.
 
 ## Heritability estimation
 
@@ -424,16 +439,27 @@ fixed_fit.per_gene, fixed_fit.maf_components
 
 By default gene coefficients are estimated from a deterministic multistart set.
 `init_gene_coef` starts from given values, and `fix_gene_coef=True` holds them
-fixed through the point fit and every jackknife replicate:
+fixed through the point fit and every jackknife replicate.
+
+A model with an independent kernel and overdispersion kernels needs both
+options. With equal gene coefficients, where every free fit starts, its
+independent kernel is the sum of its overdispersion kernels, so a free fit stops
+with a "rank deficient" error. Take the gene coefficients from the fit without
+the independent kernel:
 
 ```python
-fixed_scale_fit = kasm.fit_random_effects(
-    model,
+indep_model = kasm.Model(dataset, plus_indep).compute_suffstats()
+indep_random_fit = kasm.fit_random_effects(
+    indep_model,
     exclude_genes=signif_genes,
     n_jk_blocks=10,
     init_gene_coef=random_fit.gene_coef_dict,
     fix_gene_coef=True,
 )
+indep_fixed_fit = kasm.fit_fixed_effects(
+    indep_model, include_genes=signif_genes, method="indep"
+)
+kasm.combine_mixed_effects(random_fit=indep_random_fit, fixed_fit=indep_fixed_fit)
 ```
 
 `init_gene_coef` follows the model structure: `{annotation: value}` for an
@@ -479,8 +505,8 @@ from_file = kasm.fit_random_effects(loaded, n_jk_blocks=10)
    jackknife needs one exome-wide LD pass.
 2. **Reuse.** `fit_random_effects(model, ...)` prepares and caches
    `jk_suffstats` on first use; a later call with the same exclusions and
-   blocks reuses it, and different geometry raises until recomputed.
-   `compute_suffstats()` clears the cache.
+   blocks reuses it, and different geometry raises until recomputed with
+   `compute_jk_suffstats()`. `compute_suffstats()` clears the cache.
 3. **Persistence.** `save()` and `load()` keep moments, layout, extensions, and
    exclusions together. A loaded `JKSuffStats` can be fitted without the LD or
    variant table.
@@ -519,7 +545,8 @@ random_enrich.enrichment(), random_enrich.enrichment_se()
    different estimand from `total_hsq`.
 2. **Fixed estimand.** Nested projections onto `[X, X * annotation]`, each with
    its own rank correction; the SE uses the delta method with the covariance of
-   the two projections.
+   the two projections. Without significant genes the moments are zero and the
+   enrichment is NaN; such a result adds nothing to a pool.
 3. **Annotation values.** Binary columns give enrichment; continuous and signed
    columns use the same path and give weighted moments. Values enter
    heterozygosity linearly and are never squared or binarized.
@@ -558,70 +585,102 @@ Results save and load independently with `save(path)` and
 
 ## Multi-model fitting
 
-`fit_random_effects()` accepts a mapping of named models, such as variant
-classes, traits, or cohorts, and returns a dictionary of `RandomFit` with the
-same keys. Sharing is fixed:
+`fit_random_effects()` accepts a mapping of named models, such as traits or
+cohorts, and returns a dictionary of `RandomFit` with the same keys. Sharing is
+fixed:
 
 1. Burden coefficients are shared when their kernel identities match.
 2. Independent and overdispersion coefficients, and gene coefficients, are
    fitted per model.
 
-To estimate total heritability across nonoverlapping variant classes, fit one
-model per class jointly, then sum:
+The test dataset has one trait, so this example uses it twice:
 
 ```python
-class_models = {}
-for variant_class in ("missense", "lof", "synonymous"):
-    class_df = variant_df.filter(pl.col("variant_class") == variant_class)
-    class_dataset = kasm.Dataset(
-        class_df,
-        gene_df=gene_df,
-        beta_col="BETA",
-        se_col="SE",
-        sample_size=class_df["N"].mean(),
-        ldm=f"{DATA}/exome.ldm",
-    )
-    class_models[variant_class] = kasm.Model(
-        class_dataset,
-        kasm.KernelOptions(**common, burden_cols=["constant"]),
-    ).compute_suffstats()
-
-class_fits = kasm.fit_random_effects(
-    class_models, exclude_genes=signif_genes, n_jk_blocks=10
+trait_fits = kasm.fit_random_effects(
+    {"trait_1": model, "trait_2": model},
+    weights={"trait_1": 2.0, "trait_2": 1.0},
+    exclude_genes=signif_genes,
+    n_jk_blocks=10,
 )
-total_hsq, total_hsq_se = kasm.combine_random_hsq(class_fits)
 ```
 
-1. `weights` weights each model's moment equations.
-2. `combine_random_hsq()` sums aligned point and delete-block estimates. It
-   does not check for overlapping variants; summing overlapping models would
-   double count.
+1. `weights` weights each model's moment equations, for example by the
+   precision `hsq_se ** -2` of its separate fit.
+2. `combine_random_hsq()` sums the aligned point and delete-block estimates of
+   models with nonoverlapping variants. It does not check for overlap, which
+   would double count.
 3. A flat `exclude_genes` is intersected with each model's genes; a mapping
    must use exactly the model labels. All models use one block count.
 4. Combine mixed effects per model by pairing each `RandomFit` with that
    model's `FixedFit`.
 
+### Total heritability over variant classes
+
+A mapping would give all variant classes the same burden coefficients. Use one
+model with a kernel group per class instead, which also accounts for the LD
+between classes. Test, fit, and combine it like any other model:
+
+```python
+grouped = common | {"overdispersion_cols": None}  # each group names its own
+classes = ("missense", "lof", "synonymous")
+class_df = variant_df.with_columns(
+    (pl.col("variant_class") == name).alias(f"is_{name}") for name in classes
+)
+class_dataset = kasm.Dataset(
+    kasm.sort_variant_df(class_df, gene_col="gene"),
+    gene_df=gene_df,
+    beta_col="BETA",
+    se_col="SE",
+    sample_size=class_df["N"].mean(),
+    ldm=f"{DATA}/exome.ldm",
+)
+class_model = kasm.Model(
+    class_dataset,
+    kasm.KernelOptions(
+        **grouped,
+        kernel_groups={
+            name: {
+                "burden_cols": [f"is_{name}"],
+                "overdispersion_cols": [f"is_{name}"],
+            }
+            for name in classes
+        },
+    ),
+).compute_suffstats()
+class_pvalues = class_model.compute_gene_pvalue()
+significant = pl.col("pvalue") < 0.05 / len(class_pvalues)
+class_signif_genes = class_pvalues.filter(significant)["gene"].to_list()
+class_random_fit = kasm.fit_random_effects(
+    class_model, exclude_genes=class_signif_genes, n_jk_blocks=10
+)
+class_fixed_fit = kasm.fit_fixed_effects(class_model, include_genes=class_signif_genes)
+class_random_fit.point  # a row for the total and one for each class
+total_hsq, total_hsq_se = kasm.combine_mixed_effects(
+    random_fit=class_random_fit, fixed_fit=class_fixed_fit
+)
+```
+
 ## Simulation
 
 Simulation draws effects from a fitted model and maps them to summary
-statistics through the LD. It needs a model with
-`variant_variance_from_maf=True`.
+statistics through the LD. Fit the source on the observed standard errors, with
+`psd_burden_coef=True` so that no variance is negative. Then draw from a second
+model with the same kernels and `variant_variance_from_maf=True`.
 
 ```python
-simulation_options = kasm.KernelOptions(
-    maf_col="AF",
-    burden_cols=["constant", "am.pathogenicity"],
-    independent_col="constant",
-    variant_variance_from_maf=True,
-)
-source_model = kasm.Model(dataset, simulation_options).compute_suffstats()
 source_fit = kasm.fit_random_effects(
-    source_model, exclude_genes=signif_genes, n_jk_blocks=10
+    model, exclude_genes=signif_genes, n_jk_blocks=10, psd_burden_coef=True
+)
+simulation_model = kasm.Model(
+    dataset,
+    kasm.KernelOptions(
+        **common, burden_cols=["constant", *SCORES], variant_variance_from_maf=True
+    ),
 )
 
 np.random.seed(0)
-causal_effects = kasm.simulate_burden_effects(source_model, source_fit, n_sim=2)
-betahat, simulated_se = kasm.simulate_sumstats(source_model, causal_effects[:, 0])
+causal_effects = kasm.simulate_burden_effects(simulation_model, source_fit, n_sim=2)
+betahat, simulated_se = kasm.simulate_sumstats(simulation_model, causal_effects[:, 0])
 replicate = dataset.with_variant_columns({"BETA": betahat, "SE": simulated_se})
 ```
 
@@ -657,29 +716,23 @@ def near_pairs(gene_variant_df):
     return {"near": (distance > 0) & (distance < 45), "far": distance >= 45}
 
 
+covar_group = {
+    "burden_cols": ["constant", *SCORES],
+    "independent_col": "constant",
+    "overdispersion_cols": ["constant"],
+    "extra_covar_kernel_fun": near_pairs,
+    "extra_covar_with_indep": True,
+}
 covar_model = kasm.Model(
-    dataset,
-    kasm.KernelOptions(
-        gene_annot_cols=OEBINS,
-        kernel_groups={
-            "missense": {
-                "burden_cols": ["constant", "am.pathogenicity"],
-                "independent_col": "constant",
-                "extra_covar_kernel_fun": near_pairs,
-                "extra_covar_with_indep": True,
-            }
-        },
-    ),
+    dataset, kasm.KernelOptions(**grouped, kernel_groups={"missense": covar_group})
 ).compute_suffstats()
-base_fit = kasm.fit_random_effects(
-    covar_model, exclude_genes=signif_genes, n_jk_blocks=10
-)
+covar_gene_coef = {"missense": random_fit.gene_coef_dict}
 covar_fit, covar = kasm.fit_random_effects(
     covar_model,
     exclude_genes=signif_genes,
     n_jk_blocks=10,
     extra_covar_kernel="missense:near",
-    init_gene_coef=base_fit.gene_coef_dict,
+    init_gene_coef=covar_gene_coef,
     fix_gene_coef=True,
 )
 concordance = covar.point[0] / covar.point[1]
@@ -689,26 +742,30 @@ _, covar_without_indep = kasm.fit_random_effects(
     n_jk_blocks=10,
     extra_covar_kernel="missense:near",
     extra_covar_with_indep=False,
-    init_gene_coef=base_fit.gene_coef_dict,
+    init_gene_coef=covar_gene_coef,
     fix_gene_coef=True,
 )
 ```
 
 1. **Selection.** Name one covar kernel as `"group:name"`; the call returns
    `(RandomFit, CovarResult)`. Loop to analyze several kernels. Gene
-   coefficients must be fixed, usually from a baseline fit.
+   coefficients must be fixed, from a fit without the independent kernel
+   ([Gene coefficients](#gene-coefficients)).
 2. **Independent term.** `extra_covar_with_indep=True` adds a diagonal kernel on
    the variants participating in the pairs, with its own coefficient. A fit
    given `extra_covar_with_indep=False` leaves it out again, so one model
    serves the fits with and without it.
-3. **Result.** `CovarResult.point` is `(numerator, variance denominator)` and
+3. **Overdispersion.** Keep the overdispersion kernels: without them, the
+   inflation of the test statistics counts as effect variance, which lowers the
+   concordance.
+4. **Result.** `CovarResult.point` is `(numerator, variance denominator)` and
    `jk` has shape `(n_blocks, 2)`. Pool these additive moments across traits
    before forming the ratio and its jackknife SE. `n_genes` and `n_pairs`
    record support.
-4. A kernel that pairs every variant of its group makes
+5. A kernel that pairs every variant of its group makes
    `extra_covar_with_indep` repeat the group's independent kernel; fit it
    without that term.
-5. Covar inference is random-only.
+6. Covar inference is random-only.
 
 ### Kernels from arrays
 
@@ -732,18 +789,9 @@ def class_and_distance_pairs(gene_variant_df):
     }
 
 
+array_group = covar_group | {"extra_covar_kernel_fun": class_and_distance_pairs}
 array_covar_model = kasm.Model(
-    dataset,
-    kasm.KernelOptions(
-        gene_annot_cols=OEBINS,
-        kernel_groups={
-            "missense": {
-                "burden_cols": ["constant", "am.pathogenicity"],
-                "independent_col": "constant",
-                "extra_covar_kernel_fun": class_and_distance_pairs,
-            }
-        },
-    ),
+    dataset, kasm.KernelOptions(**grouped, kernel_groups={"missense": array_group})
 ).compute_suffstats()
 ```
 
@@ -761,19 +809,24 @@ differ by at least `low` and less than `high`:
 
 One function can return matrices for some kernels and arrays for others.
 
-### Concordance from a baseline fit
+### Concordance from an existing fit
 
 `compute_random_covar(model, fit, ...)` reads covariance moments for
-indicator-defined pairs from an existing fit, without refitting.
+indicator-defined pairs from an existing fit, without refitting. The fit needs
+an independent kernel: without one, the variances leave out the effects that no
+burden direction captures, and the concordance is too high.
 
 ```python
-missense_class = dataset.variant_df()["am.pathogenicity"] > 0.564
+high = dataset.variant_df()["am.pathogenicity"] > 0.564
 covar_indicator_model = kasm.Model(
-    dataset.with_variant_columns({"high": missense_class, "other": ~missense_class}),
-    baseline,
+    dataset.with_variant_columns({"high": high, "other": ~high}), plus_indep
 ).compute_suffstats()
 indicator_fit = kasm.fit_random_effects(
-    covar_indicator_model, exclude_genes=signif_genes, n_jk_blocks=10
+    covar_indicator_model,
+    exclude_genes=signif_genes,
+    n_jk_blocks=10,
+    init_gene_coef=random_fit.gene_coef_dict,
+    fix_gene_coef=True,
 )
 high_high = kasm.compute_random_covar(
     covar_indicator_model, indicator_fit, group_col="high"
@@ -858,7 +911,8 @@ burden_scale = reloaded.gene_scale(model, burden_col="constant")
    geometry, rank failures, and solver failures raise. Exactly collinear
    kernels of an enrichment annotation are left out instead
    ([Enrichment](#enrichment)).
-5. Genes missing from the LDM use identity LD, logged at debug level.
+5. Genes and variants missing from the LDM use identity LD; a warning is
+   logged when fewer than half of the variants match.
 6. Exons are within-gene burden groups; genes remain the analysis and jackknife
    units.
 7. Kernel coefficients are unconstrained; gene coefficients are nonnegative

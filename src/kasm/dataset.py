@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -395,9 +396,23 @@ class Dataset:
             [0, *(self._gene_slices[gene].stop for gene in self._genes)],
             dtype=np.int64,
         )
-        return loader._load_blocks(
+        blocks = loader._load_blocks(
             self._genes, self._variant_df["variant"], gene_offset
         )
+        # Other IDs, another genome build or versioned gene names match nothing,
+        # which would pass for data without LD.
+        matched = np.count_nonzero(blocks.located >= 0)
+        logger.log(
+            logging.WARNING if matched < self.n_variants / 2 else logging.INFO,
+            "event=ldm_alignment source=%s input_genes=%d matched_genes=%d "
+            "input_variants=%d matched_variants=%d unmatched=identity",
+            self.ldm_source,
+            self.n_genes,
+            np.count_nonzero(blocks.block >= 0),
+            self.n_variants,
+            matched,
+        )
+        return blocks
 
     def close(self) -> None:
         """Release the LD panel handle."""

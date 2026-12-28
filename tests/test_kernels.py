@@ -606,6 +606,35 @@ def test_unbinned_variants_are_counted_and_excluded():
     np.testing.assert_array_equal(model.burden_wgts()[:, 0], [0.0, 1.0, 0.0])
 
 
+def test_data_that_the_kernels_miss_gives_a_warning(synthetic_dataset_no_ld, caplog):
+    dataset = synthetic_dataset_no_ld
+    maf = dataset.variant_values("af")
+    consistent = dataset.with_variant_columns(
+        {"se": 1 / np.sqrt(2 * maf * (1 - maf) * dataset.sample_size)}
+    )
+    Model(
+        consistent, synthetic_options(variant_variance_from_maf=True)
+    ).compute_suffstats()
+    assert not caplog.records
+
+    halved = consistent.with_variant_columns({"se": consistent.se / 2})
+    Model(
+        halved,
+        synthetic_options(
+            maf_bins={"rare": SYNTHETIC_MAF_BINS["rare"]},
+            gene_annot_cols=["constraint_low"],
+            variant_variance_from_maf=True,
+        ),
+    ).compute_suffstats()
+    n_common = int((maf >= SYNTHETIC_MAF_BINS["rare"][1]).sum())
+    assert [record.getMessage() for record in caplog.records] == [
+        "event=genes_without_annotation genes=2/5 heritability=0",
+        f"event=variants_outside_maf_bins variants={n_common}/13 kernel_weight=0",
+        "event=se_not_on_maf_scale median_n_se2_2pq=0.25 expected=1 "
+        "option=variant_variance_from_maf",
+    ]
+
+
 def test_rejects_non_finite_annotation_values(synthetic):
     from kasm import Dataset
 

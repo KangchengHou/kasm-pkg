@@ -310,8 +310,8 @@ def test_simulation_rejects_same_maf_label_with_different_bounds(
         kasm.simulate_burden_effects(target, random_fit(source))
 
 
-def test_a_negative_fitted_variance_is_truncated_to_zero(
-    synthetic_dataset_no_ld,
+def test_a_negative_fitted_variance_is_truncated_to_zero_with_a_warning(
+    synthetic_dataset_no_ld, caplog
 ):
     model = burden_model(synthetic_dataset_no_ld)
 
@@ -321,3 +321,4 @@ def test_a_negative_fitted_variance_is_truncated_to_zero(
     )
 
     np.testing.assert_array_equal(beta, np.zeros_like(beta))
+    assert "event=negative_burden_variance" in caplog.text

@@ -935,7 +935,10 @@ class JKSuffStats:
             tuple((self.kernel_options.get("kernel_groups") or {}).keys()),
         )
         if requested != self.excluded_genes:
-            raise ValueError("JK cache exclusions do not match request")
+            raise ValueError(
+                "JK cache exclusions do not match request; for other exclusions, call "
+                "model.compute_jk_suffstats(exclude_genes=...) first"
+            )
 
     @property
     def kernel_labels(self):

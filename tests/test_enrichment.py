@@ -526,6 +526,21 @@ def test_fixed_enrichment_is_the_ratio_of_ratios(fitted, significant):
     assert result.enrichment_se() == pytest.approx(np.sqrt(expected_variance))
 
 
+def test_fixed_enrichment_without_genes_adds_nothing_to_a_pool(fitted, significant):
+    empty_fit, empty = fit_fixed_effects(
+        fitted, extra_enrich_col=ANNOTATION, include_genes=[]
+    )
+    assert empty_fit.hsq == empty_fit.n_genes == empty.n_genes == 0
+    assert np.isnan(empty.enrichment()) and np.isnan(empty.enrichment_se())
+
+    _, result = fit_fixed_effects(
+        fitted, extra_enrich_col=ANNOTATION, include_genes=significant
+    )
+    pooled = pool_enrichment([empty, result], independent=True)
+    assert pooled.enrichment() == pytest.approx(result.enrichment())
+    assert pooled.enrichment_se() == pytest.approx(result.enrichment_se())
+
+
 def test_nested_burden_designs_generate_base_annotation_interactions(synthetic):
     dataset = Dataset(
         synthetic.variant_df,

@@ -21,6 +21,7 @@ import numpy as np
 from scipy.linalg import blas, lapack
 
 from kasm._logging import logger
+from kasm.random_effects import _burden_psd_constraint_basis
 
 _LOG_EVERY = 2000
 
@@ -95,10 +96,24 @@ def simulate_burden_effects(
         raise ValueError(
             f"fitted model does not cover simulation kernels {sorted(missing)}"
         )
+    positions = [fit.kernel_labels.index(label) for label in labels]
+    # mvn_sample sets negative eigenvalues to zero. That adds much variance to a
+    # fit whose burden covariance is not positive semidefinite to begin with.
+    eigenvalues = np.linalg.eigvalsh(
+        np.tensordot(
+            np.asarray(fit.kernel_coef)[positions],
+            _burden_psd_constraint_basis(layout),
+            axes=1,
+        )
+    )
+    if eigenvalues.min(initial=0) < -1e-6 * eigenvalues.max(initial=0):
+        logger.warning(
+            "event=negative_burden_variance set_to=0 "
+            "effect=more_heritability_than_the_fit remedy=psd_burden_coef"
+        )
     # Each kernel is scaled by its own group's gene coefficient, so a fit whose
     # pLoF and missense kernels scale differently with gene constraint
     # generates what it describes. Non-heritable kernels are left unscaled.
-    positions = [fit.kernel_labels.index(label) for label in labels]
     groups = fit.kernel_groups[positions]
     scale = fit.gene_scale(model)
     kernel_coef = np.asarray(fit.kernel_coef)[positions] * np.where(

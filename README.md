@@ -19,11 +19,11 @@ describes the methodology and applications in detail.
 pip install kasm-pkg   # or: uv add kasm-pkg
 ```
 
-KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14. Prebuilt wheels cover Linux (x86_64 and arm64, glibc) for Python 3.12 and later; other platforms build KASM's C++ core from source, which needs a C++17 compiler (on a Mac, first run `xcode-select --install`).
+KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14. Prebuilt wheels cover Linux (x86_64 and arm64, glibc) for Python 3.12 and later; other platforms build KASM's C++ core from source, which needs a C++17 compiler (on a Mac, first run `xcode-select --install`). If conda is active and the build finds no compiler, use `env -u CC -u CXX pip install kasm-pkg`.
 
 ## Quick start
 
-Running KASM on real data takes a few lines of code and runs on a laptop. Here is an example to estimate missense heritability for height and its enrichment in 20 structural and functional annotations using [Genebass summary statistics and annotations](https://huggingface.co/datasets/kasm-pkg/genebass-height). It takes ~30 seconds and 5 GB of memory.
+Running KASM on real data takes a few lines of code and runs on a laptop. Here is an example to estimate missense heritability for height and its enrichment in 20 structural and functional annotations using [Genebass summary statistics and annotations](https://huggingface.co/datasets/kasm-pkg/genebass-height). After `pip install kasm-pkg huggingface_hub`, it takes ~30 seconds and 5 GB of memory.
 
 ```python
 import kasm
@@ -116,7 +116,7 @@ with pl.Config(tbl_rows=-1, float_precision=2):
 # disordered: random 0.24 (SE 0.13), fixed 0.54 (SE 0.05)
 ```
 
-Try something else: pLoF and synonymous models filter `variant_class` to `plof` or `synonymous` with `burden_cols=["constant"]`; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`.
+Try something else: for pLoF or synonymous variants, filter `variant_class` to `plof` or `synonymous` and set `scores = ["constant"]` and `annots = []`, because the other columns are for missense variants only; exon-grouped models add `cds_exon` and `within_gene_group_col="cds_exon"`.
 
 ## Usage
 
@@ -135,7 +135,7 @@ To run KASM on your own data:
    these fits.
 
 The [documentation](https://github.com/KangchengHou/kasm-pkg/blob/main/DOCS.md)
-covers each step, the LD matrix format, and examples on a 50-gene dataset.
+covers each step, with examples on a 50-gene dataset.
 
 ## Development
 

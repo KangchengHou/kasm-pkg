@@ -664,6 +664,24 @@ def test_dataset_gene_absent_from_panel_uses_identity_and_logs_at_debug(
     assert "gene=NOT_IN_PANEL" in record.getMessage()
 
 
+@pytest.mark.parametrize(
+    ("gene", "matched", "level"),
+    [("GENE_A", 2, logging.INFO), ("GENE_A.1", 0, logging.WARNING)],
+)
+def test_a_panel_that_matches_few_variants_gives_a_warning(
+    synthetic_ldm_path, caplog, gene, matched, level
+):
+    """Other IDs match nothing, which would pass for data without LD."""
+    dataset = _dataset_from_rows(
+        [("1:1000:A:G", gene), ("1:2000:C:T", gene)], ldm=synthetic_ldm_path
+    )
+    with caplog.at_level(logging.INFO, logger="kasm"):
+        dataset._panel_blocks()
+    (record,) = [r for r in caplog.records if "event=ldm_alignment" in r.getMessage()]
+    assert record.levelno == level
+    assert f"input_variants=2 matched_variants={matched}" in record.getMessage()
+
+
 def test_duplicate_requested_ids_are_an_error(synthetic):
     with pytest.raises(ValueError, match="duplicate variant IDs requested"):
         LDMLoader(synthetic.ldm_path).load_gene_ldm(
