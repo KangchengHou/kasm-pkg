@@ -19,7 +19,7 @@ describes the methodology and applications in detail.
 pip install kasm-pkg   # or: uv add kasm-pkg
 ```
 
-KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14. Prebuilt wheels cover Linux (x86_64 and arm64, glibc) and macOS on Apple silicon for Python 3.12 and later; other platforms build KASM's C++ core from source, which needs a C++17 compiler.
+KASM requires Python >= 3.12 and depends on NumPy, SciPy, Polars (>= 1.30) and Clarabel (>= 0.11.1). It is tested on Linux with Python 3.12–3.14. Prebuilt wheels cover Linux (x86_64 and arm64, glibc) for Python 3.12 and later; other platforms build KASM's C++ core from source, which needs a C++17 compiler (on a Mac, first run `xcode-select --install`).
 
 ## Quick start
 
