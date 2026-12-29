@@ -32,51 +32,6 @@ def _annotation_heterozygosity(model, enrichment_col: str, genes=None):
     return numerator, total
 
 
-def _kernel_diagonal_weights_from_arrays(
-    layout, burden_wgts, d2, annotation, diag_wgts=None
-):
-    """Diagonal-attribution contractions from one gene's plain arrays.
-
-    A within-gene partition changes off-diagonal pairs only: each variant
-    belongs to exactly one partition, so burden and cross-kernel diagonals
-    remain U**2 and 2*U_left*U_right.
-    """
-    d2 = np.asarray(d2)
-    weighted = d2 * np.asarray(annotation)
-    total = np.zeros(layout.n_kernels, dtype=float)
-    annotated = np.zeros(layout.n_kernels, dtype=float)
-    squared = burden_wgts**2
-    burden_indices = np.asarray(layout.burden_indices, dtype=np.intp)
-    total[burden_indices] = d2 @ squared
-    annotated[burden_indices] = weighted @ squared
-    cross_indices = np.asarray(layout.cross_indices, dtype=np.intp)
-    if len(cross_indices):
-        pairs = np.asarray(layout.cross_pairs, dtype=np.intp)
-        product = 2.0 * burden_wgts[:, pairs[:, 0]] * burden_wgts[:, pairs[:, 1]]
-        total[cross_indices] = d2 @ product
-        annotated[cross_indices] = weighted @ product
-    if layout.independent_indices:
-        if diag_wgts is None:
-            if len(layout.independent_indices) != 1:
-                raise ValueError(
-                    "multiple independent kernels require diagonal weights"
-                )
-            independent_wgts = np.ones((len(d2), 1))
-        else:
-            positions = {
-                index: position
-                for position, index in enumerate(layout.diagonal_indices)
-            }
-            independent_wgts = np.asarray(diag_wgts)[
-                :, [positions[index] for index in layout.independent_indices]
-            ]
-        total[list(layout.independent_indices)] = d2 @ independent_wgts
-        annotated[list(layout.independent_indices)] = weighted @ independent_wgts
-    # Overdispersion positions intentionally remain zero: they are residual
-    # variance, not genetic hsq.
-    return total, annotated
-
-
 @dataclass(frozen=True)
 class EnrichResult:
     """Additive hsq and denominator moments for enrichment readouts."""

@@ -9,11 +9,10 @@ import numpy as np
 import polars as pl
 import pytest
 import scipy.sparse as sps
-from conftest import write_ldm
 
 import kasm
 from kasm.dataset import Dataset, parse_variant_ids
-from kasm.ldm import LDM, LDMLoader, _pack_chunk
+from kasm.ldm import LDM, LDMLoader, _pack_chunk, write_ldm
 
 # ---------------------------------------------------------------------------
 # Variant IDs
@@ -595,10 +594,8 @@ def test_extra_panel_variants_are_excluded(synthetic, synthetic_dataset, tmp_pat
     assert with_extra.shape == (len(query),) * 2
 
     columns = [synthetic.variant_order.index(vid) for vid in query]
-    path = write_ldm(
-        tmp_path / "panel.ldm",
-        {"GENE_C": (query, synthetic.genotypes[:, columns])},
-    )
+    path = tmp_path / "panel.ldm"
+    write_ldm(path, [("GENE_C", query, synthetic.genotypes[:, columns])])
     without_extra = LDMLoader(path).load_gene_ldm("GENE_C", query).toarray()
     np.testing.assert_allclose(with_extra, without_extra, atol=1e-12)
 
@@ -610,10 +607,8 @@ def test_panel_row_order_does_not_matter(synthetic, tmp_path):
 
     sorted_panel = sorted(panel)
     columns = [synthetic.variant_order.index(vid) for vid in sorted_panel]
-    path = write_ldm(
-        tmp_path / "panel.ldm",
-        {"GENE_C": (sorted_panel, synthetic.genotypes[:, columns])},
-    )
+    path = tmp_path / "panel.ldm"
+    write_ldm(path, [("GENE_C", sorted_panel, synthetic.genotypes[:, columns])])
 
     query = [
         vid for vid in synthetic.variant_order if vid in set(panel) - {"2:6500:C:A"}
@@ -697,10 +692,81 @@ def test_duplicate_requested_ids_are_an_error(synthetic):
 
 
 def test_empty_panel_falls_back_to_identity(synthetic, tmp_path):
-    path = write_ldm(tmp_path / "panel.ldm", {"GENE": ([], np.empty((2, 0)))})
+    path = tmp_path / "panel.ldm"
+    write_ldm(path, [("GENE", [], np.empty((2, 0)))])
     ldm = LDMLoader(path).load_gene_ldm("GENE", ["1:1000:A:G", "1:2000:C:T"])
     np.testing.assert_array_equal(ldm.toarray(), np.eye(2))
     assert ldm.n_covered == 0
+
+
+@pytest.mark.parametrize("matrix", [np.asarray, sps.csc_matrix, sps.coo_array])
+def test_written_ld_is_the_correlation_of_the_genotypes(tmp_path, matrix):
+    """Whichever allele is common; a variant that does not vary is left out."""
+    rng = np.random.default_rng(0)
+    draws = rng.random((500, 2, 1)) + rng.random((500, 2, 6))
+    genotypes = (draws < [0.4, 0.6, 1.0, 1.6, 0, 2]).sum(axis=1).astype(np.int8)
+    assert genotypes.any(axis=0).tolist() == [True] * 4 + [False, True]
+    assert (genotypes == 2).all(axis=0).tolist() == [False] * 5 + [True]
+    ids = [f"1:{position}:A:G" for position in (30, 10, 20, 50, 40, 60)]
+    path = tmp_path / "panel.ldm"
+    filled_in = np.full((500, 1), 0.01)
+    write_ldm(
+        path,
+        [("FILLED", ids[:1], matrix(filled_in)), ("GENE", ids, matrix(genotypes))],
+    )
+    expected = np.eye(6)
+    expected[:4, :4] = np.corrcoef(genotypes[:, :4].T)
+    assert abs(expected[:4, :4]).min() > 0.1
+
+    dataset = _dataset_from_rows([(variant, "GENE") for variant in ids], ldm=path)
+    dataset._panel_blocks()
+    with LDMLoader(path) as loader:
+        assert loader.load_gene_ldm("FILLED", ids[:1]).n_covered == 0
+        for ldm in (loader.load_gene_ldm("GENE", ids), dataset.load_ldm("GENE")):
+            np.testing.assert_allclose(ldm.toarray(), expected, rtol=0, atol=1e-12)
+            assert ldm.n_covered == 4
+
+
+@pytest.mark.parametrize(
+    ("gene", "ids", "genotypes", "message"),
+    [
+        ("OLD", ["1:1:A:G"], [[0], [1]], "distinct one-line names, got 'OLD'"),
+        ("A\nB", ["1:1:A:G"], [[0], [1]], "distinct one-line names"),
+        ("NEW", ["chr1:1:A:G"], [[0], [1]], "not canonical"),
+        (
+            "NEW",
+            ["1:1:A:G", "1:1:A:G"],
+            [[0, 1], [1, 0]],
+            "duplicate variant IDs in 'NEW'",
+        ),
+        (
+            "NEW",
+            ["1:1:A:G"],
+            [[0, 1], [1, 0]],
+            r"shape \(2, 2\), not a column for each",
+        ),
+        (
+            "NEW",
+            ["1:1:A:G"],
+            [[0], [np.nan]],
+            "'NEW' must be allele counts from 0 to 2",
+        ),
+        ("NEW", ["1:1:A:G"], [[0], [-9]], "'NEW' must be allele counts from 0 to 2"),
+    ],
+    ids=["twice", "two_lines", "id", "duplicate", "shape", "missing", "missing_code"],
+)
+def test_wrong_genotypes_leave_the_earlier_panel(
+    tmp_path, gene, ids, genotypes, message
+):
+    path = tmp_path / "panel.ldm"
+    old = ("OLD", ["1:1:A:G"], [[0], [1]])
+    write_ldm(path, [old])
+    content = path.read_bytes()
+    with pytest.raises(ValueError, match=message):
+        write_ldm(path, [old, (gene, ids, genotypes)])
+    assert path.read_bytes() == content
+    with pytest.raises(ValueError, match="must be a .ldm file"):
+        write_ldm(tmp_path / "panel.zip", [old])
 
 
 def test_datasets_on_one_panel_share_its_blocks(synthetic_ldm_path):

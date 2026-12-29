@@ -330,6 +330,62 @@ loader.close()
 `LDM` operations stay sparse; call `toarray()` only when a dense matrix is
 needed.
 
+### Writing an LDM file
+
+`write_ldm()` makes the LDM file of your own cohort from its genotypes, to pass
+to `Dataset` as `ldm`. It takes one gene at a time, so with a generator only one
+gene's genotypes are in memory:
+
+```python
+import tempfile
+
+out = Path(tempfile.mkdtemp())
+rng = np.random.default_rng(0)
+
+
+def read_genotypes():
+    for gene in dataset.genes[:3]:  # replace with your cohort's genotypes
+        variants = dataset.variant_df(gene)["variant"]
+        yield gene, variants, rng.binomial(2, 0.01, size=(1000, len(variants)))
+
+
+kasm.write_ldm(out / "cohort.ldm", read_genotypes())
+```
+
+1. **Genotypes.** A matrix of samples × variants, sparse (SciPy) or dense, with
+   the count, from 0 to 2, of the alternate allele of each ID. The effect
+   estimates must refer to the same allele. Fill in missing genotypes first, for
+   example with the mean of the variant.
+2. **Samples.** Those of the association study, or others of the same ancestry.
+3. **Variants that do not vary** among the samples have no correlations. The
+   file leaves them out, and a `Dataset` gives them an identity diagonal.
+
+### LDM file format
+
+Other programs can write the file as well. It is a zip archive, stored or
+deflated, whose name ends in `.ldm`. Its numbers are little-endian:
+
+| Member | Content |
+| --- | --- |
+| `meta/genes.txt` | the gene names, one per line |
+| `meta/variant_ids.txt` | the `[chr]:[pos]:[ref]:[alt]` IDs of each gene's variants, one per line, with the genes in the same order |
+| `meta/gene_byte_offsets.i8` | int64: the byte of `variant_ids.txt` at which each gene starts, then the length of that file |
+| `matrix/{gene}.bin` | the LD matrix of a gene |
+
+The LD of a gene is $R = S - vv^\top$. For genotypes $x_i$ of variant $i$, with
+mean $\bar{x}_i$ and standard deviation $\sigma_i$,
+$S_{ij} = \overline{x_i x_j} / (\sigma_i \sigma_j)$ and
+$v_i = \bar{x}_i / \sigma_i$. $S$ is sparse because most pairs of rare variants
+share no carrier. `matrix/{gene}.bin` has, one after the other:
+
+1. The 8 bytes `KASMLD1\0`, the number of variants $m$, and the number of
+   entries of $S$, both uint64.
+2. $S$ in compressed sparse rows: $m + 1$ int32 row offsets, the int32 column of
+   every entry, and the float64 entries. It has both triangles and the
+   diagonal, and the columns of each row are sorted.
+3. The $m$ float64 values of $v$. A correlation matrix computed elsewhere is $S$
+   with $v = 0$.
+
 ## Models and kernel options
 
 `KernelOptions` declares the kernel design, and `Model` binds it to a dataset
@@ -492,9 +548,6 @@ semidefinite, so the implied burden covariance is valid. The default is
 
 ```python
 jk_stats = model.compute_jk_suffstats(exclude_genes=signif_genes, n_jk_blocks=10)
-import tempfile
-
-out = Path(tempfile.mkdtemp())
 jk_stats.save(out / "trait.jk.npz")
 loaded = kasm.JKSuffStats.load(out / "trait.jk.npz")
 from_file = kasm.fit_random_effects(loaded, n_jk_blocks=10)
@@ -737,7 +790,8 @@ covar_fit, covar = kasm.fit_random_effects(
     init_gene_coef=covar_gene_coef,
     fix_gene_coef=True,
 )
-concordance = covar.point[0] / covar.point[1]
+covar.concordance(), covar.concordance_se()
+
 _, covar_without_indep = kasm.fit_random_effects(
     covar_model,
     exclude_genes=signif_genes,
@@ -760,14 +814,33 @@ _, covar_without_indep = kasm.fit_random_effects(
 3. **Overdispersion.** Keep the overdispersion kernels: without them, the
    inflation of the test statistics counts as effect variance, which lowers the
    concordance.
-4. **Result.** `CovarResult.point` is `(numerator, variance denominator)` and
-   `jk` has shape `(n_blocks, 2)`. Pool these additive moments across traits
-   before forming the ratio and its jackknife SE. `n_genes` and `n_pairs`
-   record support.
+4. **Result.** `concordance()` is the covariance of the pairs' effects over the
+   variance of the effects, and `concordance_se()` its jackknife SE. A trait with
+   little signal can have an estimated variance that is not positive, and then the
+   concordance is NaN. For the SE of a difference between two kernels of a model,
+   pass the difference of their `concordance_jk()` to `jackknife_se()`. `n_genes`
+   and `n_pairs` record support.
 5. A kernel that pairs every variant of its group makes
    `extra_covar_with_indep` repeat the group's independent kernel; fit it
    without that term.
 6. Covar inference is random-only.
+
+### Pooling concordance across traits
+
+A `CovarResult` holds additive moments: `point` is `(covariance, variance)`, and
+`jk` has a row of the two for each delete block. Pool them across traits with
+fixed weights before forming the ratio:
+
+```python
+results, weights = [covar, covar], [0.5, 0.5]
+pooled = kasm.CovarResult(
+    point=np.average([result.point for result in results], axis=0, weights=weights),
+    jk=np.average([result.jk for result in results], axis=0, weights=weights),
+    n_genes=sum(result.n_genes for result in results),
+    n_pairs=sum(result.n_pairs for result in results),
+)
+pooled.concordance(), pooled.concordance_se()
+```
 
 ### Kernels from arrays
 
@@ -852,20 +925,21 @@ fit gives the concordance of all pairs:
 all_pairs = kasm.compute_random_covar(
     indep_model, indep_random_fit, group_col="constant"
 )
-concordance = all_pairs.point[0] / all_pairs.point[1]
+all_pairs.concordance(), all_pairs.concordance_se()
 ```
 
-1. `group_col` gives within-indicator moments, `(covariance, variance)`;
-   `group_col1` with `group_col2` gives the cross covariance only. Cross
-   indicators must not overlap.
+1. `group_col` selects the pairs within an indicator, and `group_col1` with
+   `group_col2` those between two indicators, which must not overlap. The
+   concordance between two is $P_{12}/\sqrt{V_1 V_2}$, and `point` is
+   $(P_{12}, V_1, V_2)$, from the genes that have a variant of each and that the
+   fit excluded for neither.
 2. An independent kernel gives all its variants the same variance. Variants with
    high scores have larger independent effects, so for their pairs fit a covar
    kernel with `extra_covar_with_indep=True` ([above](#kernels-from-arrays)).
    For pairs between variant classes, give each class a kernel group with its
    own independent kernel, joined by `covariance_between_kernel_groups`.
-3. Moments are sums of per-gene pair and variance means. Pool across traits,
-   then form $P/V$, or $P_{12}/\sqrt{V_1 V_2}$ for a cross ratio, using common
-   gene support.
+3. Moments are sums of per-gene pair and variance means.
+   [Pool](#pooling-concordance-across-traits) them across traits.
 4. `include_genes` restricts support without changing the fit. Models with
    `within_gene_group_col` are not supported.
 
@@ -950,6 +1024,7 @@ burden_scale = reloaded.gene_scale(model, burden_col="constant")
 | `parse_variant_ids` | split canonical variant IDs | [Datasets](#datasets) |
 | `sort_variant_df` | sort variants genomically | [Datasets](#datasets) |
 | `LDM`, `LDMLoader` | within-gene LD matrices | [LDM](#ldm) |
+| `write_ldm` | LDM file from genotypes | [LDM](#writing-an-ldm-file) |
 | `KernelOptions` | kernel design | [Models](#models-and-kernel-options) |
 | `KernelId`, `KernelLayout` | compiled kernel identities and order | [Models](#models-and-kernel-options) |
 | `Model` | dataset plus design; statistics and burden tests | [Models](#models-and-kernel-options) |

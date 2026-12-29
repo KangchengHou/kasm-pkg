@@ -677,6 +677,30 @@ def test_grouped_random_covar_has_aligned_additive_moments(
     assert loaded.score_variants(model.dataset).equals(expected_scores)
 
 
+def test_concordance_is_covariance_over_variance_with_its_jackknife_error():
+    """Between two groups, the variance is the geometric mean of theirs."""
+    moments = np.array([[1.0, 4.0, 9.0], [2.0, 4.0, 1.0], [3.0, 1.0, 4.0]])
+    for columns, ratios in ((2, [1 / 4, 2 / 4, 3 / 1]), (3, [1 / 6, 2 / 2, 3 / 2])):
+        jk = moments[:, :columns]
+        result = kasm.CovarResult(point=jk[0], jk=jk, n_genes=3, n_pairs=9)
+        assert result.concordance() == pytest.approx(ratios[0])
+        np.testing.assert_allclose(result.concordance_jk(), ratios)
+        # The jackknife over three blocks: sqrt(2 / 3 * sum of squares).
+        assert result.concordance_se() == pytest.approx(
+            2 / np.sqrt(3) * np.std(ratios, ddof=1)
+        )
+    # No concordance without positive variances, whatever their product. The error
+    # keeps the ratio of a negative variance, but there is no root of one.
+    for moments, ratio in (([1, -4], -1 / 4), ([1, 0], None), ([1, -4, -9], None)):
+        jk = np.vstack([moments, np.ones((2, len(moments)))])
+        result = kasm.CovarResult(point=jk[0], jk=jk, n_genes=3, n_pairs=9)
+        assert np.isnan(result.concordance())
+        np.testing.assert_array_equal(result.concordance_jk(), [ratio or np.nan, 1, 1])
+        assert np.isnan(result.concordance_se()) == (ratio is None)
+    with pytest.raises(ValueError, match="two or three aligned covar moments"):
+        kasm.CovarResult(point=np.ones(1), jk=np.ones((3, 1)), n_genes=3, n_pairs=9)
+
+
 def _grouped_covar_kernel_model(synthetic_dataset_no_ld):
     ordinary = _covar_model(synthetic_dataset_no_ld)
     model = kasm.Model(
@@ -1157,7 +1181,7 @@ def test_compute_random_covar_uses_existing_coefficients_and_exclusions(
     def no_refit(*args, **kwargs):
         pytest.fail("projection must not refit or recompute sufficient statistics")
 
-    monkeypatch.setattr(kasm.fitting, "moment_solve", no_refit)
+    monkeypatch.setattr(kasm.fitting, "alternating_fit", no_refit)
     monkeypatch.setattr(kasm.Model, "compute_suffstats", no_refit)
     monkeypatch.setattr(kasm, "fit_random_effects", no_refit)
     # An equivalent caller-owned Model is sufficient; no identity requirement.
@@ -1174,26 +1198,21 @@ def test_compute_random_covar_uses_existing_coefficients_and_exclusions(
     point, jk = result.point, result.jk
     assert isinstance(point, np.ndarray) and isinstance(jk, np.ndarray)
 
+    # A gene that the fit excluded for either group is left out altogether.
+    omitted = set().union(*(excluded[g] if per_group else excluded for g in selection))
+    assert result.n_genes == len(model.genes) - len(omitted)
+
     def dense(theta, eta, block=None):
         total = np.zeros(5)
         for index, gene in enumerate(model.genes):
-            if block is not None and n_blocks > 1 and fit.gene_blocks[index] == block:
+            if gene in omitted or (
+                block is not None and n_blocks > 1 and fit.gene_blocks[index] == block
+            ):
                 continue
-            scales = eta[0, fit.kernel_groups].copy()
-            for column, owner in enumerate(fit.kernel_groups):
-                omitted = (
-                    (
-                        set(excluded["a"]) | set(excluded["b"])
-                        if fit.kernel_group_names[owner] == "a_x_b"
-                        else excluded[fit.kernel_group_names[owner]]
-                    )
-                    if per_group
-                    else excluded
-                )
-                if gene in omitted:
-                    scales[column] = 0
             covariance = np.einsum(
-                "k,kij->ij", theta * scales, _base_dense_kernels(model, gene)
+                "k,kij->ij",
+                theta * eta[0, fit.kernel_groups],
+                _base_dense_kernels(model, gene),
             )
             a, b = covariance[:4, :4], covariance[4:, 4:]
             total += [
@@ -1203,7 +1222,7 @@ def test_compute_random_covar_uses_existing_coefficients_and_exclusions(
                 np.trace(a) / 4,
                 np.trace(b) / 4,
             ]
-        columns = {("a", "a"): [0, 3], ("a", "b"): [1], ("b", "b"): [2, 4]}
+        columns = {("a", "a"): [0, 3], ("a", "b"): [1, 3, 4], ("b", "b"): [2, 4]}
         return total[columns[selection]]
 
     np.testing.assert_allclose(point, dense(fit.kernel_coef, fit.gene_coef), atol=1e-14)
@@ -1463,8 +1482,8 @@ def test_group_projection_matches_dense_kernel_oracle():
         )
     for group, group2, columns, n_pairs in [
         ("missense", "missense", [0, 3], 1),
-        ("missense", "plof", [1], 4),
-        ("plof", "missense", [1], 4),
+        ("missense", "plof", [1, 3, 4], 4),
+        ("plof", "missense", [1, 4, 3], 4),
         ("plof", "plof", [2, 4], 1),
     ]:
         projection, pairs = kasm.covar._group_projection(
@@ -1477,7 +1496,7 @@ def test_group_projection_matches_dense_kernel_oracle():
 def test_random_projections_are_gene_additive_with_refitted_exact_complements(
     monkeypatch,
 ):
-    projection = np.arange(9, dtype=float).reshape(3, 3, 1) / 10
+    projection = np.arange(27, dtype=float).reshape(3, 3, 3) / 10
     annotations = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
     groups = np.array([0, 1, -1])
     point_gene_coef = np.array([[1.0, 2.0], [3.0, 4.0]])
@@ -1520,7 +1539,7 @@ def test_random_projections_are_gene_additive_with_refitted_exact_complements(
 
     result = kasm.compute_random_covar(model, fit, group_col1="a", group_col2="b")
     point, jk = result.point, result.jk
-    assert point.shape == (1,) and jk.shape == (3, 1)
+    assert point.shape == (3,) and jk.shape == (3, 3)
 
     def expected(theta, gene_coef, keep):
         eta = annotations @ gene_coef
@@ -1616,9 +1635,7 @@ def test_selected_self_matches_all_pairs_extension(
         gene_coef_jk=np.repeat(fit.gene_coef[None], n_blocks, axis=0),
     )
     old = kasm.covar._project_covar_fit(stats, fit, stats.covar_extensions["a:within"])
-    new = kasm.compute_random_covar(
-        model, fit, group_col="is_a", include_genes=set(model.genes) - {model.genes[0]}
-    )
+    new = kasm.compute_random_covar(model, fit, group_col="is_a")
     np.testing.assert_allclose(new.point[:2], old.point, rtol=1e-11, atol=1e-13)
     np.testing.assert_allclose(new.jk[:, :2], old.jk, rtol=1e-11, atol=1e-13)
     assert (new.n_genes, new.n_pairs) == (old.n_genes, old.n_pairs)
@@ -1659,17 +1676,19 @@ def test_selected_readout_support_and_group_symmetry():
     ba = kasm.compute_random_covar(model, fit, group_col1="b", group_col2="a")
     assert (aa.n_genes, aa.n_pairs) == (5, 30)
     assert (ab.n_genes, ab.n_pairs) == (5, 56)
-    np.testing.assert_allclose(ab.point, ba.point)
-    np.testing.assert_allclose(ab.jk, ba.jk)
+    np.testing.assert_allclose(ab.point, ba.point[[0, 2, 1]])
+    np.testing.assert_allclose(ab.jk, ba.jk[:, [0, 2, 1]])
+    assert ab.concordance() == pytest.approx(ba.concordance())
     common = {"g3", "g4", "g5"}
     aa = kasm.compute_random_covar(model, fit, group_col="a", include_genes=common)
     bb = kasm.compute_random_covar(model, fit, group_col="b", include_genes=common)
     ab = kasm.compute_random_covar(
         model, fit, group_col1="a", group_col2="b", include_genes=common
     )
-    assert aa.point.shape == bb.point.shape == (2,)
-    assert ab.point.shape == (1,)
     assert aa.n_genes == bb.n_genes == ab.n_genes == 3
+    # On the same genes, the variances between two groups are those within each.
+    np.testing.assert_allclose(ab.point[1:], [aa.point[1], bb.point[1]])
+    np.testing.assert_allclose(ab.jk[:, 1:], np.c_[aa.jk[:, 1], bb.jk[:, 1]])
     for kwargs, message in [
         ({}, "provide group"),
         ({"group_col1": "a"}, "provide group"),
@@ -1715,7 +1734,7 @@ def test_indicator_readouts_without_kernel_groups(with_independent):
     assert aa.n_genes == ab.n_genes == 5
 
     def expected(theta, eta, block=None):
-        result = np.zeros(3)
+        result = np.zeros(5)
         for i, gene in enumerate(model.genes):
             if gene == "g0" or (block is not None and fit.gene_blocks[i] == block):
                 continue
@@ -1729,6 +1748,8 @@ def test_indicator_readouts_without_kernel_groups(with_independent):
                 (a.sum() - np.trace(a)) / 12,
                 np.trace(a) / 4,
                 effect[:4, 4:].mean(),
+                np.trace(a) / 4,
+                np.trace(effect[4:, 4:]) / 4,
             ]
         return result
 
